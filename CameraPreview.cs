@@ -315,28 +315,16 @@ internal sealed class CameraPreview : Form
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         try
         {
-            using (var openDevices = new EventWaitHandle(false, EventResetMode.AutoReset, OpenDevicesEvent))
-            using (var window = new CameraPreview(address, port))
+            bool ownsOpenEvent;
+            using (var openDevices = new EventWaitHandle(false, EventResetMode.AutoReset, OpenDevicesEvent, out ownsOpenEvent))
             {
-                var application = new ApplicationContext();
-                window.Disposed += (sender, e) => application.ExitThread();
-                using (var openTimer = new System.Windows.Forms.Timer { Interval = 250 })
+                if (!ownsOpenEvent && desktop)
                 {
-                    openTimer.Tick += (sender, e) => {
-                        if (!openDevices.WaitOne(0)) return;
-                        if (window.StartupFailed) window.InitializeDesktop();
-                        window.panel.Open("#devices");
-                    };
-                    openTimer.Start();
-                    if (desktop)
-                    {
-                        window.InitializeDesktop();
-                        window.panel.Open("#devices");
-                    }
-                    Application.Run(application);
+                    openDevices.Set();
+                    return 0;
                 }
+                return RunPanel(address, port, desktop, openDevices);
             }
-            return 0;
         }
         catch (Exception error)
         {
@@ -345,9 +333,53 @@ internal sealed class CameraPreview : Form
         }
     }
 
+    private static int RunPanel(IPAddress address, int port, bool desktop, EventWaitHandle openDevices)
+    {
+        using (var window = new CameraPreview(address, port))
+        {
+            var application = new ApplicationContext();
+            window.Disposed += (sender, e) => application.ExitThread();
+            using (var ui = new WindowsFormsSynchronizationContext())
+            {
+                var openWait = ThreadPool.RegisterWaitForSingleObject(openDevices, (_, timedOut) =>
+                {
+                    if (window.IsDisposed) return;
+                    try
+                    {
+                        ui.Post(ignored =>
+                        {
+                            if (window.IsDisposed) return;
+                            if (window.StartupFailed) window.InitializeDesktop();
+                            window.panel.Open("#devices");
+                        }, null);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // The message pump may finish between signaling and posting.
+                    }
+                }, null, Timeout.Infinite, false);
+                try
+                {
+                    if (desktop)
+                    {
+                        window.InitializeDesktop();
+                        window.panel.Open("#devices");
+                    }
+                    Application.Run(application);
+                }
+                finally
+                {
+                    using (var callbacksFinished = new ManualResetEvent(false))
+                        if (openWait.Unregister(callbacksFinished)) callbacksFinished.WaitOne();
+                }
+            }
+        }
+        return 0;
+    }
+
     private void InitializeDesktop()
     {
-        startupMessage = "正在检查网络…";
+        startupMessage = "正在检查移动热点和 USB 网络…";
         startupState = 1;
         ThreadPool.QueueUserWorkItem(ignored => {
             try
@@ -364,7 +396,7 @@ internal sealed class CameraPreview : Form
                         if (data.Data.StartsWith("[2/3]", StringComparison.Ordinal))
                             startupMessage = "正在启动串流组件… 如果 Windows 询问管理员权限，请确认。";
                         else if (data.Data.StartsWith("[3/3]", StringComparison.Ordinal))
-                            startupMessage = "正在检查虚拟副屏…";
+                            startupMessage = "正在准备控制台，连接时将自动检查虚拟副屏…";
                     };
                     launcher.Start();
                     launcher.BeginOutputReadLine();
@@ -377,7 +409,7 @@ internal sealed class CameraPreview : Form
             catch (Exception error)
             {
                 if (!(error is InvalidOperationException) && !(error is System.ComponentModel.Win32Exception)) throw;
-                startupMessage = "启动失败。请检查管理员权限提示，再从桌面重新打开控制台。";
+                startupMessage = "启动失败。请确认管理员权限提示和网络连接，然后再次点击桌面上的屏幕扩展控制台。";
                 startupState = 2;
             }
         });

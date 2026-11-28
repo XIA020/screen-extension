@@ -254,6 +254,12 @@ internal sealed class AudioFollowDisplay
             Restore();
             return;
         }
+        if (!EndpointReady(bound))
+        {
+            InvalidateEndpointCache();
+            Restore();
+            return;
+        }
         Route(display, bound);
     }
 
@@ -337,40 +343,48 @@ internal sealed class AudioFollowDisplay
 
     private static Dictionary<string, List<AppProcess>> ReadApplications()
     {
-        var matches = new Dictionary<uint, AppProcess>();
-        int session;
-        using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+        DateTime windowSnapshotStarted = DateTime.UtcNow;
+        var screens = new Dictionary<uint, List<string>>();
+        EnumWindows((window, ignored) =>
+        {
+            if (!IsWindowVisible(window) || IsIconic(window) || GetWindowTextLength(window) == 0)
+                return true;
+            uint id;
+            GetWindowThreadProcessId(window, out id);
+            List<string> found;
+            if (!screens.TryGetValue(id, out found))
+                screens.Add(id, found = new List<string>());
+            found.Add(Screen.FromHandle(window).DeviceName);
+            return true;
+        }, IntPtr.Zero);
+
+        uint session;
+        using (var current = Process.GetCurrentProcess()) session = (uint)current.SessionId;
         var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "CameraPreview", "explorer", "ShellExperienceHost", "StartMenuExperienceHost",
             "SearchHost", "TextInputHost", "ApplicationFrameHost", "sunshine", "dwm"
         };
-        foreach (var process in Process.GetProcesses())
+        // Keep windowless processes in the same session for inheritance, same-image
+        // routing conflicts and restoration after an app closes its last window.
+        var matches = new Dictionary<uint, AppProcess>();
+        var image = new System.Text.StringBuilder(32768);
+        var parents = ReadParents(entry =>
         {
-            using (process)
-            {
-                try
-                {
-                    if (process.SessionId != session || excluded.Contains(process.ProcessName)) continue;
-                    var item = new AppProcess { Id = (uint)process.Id, Started = process.StartTime,
-                        Path = process.MainModule.FileName };
-                    item.IsCurrent = () => IsCurrent(item);
-                    matches.Add(item.Id, item);
-                }
-                catch (System.ComponentModel.Win32Exception) { }
-                catch (InvalidOperationException) { }
-            }
-        }
-        EnumWindows((window, ignored) =>
-        {
-            uint id;
-            GetWindowThreadProcessId(window, out id);
-            AppProcess process;
-            if (matches.TryGetValue(id, out process) && IsWindowVisible(window) && !IsIconic(window) &&
-                GetWindowTextLength(window) != 0)
-                process.Screens.Add(Screen.FromHandle(window).DeviceName);
-            return true;
-        }, IntPtr.Zero);
-        InheritWindowScreens(matches, ReadParents());
+            uint processSession;
+            if (excluded.Contains(Path.GetFileNameWithoutExtension(entry.Executable)) ||
+                !ProcessIdToSessionId(entry.Id, out processSession) || processSession != session)
+                return;
+            image.Clear();
+            DateTime started;
+            if (!ReadProcessIdentity(entry.Id, image, out started)) return;
+            var item = new AppProcess { Id = entry.Id, Started = started, Path = image.ToString() };
+            item.IsCurrent = () => IsCurrent(item);
+            List<string> found;
+            if (started.ToUniversalTime() <= windowSnapshotStarted && screens.TryGetValue(item.Id, out found))
+                item.Screens.AddRange(found);
+            matches.Add(item.Id, item);
+        });
+        InheritWindowScreens(matches, parents);
         return matches.Values.GroupBy(process => process.Path, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.OrderBy(process => process.Started).ToList(),
                 StringComparer.OrdinalIgnoreCase);
@@ -402,15 +416,39 @@ internal sealed class AudioFollowDisplay
 
     private static bool IsCurrent(AppProcess item)
     {
+        DateTime started;
+        // Creation time and PID identify the same process whose executable path was read.
+        return ReadProcessIdentity(item.Id, null, out started) && started == item.Started;
+    }
+
+    private static bool ReadProcessIdentity(uint id, System.Text.StringBuilder image, out DateTime started)
+    {
+        started = default(DateTime);
+        IntPtr process = OpenProcess(0x1000, false, id);
+        if (process == IntPtr.Zero) return false;
         try
         {
-            using (var process = Process.GetProcessById((int)item.Id))
-                return process.StartTime == item.Started && Same(process.MainModule.FileName, item.Path);
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out user) || exited != 0)
+                return false;
+            if (image != null)
+            {
+                int length = image.Capacity;
+                if (!QueryFullProcessImageName(process, 0, image, ref length)) return false;
+            }
+            started = DateTime.FromFileTime(created);
+            return true;
         }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        catch (System.ComponentModel.Win32Exception) { return false; }
+        finally { CloseHandle(process); }
     }
+
+    [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint id);
+    [DllImport("kernel32.dll")] private static extern bool GetProcessTimes(IntPtr process,
+        out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll")] private static extern bool ProcessIdToSessionId(uint id, out uint session);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, int flags,
+        System.Text.StringBuilder image, ref int length);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct ProcessEntry
@@ -421,7 +459,7 @@ internal sealed class AudioFollowDisplay
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Executable;
     }
 
-    private static Dictionary<uint, uint> ReadParents()
+    private static Dictionary<uint, uint> ReadParents(Action<ProcessEntry> readProcess)
     {
         var parents = new Dictionary<uint, uint>();
         var snapshot = CreateToolhelp32Snapshot(2, 0);
@@ -430,7 +468,11 @@ internal sealed class AudioFollowDisplay
         {
             var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
             if (Process32First(snapshot, ref entry))
-                do { parents[entry.Id] = entry.Parent; } while (Process32Next(snapshot, ref entry));
+                do
+                {
+                    parents[entry.Id] = entry.Parent;
+                    readProcess(entry);
+                } while (Process32Next(snapshot, ref entry));
             return parents;
         }
         finally { CloseHandle(snapshot); }
@@ -484,14 +526,30 @@ internal sealed class AudioFollowDisplay
             Guid.TryParse(endpoint.Substring(endpoint.LastIndexOf('{')), out id);
     }
 
+    private static readonly object EndpointCacheLock = new object();
+    private static readonly System.Diagnostics.Stopwatch EndpointCacheClock = System.Diagnostics.Stopwatch.StartNew();
+    private static long endpointCacheUntil;
+    private static string cachedEndpoint;
+
+    internal static void InvalidateEndpointCache()
+    {
+        lock (EndpointCacheLock) endpointCacheUntil = 0;
+    }
+
     private static string FindEndpoint()
     {
-        try
+        lock (EndpointCacheLock)
         {
-            return AudioDefaultEndpoints.RoutingCandidates(AudioDefaultEndpoints.ActiveEndpoints())
-                .Select(endpoint => endpoint.Id).FirstOrDefault(EndpointReady);
+            if (EndpointCacheClock.ElapsedMilliseconds < endpointCacheUntil) return cachedEndpoint;
+            try
+            {
+                cachedEndpoint = AudioDefaultEndpoints.RoutingCandidates(AudioDefaultEndpoints.ActiveEndpoints())
+                    .Select(endpoint => endpoint.Id).FirstOrDefault(EndpointReady);
+                endpointCacheUntil = EndpointCacheClock.ElapsedMilliseconds + 1000;
+                return cachedEndpoint;
+            }
+            catch (COMException) { return null; }
         }
-        catch (COMException) { return null; }
     }
 
     internal static bool EndpointReady(string endpoint)

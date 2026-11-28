@@ -1848,12 +1848,13 @@ $shortcut = Join-Path $desktop '屏幕扩展控制台.lnk'
 if (!(Test-Path -LiteralPath $shortcut)) {
     $null = New-Item -ItemType Directory -Path $desktop -Force
     if ($isolatedBase) {
-        Set-Content -LiteralPath $shortcut -Value (Join-Path $app 'launch.cmd') -Encoding UTF8
+        Set-Content -LiteralPath $shortcut -Value (Join-Path $app 'CameraPreview.exe') -Encoding UTF8
     } else {
         $temporaryLink = Join-Path $app ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
         try {
             $link = (New-Object -ComObject WScript.Shell).CreateShortcut($temporaryLink)
-            $link.TargetPath = Join-Path $app 'launch.cmd'
+            $link.TargetPath = Join-Path $app 'CameraPreview.exe'
+            $link.Arguments = '--launch'
             $link.WorkingDirectory = $app
             $link.IconLocation = (Join-Path $app 'CameraPreview.exe') + ',0'
             $link.Save()

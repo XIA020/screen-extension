@@ -198,17 +198,22 @@ p{color:#bbbdc2;margin-bottom:12px}
 <p id="notice" role="status"></p><p id="reconnect-stage" role="status" hidden></p>
 <script>
 const byId = id => document.getElementById(id);
-let audioMode = {};
+let audioMode = {}, audioStatusRevision = 0, audioWrites = 0;
 async function readAudioMode() {
+    if (audioWrites) return;
+    const revision = ++audioStatusRevision;
     try {
         const response = await fetch(endpoint('audio-mode'));
-        if (response.ok) audioMode = await response.json();
+        if (!response.ok) return;
+        const latest = await response.json();
+        if (revision === audioStatusRevision && !audioWrites) audioMode = latest;
     } catch (_) {}
 }
 
 
 const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
+const audioDiagnostics = new URLSearchParams(location.search).get('timing') === '1';
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
 readAudioMode();
 setInterval(readAudioMode, 3000);
@@ -718,23 +723,31 @@ function setupDeviceControls(card,slot) {
         const device = sessionFor(slot);
         if (savingAudio || !device.deviceId) return;
         savingAudio = selected;
+        ++audioWrites;
+        ++audioStatusRevision;
         audio.forEach(option => option.disabled = true);
         message = '';
         notice('');
         showStatus(feedback, '正在保存声音设置…');
+        const started = performance.now();
         try {
-            const response = await fetch(endpoint('audio-mode',{screen:slot,id:device.deviceId,mode:selected}),{method:'POST'});
+            const response = await fetch(endpoint('audio-mode',{screen:slot,id:device.deviceId,mode:selected,
+                ...(audioDiagnostics ? {timing: '1'} : {})}),{method:'POST'});
             const result = await response.json();
             if (!response.ok || result.error) throw Error(result.error || '无法切换声音模式。');
             audioMode = result;
             updateCards();
+            if (audioDiagnostics) console.info('声音切换状态更新', {
+                milliseconds: Math.round(performance.now() - started),
+                serverTiming: response.headers.get('Server-Timing')
+            });
         } catch (error) {
             message = error.message || '无法切换声音模式。';
             if (sessionFor(slot).deviceId !== device.deviceId) notice(message);
-            await readAudioMode();
-            updateCards();
         } finally {
+            --audioWrites;
             savingAudio = null;
+            if (message) await readAudioMode();
             updateCards();
         }
     });
@@ -881,7 +894,15 @@ const panelPage = crypto.randomUUID();
 function watchConsolePage() {
     const events = new EventSource(endpoint('panel-page', {page:panelPage}));
     panelEvents = events;
-    events.onmessage = event => openConsoleSection(event.data);
+    events.onmessage = event => {
+        if (!event.data || !audioDiagnostics) {
+            openConsoleSection(event.data);
+            return;
+        }
+        const received = performance.now();
+        openConsoleSection(event.data);
+        console.info('控制台导航', {milliseconds: performance.now() - received});
+    };
     events.onerror = () => {
         if (events === panelEvents && events.readyState === EventSource.CLOSED)
             panelRetry = setTimeout(watchConsolePage, 1000);

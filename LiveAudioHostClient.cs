@@ -141,6 +141,60 @@ namespace TabletDisplay
             catch (CryptographicException) { return null; }
         }
 
+        private sealed class CertificatePin
+        {
+            internal DateTime Modified, Created;
+            internal long Length;
+            internal byte[] Hash;
+
+            internal bool Validate(object sender, X509Certificate actual, X509Chain chain, SslPolicyErrors errors)
+            {
+                return FixedTimeEquals(Hash, ComputeCertSha256(actual));
+            }
+        }
+
+        private readonly object pinLock = new object();
+        private readonly Dictionary<string, CertificatePin> pins = new Dictionary<string, CertificatePin>();
+
+        private CertificatePin ReadCertificatePin(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            lock (pinLock)
+            {
+                try
+                {
+                    var file = new FileInfo(path);
+                    if (!file.Exists)
+                    {
+                        pins.Remove(path);
+                        return null;
+                    }
+                    DateTime modified = file.LastWriteTimeUtc, created = file.CreationTimeUtc;
+                    long length = file.Length;
+                    CertificatePin cached;
+                    if (pins.TryGetValue(path, out cached) && cached.Modified == modified &&
+                        cached.Created == created && cached.Length == length)
+                        return cached;
+                    pins.Remove(path);
+                    using (var certificate = LoadPinnedCertificate(path))
+                    {
+                        var hash = ComputeCertSha256(certificate);
+                        file.Refresh();
+                        if (hash == null || !file.Exists || file.LastWriteTimeUtc != modified ||
+                            file.CreationTimeUtc != created || file.Length != length)
+                            return null;
+                        var pin = new CertificatePin {
+                            Modified = modified, Created = created, Length = length, Hash = hash
+                        };
+                        pins[path] = pin;
+                        return pin;
+                    }
+                }
+                catch (IOException) { return null; }
+                catch (UnauthorizedAccessException) { return null; }
+            }
+        }
+
         internal static IPAddress NormalizeAddress(IPAddress address)
         {
             if (address == null) return null;
@@ -287,7 +341,7 @@ namespace TabletDisplay
             public string Error;
         }
 
-        private static RawHttpsReply SendLoopbackHttps(
+        private RawHttpsReply SendLoopbackHttps(
             LiveHostEndpoint endpoint,
             string method,
             string path,
@@ -297,106 +351,96 @@ namespace TabletDisplay
             if (endpoint == null || !IsValidLoopbackPort(endpoint.HttpsPort))
                 return new RawHttpsReply { NetworkError = true, Error = "串流服务本地端口无效。" };
 
-            using (var pinnedCert = LoadPinnedCertificate(endpoint.CertificatePath))
+            var pin = ReadCertificatePin(endpoint.CertificatePath);
+            if (pin == null)
+                return new RawHttpsReply { CertificateMismatch = true, Error = "无法读取或核验主串流 TLS 证书。" };
+
+
+            var uri = new Uri("https://127.0.0.1:" + endpoint.HttpsPort + path, UriKind.Absolute);
+            if (!uri.IsLoopback || !string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal))
+                return new RawHttpsReply { NetworkError = true, Error = "仅允许本机回环地址访问。" };
+
+            var request = (HttpWebRequest)WebRequest.Create(uri);
+            request.Proxy = null;
+            request.AllowAutoRedirect = false;
+            // A socket authenticated with a previous pin cannot serve a request for a new pin.
+            request.ConnectionGroupName = "TabletDisplay.LiveAudio." + Convert.ToBase64String(pin.Hash);
+            request.KeepAlive = true;
+            request.ServicePoint.Expect100Continue = false;
+            request.Timeout = timeoutMs;
+            request.ReadWriteTimeout = timeoutMs;
+            request.Method = method;
+            request.ServerCertificateValidationCallback = pin.Validate;
+            if (!string.IsNullOrEmpty(endpoint.Authorization))
+                request.Headers[HttpRequestHeader.Authorization] = endpoint.Authorization;
+
+            try
             {
-                if (pinnedCert == null)
-                    return new RawHttpsReply { CertificateMismatch = true, Error = "无法读取或核验主串流 TLS 证书。" };
-
-                byte[] expectedHash = ComputeCertSha256(pinnedCert);
-                if (expectedHash == null)
-                    return new RawHttpsReply { CertificateMismatch = true, Error = "无法计算主串流证书指纹。" };
-
-                bool sawMismatch = false;
-                var uri = new Uri("https://127.0.0.1:" + endpoint.HttpsPort + path, UriKind.Absolute);
-                if (!uri.IsLoopback || !string.Equals(uri.Host, "127.0.0.1", StringComparison.Ordinal))
-                    return new RawHttpsReply { NetworkError = true, Error = "仅允许本机回环地址访问。" };
-
-                var request = (HttpWebRequest)WebRequest.Create(uri);
-                request.Proxy = null;
-                request.AllowAutoRedirect = false;
-                request.KeepAlive = false;
-                request.ServicePoint.Expect100Continue = false;
-                request.Timeout = timeoutMs;
-                request.ReadWriteTimeout = timeoutMs;
-                request.Method = method;
-                request.ServerCertificateValidationCallback = (sender, actual, chain, sslErrors) =>
+                if (jsonBody != null)
                 {
-                    byte[] actualHash = ComputeCertSha256(actual);
-                    bool matched = FixedTimeEquals(expectedHash, actualHash);
-                    if (!matched) sawMismatch = true;
-                    return matched;
-                };
-                if (!string.IsNullOrEmpty(endpoint.Authorization))
-                    request.Headers[HttpRequestHeader.Authorization] = endpoint.Authorization;
-
-                try
-                {
-                    if (jsonBody != null)
-                    {
-                        request.ContentType = "application/json";
-                        byte[] payload = Encoding.UTF8.GetBytes(jsonBody);
-                        request.ContentLength = payload.Length;
-                        using (var stream = request.GetRequestStream())
-                            stream.Write(payload, 0, payload.Length);
-                    }
-
-                    using (var response = (HttpWebResponse)request.GetResponse())
-                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                    {
-                        return new RawHttpsReply
-                        {
-                            StatusCode = (int)response.StatusCode,
-                            Body = reader.ReadToEnd()
-                        };
-                    }
+                    request.ContentType = "application/json";
+                    byte[] payload = Encoding.UTF8.GetBytes(jsonBody);
+                    request.ContentLength = payload.Length;
+                    using (var stream = request.GetRequestStream())
+                        stream.Write(payload, 0, payload.Length);
                 }
-                catch (WebException ex)
+
+                using (var response = (HttpWebResponse)request.GetResponse())
+                using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                 {
-                    if (sawMismatch || ex.Status == WebExceptionStatus.TrustFailure)
-                    {
-                        if (ex.Response != null) ex.Response.Dispose();
-                        return new RawHttpsReply
-                        {
-                            CertificateMismatch = true,
-                            Error = "主串流 TLS 证书指纹不匹配，已拒绝通信。"
-                        };
-                    }
-                    var httpResponse = ex.Response as HttpWebResponse;
-                    if (httpResponse != null)
-                    {
-                        using (httpResponse)
-                        {
-                            string responseBody = "";
-                            try
-                            {
-                                var stream = httpResponse.GetResponseStream();
-                                if (stream != null)
-                                {
-                                    using (var reader = new StreamReader(stream, Encoding.UTF8))
-                                        responseBody = reader.ReadToEnd();
-                                }
-                            }
-                            catch (IOException) { }
-                            return new RawHttpsReply
-                            {
-                                StatusCode = (int)httpResponse.StatusCode,
-                                Body = responseBody,
-                                Error = ex.Message
-                            };
-                        }
-                    }
                     return new RawHttpsReply
                     {
-                        NetworkError = true,
-                        Error = ex.Status == WebExceptionStatus.Timeout
-                            ? "请求主串流本地控制接口超时。"
-                            : "无法连接到主串流本地控制接口。"
+                        StatusCode = (int)response.StatusCode,
+                        Body = reader.ReadToEnd()
                     };
                 }
-                catch (IOException ex)
+            }
+            catch (WebException ex)
+            {
+                if (ex.Status == WebExceptionStatus.TrustFailure)
                 {
-                    return new RawHttpsReply { NetworkError = true, Error = ex.Message };
+                    if (ex.Response != null) ex.Response.Dispose();
+                    return new RawHttpsReply
+                    {
+                        CertificateMismatch = true,
+                        Error = "主串流 TLS 证书指纹不匹配，已拒绝通信。"
+                    };
                 }
+                var httpResponse = ex.Response as HttpWebResponse;
+                if (httpResponse != null)
+                {
+                    using (httpResponse)
+                    {
+                        string responseBody = "";
+                        try
+                        {
+                            var stream = httpResponse.GetResponseStream();
+                            if (stream != null)
+                            {
+                                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                                    responseBody = reader.ReadToEnd();
+                            }
+                        }
+                        catch (IOException) { }
+                        return new RawHttpsReply
+                        {
+                            StatusCode = (int)httpResponse.StatusCode,
+                            Body = responseBody,
+                            Error = ex.Message
+                        };
+                    }
+                }
+                return new RawHttpsReply
+                {
+                    NetworkError = true,
+                    Error = ex.Status == WebExceptionStatus.Timeout
+                        ? "请求主串流本地控制接口超时。"
+                        : "无法连接到主串流本地控制接口。"
+                };
+            }
+            catch (IOException ex)
+            {
+                return new RawHttpsReply { NetworkError = true, Error = ex.Message };
             }
         }
 
@@ -580,6 +624,12 @@ namespace TabletDisplay
             bool ok;
             if (reply.StatusCode == 200 && json != null && TryGetBool(json, "ok", out ok) && ok)
             {
+                if (GetLong(json, "session_id") != sessionId)
+                {
+                    result.ErrorKind = LiveHostProbeKind.ProtocolError;
+                    result.Error = "主串流返回的会话编号已变化。";
+                    return result;
+                }
                 result.Ok = true;
                 result.ErrorKind = LiveHostProbeKind.Ok;
                 result.Error = null;

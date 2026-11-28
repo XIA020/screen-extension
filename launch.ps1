@@ -278,6 +278,7 @@ try {
         exit 0
     }
 
+    $phaseClock = [Diagnostics.Stopwatch]::StartNew()
     $step = '移动热点'
     Write-Host '[1/3] 检查移动热点'
     $hotspotReady = $true
@@ -298,6 +299,8 @@ try {
         $address = '127.0.0.1'
     }
 
+    Write-Host ('      网络检查 {0} ms' -f $phaseClock.ElapsedMilliseconds)
+    $phaseClock.Restart()
     $step = 'Sunshine'
     Write-Host '[2/3] 检查 Sunshine'
     $state = Start-SunshineService
@@ -305,15 +308,18 @@ try {
     $description = if ($streaming) { '已有串流连接' } else { '已就绪' }
     Write-Host "      $description"
 
+    Write-Host ('      串流组件检查 {0} ms' -f $phaseClock.ElapsedMilliseconds)
+    $phaseClock.Restart()
     $step = '虚拟屏幕'
     Write-Host '[3/3] 检查虚拟屏幕'
-    Add-Type -Path (Join-Path $PSScriptRoot 'MonitorProbe.cs')
     if ($Invite -or $Check) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'MonitorProbe.cs')
         $display = Start-VirtualDisplay
         Write-Host "      已就绪，Windows 扩展屏 $display"
     } else {
         Write-Host '      连接扩展设备时自动启用。'
     }
+    Write-Host ('      虚拟屏阶段 {0} ms' -f $phaseClock.ElapsedMilliseconds)
     Write-Host ''
     if ($streaming) {
         Write-Host '电脑端已就绪，Sunshine 已有串流会话。'
