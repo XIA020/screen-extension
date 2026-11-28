@@ -1,0 +1,73 @@
+﻿const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(process.argv[2], 'utf8');
+const start = source.indexOf("const releaseDetails = byId('release-details');");
+const stop = source.indexOf('readAudioMode();', start);
+assert.ok(start > 0 && stop > start);
+const elements = new Map();
+const element = id => {
+    if (!elements.has(id)) {
+        elements.set(id, {
+            textContent: '', open: false, hidden: false, disabled: false,
+            addEventListener(event, action) { this[event] = action; }
+        });
+    }
+    return elements.get(id);
+};
+const idle = {currentVersion: '0.3.0', state: 'offline', message: '当前离线', canApply: false};
+const offered = {
+    ...idle, state: 'available', message: '有可用的正式更新', canApply: true, remind: true,
+    newVersion: '0.3.1', notes: '<strong>Update</strong>', androidHint: '覆盖安装同签名 APK', androidVersion: '12.10'
+};
+
+(async () => {
+    const requests = [];
+    let pending = idle;
+    const context = vm.createContext({
+        byId: element,
+        endpoint: (route, data) => route + '?' + new URLSearchParams(data || {}),
+        showStatus: (node, text) => { node.textContent = text || ''; node.hidden = !text; },
+        setInterval() {},
+        async fetch(url, options) {
+            requests.push({url, options});
+            const status = pending;
+            return {ok: true, async json() { return status; }};
+        }
+    });
+    vm.runInContext(source.slice(start, stop), context);
+    await new Promise(setImmediate);
+    assert.equal(element('release-details').open, false);
+    assert.equal(element('release-status').textContent, '当前离线');
+
+    pending = offered;
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-details').open, true);
+    assert.equal(element('release-offer').hidden, false);
+    assert.equal(element('release-notes').textContent, offered.notes);
+    assert.match(element('release-android').textContent, /12\.10.*同签名/);
+    assert.ok(requests.every(request => !request.options));
+
+    pending = {...offered, remind: false};
+    await element('release-defer').click();
+    assert.equal(element('release-details').open, false);
+    assert.equal(element('release-offer').hidden, true);
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(requests.at(-1).url, /update\/defer\?version=0\.3\.1/);
+
+    pending = offered;
+    await element('release-check').click();
+    assert.equal(element('release-details').open, true);
+    assert.equal(element('release-offer').hidden, false);
+
+    pending = {...offered, state: 'waiting-stream', message: '已校验，等待串流结束后覆盖安装'};
+    await element('release-apply').click();
+    assert.match(requests.at(-1).url, /update\/apply\?version=0\.3\.1/);
+    assert.equal(element('release-apply').textContent, '继续安装');
+    assert.match(element('release-status').textContent, /等待串流结束/);
+    console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
+})().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

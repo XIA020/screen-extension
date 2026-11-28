@@ -41,3 +41,9 @@
 ## 阶段 2A 摄像头按需安装
 
 - 2026-11-29，Windows 台式机，隔离分支 next/stage2a-optional-camera。默认安装包、独立摄像头包和离线回归已通过。工单 task_88281fe7c054，派发 ctx_0a2a3e6b5ffd。构建哈希、日志和续接步骤见根目录 stage2a-report.md。下一步是在授权后的干净 Windows 11 虚拟机完成 UAC、运行时、COM 及活动串流验收。
+
+### 阶段 2B 正式版更新
+
+- Windows 11 x64，本地隔离分支 `next/stage2b-release-updater`，阶段 2A 基线 `abbe03a`。Task `task_44d1b59282da`，Dispatch `ctx_42527b67cc9a`。
+- Windows 0.3.0 安装包、校验清单及日志在 `stage2b/artifacts/verified/`。完整测试与实机后续范围见 [阶段 2B 验收报告](../stage2b-report.md)。
+- 下一步在独立 Windows 11 x64 主机或虚拟机验收真实 UAC、双设备结束串流后覆盖安装及重新配对连接。发版前确认官方 GitHub 正式版对客户端可见。现场环境继续使用原运行版本。

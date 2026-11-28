@@ -28,7 +28,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1') -Destination $app
     $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
-    $panelSources = 'CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
+    $panelSources = 'AppVersion.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
     $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
     $panelArgs = '/nologo','/warnaserror','/target:winexe','/platform:x64',$iconArgument,"/out:$app\CameraPreview.exe",
@@ -47,7 +47,7 @@ try {
     $manifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'setup.manifest')
     $setupArgs = '/nologo','/target:winexe','/platform:x64',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
         '/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
-    & $compiler @setupArgs (Join-Path $PSScriptRoot 'Setup.cs')
+    & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs')
     if ($LASTEXITCODE) { throw 'Installer build failed（安装包编译失败）。' }
     [IO.File]::Copy($built,$destinationPath,$false)
     Write-Output $destinationPath

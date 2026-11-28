@@ -1,0 +1,244 @@
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.Serialization;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+internal static class ReleaseUpdateChecks
+{
+    private const string Token = "fixture-update-key";
+    private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    private static string catalog, api, lab;
+    private static int installs;
+    private static volatile bool active, cancel;
+    private static ControlPanel panel;
+
+    private static void Pass(bool condition, string label)
+    {
+        if (!condition) throw new InvalidOperationException("FAIL " + label);
+        Console.WriteLine("PASS " + label);
+    }
+
+    private static Dictionary<string, object> Request(string url, string method, int expected = 200, string origin = null)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(url);
+        request.Proxy = null;
+        request.Timeout = request.ReadWriteTimeout = 2000;
+        request.Method = method;
+        if (origin != null) request.Headers["Origin"] = origin;
+        if (method == "POST") request.ContentLength = 0;
+        HttpWebResponse response;
+        try { response = (HttpWebResponse)request.GetResponse(); }
+        catch (WebException error) { response = (HttpWebResponse)error.Response; if (response == null) throw; }
+        using (response)
+        {
+            if ((int)response.StatusCode != expected)
+                throw new InvalidOperationException("HTTP " + (int)response.StatusCode + " for " + url);
+            if (expected != 200) return null;
+            using (var body = new StreamReader(response.GetResponseStream()))
+                return Json.Deserialize<Dictionary<string, object>>(body.ReadToEnd());
+        }
+    }
+
+    private static Dictionary<string, object> Api(string action = null, string version = "0.3.1")
+    {
+        return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
+            action == null ? "GET" : "POST");
+    }
+
+    private static Dictionary<string, object> Wait(string state, string text = null)
+    {
+        var watch = Stopwatch.StartNew();
+        Dictionary<string, object> value;
+        do
+        {
+            value = Api();
+            if (!(bool)value["busy"])
+            {
+                Pass((string)value["state"] == state && (text == null || ((string)value["message"]).Contains(text)),
+                    "state " + state + " / " + value["message"]);
+                return value;
+            }
+            Thread.Sleep(30);
+        } while (watch.ElapsedMilliseconds < 25000);
+        throw new TimeoutException("Timed out: " + Json.Serialize(value));
+    }
+
+    private static ReleaseUpdateManager Manager(string scenario, string catalogOverride = null)
+    {
+        var manager = new ReleaseUpdateManager(new Uri(catalogOverride ?? catalog + "/" + scenario + "/catalog"),
+            lab, () => active, _ => {
+                if (cancel) throw new Win32Exception(1223);
+                Interlocked.Increment(ref installs);
+                return null;
+            });
+        typeof(ControlPanel).GetField("releaseUpdate", Private).SetValue(panel, manager);
+        return manager;
+    }
+
+    private static int Hits(string scenario, string route)
+    {
+        object value;
+        return Request(catalog + "/stats", "GET").TryGetValue("/" + scenario + "/" + route, out value) ? (int)value : 0;
+    }
+
+    private static int Staging()
+    {
+        return Directory.GetDirectories(lab, "TabletDisplay-Update-*").Length;
+    }
+
+    private static void CheckRelease()
+    {
+        using (var updater = Manager("slow"))
+        {
+            updater.BeginCheck(false);
+            var watch = Stopwatch.StartNew();
+            var pending = Api();
+            Pass((string)pending["state"] == "checking" && watch.ElapsedMilliseconds < 1000,
+                "startup dispatch and status responsive during intentionally slow catalog");
+            var offer = Wait("available");
+            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.3.1" &&
+                (string)offer["windowsAsset"] == "TabletDisplay-Setup-win-x64.exe" &&
+                (string)offer["androidVersion"] == "12.10" && ((string)offer["androidHint"]).Contains("同签名") &&
+                ((string)offer["publishedAt"]).StartsWith("2026-11-28") &&
+                ((string)offer["notes"]).StartsWith("Update notes") &&
+                !((string)offer["notes"]).Contains("example") && !((string)offer["notes"]).Contains("<b>"),
+                "stable selection, safe notes, publication date and Android guidance");
+            Request(api + "/update", "GET", 403);
+            foreach (string action in new[] { "check", "defer", "apply" })
+            {
+                Request(api + "/update/" + action, "POST", 403);
+                Request(api + "/update/" + action + "?key=" + Token, "POST", 403, "http://invalid.example");
+            }
+            // HttpListener rejects an IP Host mismatch before the request reaches the application.
+            using (var client = new TcpClient("127.0.0.1", new Uri(api).Port))
+            using (var stream = client.GetStream())
+            {
+                stream.ReadTimeout = 2000;
+                byte[] raw = System.Text.Encoding.ASCII.GetBytes("GET /update?key=" + Token +
+                    " HTTP/1.1\r\nHost: localhost:" + new Uri(api).Port + "\r\nConnection: close\r\n\r\n");
+                stream.Write(raw, 0, raw.Length);
+                using (var reader = new StreamReader(stream))
+                    Pass(!reader.ReadLine().Contains(" 200 "), "mismatched HTTP Host refused");
+            }
+            Console.WriteLine("PASS all update action routes enforce key and Origin");
+            Api("apply", "9.0.0");
+            Pass(Hits("slow", "sums") + Hits("slow", "package") + Hits("slow", "android") == 0 &&
+                Staging() == 0 && installs == 0, "no asset traffic before confirmed matching-version click");
+
+            var deferred = Api("defer");
+            Pass(!(bool)deferred["remind"] && !(bool)Api()["remind"] && Hits("slow", "sums") == 0,
+                "later suppresses the reminder for this session/version without downloading");
+            Api("check");
+            Pass((bool)Wait("available")["remind"] && (bool)Api()["canApply"] && Hits("slow", "package") == 0,
+                "manual check restores the reminder and update action");
+        }
+    }
+
+    private static void CheckUnavailable()
+    {
+        foreach (string scenario in new[] { "current", "only-test", "empty", "wrong-arch", "503", "404" })
+        using (var updater = Manager(scenario))
+        {
+            Api("check");
+            if (scenario == "current") Wait("current", "当前已是最新版");
+            else if (scenario == "503" || scenario == "404") Wait("unavailable", "HTTP " + scenario);
+            else Wait("no-release", scenario == "wrong-arch" ? "Windows x64" : "暂无已发布的正式版");
+            Pass(Hits(scenario, "package") == 0, scenario + " produces no installer download");
+        }
+        using (var updater = Manager("timeout"))
+        {
+            var watch = Stopwatch.StartNew();
+            updater.BeginCheck(false);
+            Wait("offline", "连接超时");
+            Pass(watch.ElapsedMilliseconds < 7500, "stalled catalog request is aborted within the startup check deadline");
+        }
+        using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+        {
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            string unreachable = "http://127.0.0.1:" + ((IPEndPoint)socket.LocalEndPoint).Port + "/catalog";
+            using (var updater = Manager("offline", unreachable))
+            {
+                updater.BeginCheck(false);
+                Wait("offline", "离线");
+            }
+        }
+    }
+
+    private static void CheckFailures()
+    {
+        var cases = new Dictionary<string, string> {
+            { "tamper", "SHA-256 校验失败" }, { "bad-signature", "签名无效" }, { "missing-list", "缺少 SHA256SUMS.txt" },
+            { "missing-line", "缺少该安装包" }, { "bad-redirect", "拒绝不受信任的下载重定向" },
+            { "wrong-source", "下载地址不受信任" }, { "wrong-version", "版本与正式发布版本不一致" }
+        };
+        foreach (var scenario in cases)
+        using (var updater = Manager(scenario.Key))
+        {
+            Api("check");
+            var offer = Wait("available");
+            Api("apply", (string)offer["newVersion"]);
+            Wait("error", scenario.Value);
+            Pass(Staging() == 0 && installs == 0, scenario.Key + " leaves no temporary files or installer launch");
+        }
+    }
+
+    private static void CheckWaiting()
+    {
+        using (var updater = Manager("redirect"))
+        {
+            active = true;
+            Api("check");
+            Wait("available");
+            Api("apply");
+            Wait("waiting-stream", "等待串流结束");
+            Pass(Staging() == 1 && installs == 0 && Hits("redirect", "download") == 1 &&
+                Hits("redirect", "sums") == 1, "verified download and same-origin redirect while active; no installer launch");
+            active = false;
+            Api("apply");
+            Wait("complete");
+            Pass(Staging() == 0 && installs == 1 && Hits("redirect", "download") == 1,
+                "idle continuation reuses verified download and launches exactly once");
+        }
+        using (var updater = Manager("cancel"))
+        {
+            cancel = true;
+            Api("check");
+            Wait("available");
+            Api("apply");
+            Wait("error", "已取消安装");
+            Pass(Staging() == 0 && installs == 1 && (bool)Api()["canApply"], "cancel clears staged files and allows retry");
+        }
+    }
+
+    private static int Main(string[] args)
+    {
+        try
+        {
+            lab = args[0];
+            catalog = "http://127.0.0.1:" + args[1];
+            api = "http://127.0.0.1:" + args[2];
+            using (var server = new HttpListener())
+            {
+                server.Prefixes.Add(api + "/");
+                server.Start();
+                panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
+                typeof(ControlPanel).GetField("server", Private).SetValue(panel, server);
+                typeof(ControlPanel).GetField("token", Private).SetValue(panel, Token);
+                var thread = new Thread(() => typeof(ControlPanel).GetMethod("Listen", Private).Invoke(panel, null)) { IsBackground = true };
+                thread.Start();
+                try { CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); }
+                finally { server.Close(); thread.Join(3000); }
+            }
+            return 0;
+        }
+        catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+}

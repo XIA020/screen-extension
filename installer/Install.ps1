@@ -2,6 +2,7 @@
 param(
     [switch]$PrepareSecondDisplay,
     [switch]$Uninstall,
+    [switch]$ReleaseUpdate,
     [switch]$MigrateIndependentSunshine,
     [switch]$RollbackIndependentSunshine,
     [switch]$RollbackManagedHost,
@@ -33,7 +34,10 @@ function Assert-ExecutionContext([string]$Root) {
     return $null
 }
 
-if ($PrepareSecondDisplay -and $Uninstall) {
+if (($PrepareSecondDisplay -and $Uninstall) -or
+    ($ReleaseUpdate -and ($PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
+        $RollbackIndependentSunshine -or $RollbackManagedHost -or $InstallVirtualCameraAddon -or
+        $UninstallVirtualCameraAddon -or !$InstallerSource))) {
     throw 'Conflicting installer options（安装参数冲突）。'
 }
 $isolatedBase = Assert-ExecutionContext $IsolatedRoot
@@ -336,9 +340,14 @@ function Unregister-CameraCom([string]$DllPath) {
 
 $uninstallKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
 
-function Set-AppUninstallRegistration([string]$AppDir, [string]$Version = '0.2.0') {
+function Set-AppUninstallRegistration([string]$AppDir) {
     $setupExe = Join-Path $AppDir 'TabletDisplay-Setup.exe'
     $cameraExe = Join-Path $AppDir 'CameraPreview.exe'
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($cameraExe)
+    $Version = $versionInfo.ProductVersion
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+        throw 'Missing application version（控制台载荷缺少有效的应用版本）。'
+    }
     $uninstallCmd = '"{0}" --uninstall' -f $setupExe
     $quietUninstallCmd = '"{0}" --uninstall --quiet' -f $setupExe
     $icon = '"{0}",0' -f $cameraExe
@@ -1412,6 +1421,36 @@ function Assert-UpgradeStep([string]$Step) {
     }
 }
 
+function Assert-ReleaseUpdateIdle([string]$Target) {
+    if (!$ReleaseUpdate) { return }
+    if ($isolatedBase) {
+        if ((Read-StandinState).activeStream) {
+            throw 'Active stream detected（串流正在进行，请结束串流后重试安装）。'
+        }
+        return
+    }
+    $basePorts = @(47989, 49989)
+    foreach ($name in 'managed.json','existing-sunshine.json') {
+        $profilePath = Join-Path $Target $name
+        if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
+            $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+            if ($profile.sunshineConfig -and (Test-Path -LiteralPath $profile.sunshineConfig -PathType Leaf) -and
+                ((Get-Content -LiteralPath $profile.sunshineConfig -Raw) -match '(?m)^\s*port\s*=\s*(\d+)\s*(?:#.*)?$')) {
+                $basePorts += [int]$Matches[1]
+            }
+        }
+    }
+    $ports = @($basePorts | ForEach-Object { ($_ + 9)..($_ + 11) })
+    $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+    $udp = $network.GetActiveUdpListeners()
+    $viewers = $network.GetActiveTcpConnections() | Where-Object {
+        $_.LocalEndPoint.Port -eq 47996 -and $_.State -eq [Net.NetworkInformation.TcpState]::Established
+    }
+    if ($viewers -or @($udp | Where-Object { $_.Port -in $ports }).Count) {
+        throw 'Active stream detected（串流正在进行，请结束串流后重试安装）。'
+    }
+}
+
 function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$RegisterUninstall) {
     $required = 'CameraPreview.exe','ControlPanel.html','launch.ps1'
     $files = $required + @(
@@ -1477,13 +1516,26 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
         }
     }
 
+    $previousUninstallReg = if ($RegisterUninstall) { Get-AppUninstallRegistration } else { $null }
+    if ($ReleaseUpdate) {
+        if ($previousUninstallReg.InstallLocation -and $previousUninstallReg.InstallLocation -ne $Target) {
+            throw 'Existing uninstall registration belongs to another installation（检测到另一份安装，无法安全更新）。'
+        }
+        $installedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Target 'CameraPreview.exe')).ProductVersion
+        if ($installedVersion -notmatch '^\d+\.\d+\.\d+$') { $installedVersion = $previousUninstallReg.DisplayVersion }
+        $payloadVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($sources['CameraPreview.exe']).ProductVersion
+        if ($payloadVersion -notmatch '^\d+\.\d+\.\d+$' -or
+            ($installedVersion -match '^\d+\.\d+\.\d+$' -and [version]$payloadVersion -le [version]$installedVersion)) {
+            throw 'Update version is not newer（安装包版本无效或低于、等于已安装版本）。'
+        }
+    }
+
     $backup = Join-Path $Target ('panel-update-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $backup
     $changes = New-Object 'System.Collections.Generic.List[object]'
     $attemptedRules = New-Object 'System.Collections.Generic.List[object]'
     $addedHost = $false
     $keepBackup = $false
-    $previousUninstallReg = if ($RegisterUninstall) { Get-AppUninstallRegistration } else { $null }
     $uninstallRegModified = $false
     try {
         foreach ($name in $files) {
@@ -1496,6 +1548,7 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
             Get-ChildItem -LiteralPath (Join-Path $backup 'live-audio-host') -Recurse -File -Force |
                 ForEach-Object { Clear-CopiedReadOnly $_.FullName }
         }
+        Assert-ReleaseUpdateIdle $Target
         Stop-ProcessesAtPaths -ProcessName 'CameraPreview.exe' -ExactPaths @((Join-Path $Target 'CameraPreview.exe'))
         if (!$hostExists) {
             [IO.Directory]::Move((Join-Path $backup 'live-audio-host'), $installedHost)
@@ -1642,6 +1695,8 @@ if ($Uninstall) {
         Remove-OwnedCable $localPrototypeDir
         Remove-CameraAddon $localPrototypeDir ${function:Unregister-CameraCom}
         Remove-CapturePayload $localPrototypeDir (Join-Path $PSScriptRoot 'app')
+        $registration = Get-AppUninstallRegistration
+        if ($registration.InstallLocation -eq $localPrototypeDir) { Remove-AppUninstallRegistration }
         exit 0
     }
     Invoke-AppUninstall
@@ -1674,7 +1729,12 @@ if (!$isolatedBase -and !$service -and (Get-Process sunshine -ErrorAction Silent
     throw 'Existing Sunshine running（请先退出正在运行的 Sunshine，再重试）。'
 }
 
-if (!$PrepareSecondDisplay) { $null = New-Item -ItemType Directory -Path $app,$logs -Force }
+if ($ReleaseUpdate -and !$localUpgrade -and (!$service -or $existing -or
+    !(Test-Path -LiteralPath (Join-Path $app 'managed.json') -PathType Leaf) -or
+    !(Test-Path -LiteralPath (Join-Path $app 'pairing-secret') -PathType Leaf))) {
+    throw 'Existing installation not found（找不到可原地更新的安装）。'
+}
+if (!$PrepareSecondDisplay -and !$ReleaseUpdate) { $null = New-Item -ItemType Directory -Path $app,$logs -Force }
 
 # 覆盖升级路径
 $hasManagedMarker = Test-Path -LiteralPath (Join-Path $app 'managed.json') -PathType Leaf
@@ -1682,6 +1742,7 @@ $hasPairingSecret = Test-Path -LiteralPath (Join-Path $app 'pairing-secret') -Pa
 if (!$PrepareSecondDisplay -and $service -and !$existing -and $hasManagedMarker -and $hasPairingSecret) {
     Write-Host "Upgrade target: $app; branch: managed; service: $serviceExe"
     Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall
+    if ($ReleaseUpdate) { exit 11 }
     $managedSunshineExe = Join-Path $sunshine 'sunshine.exe'
     if (Test-Path -LiteralPath $managedSunshineExe -PathType Leaf) {
         Enable-SecondDisplayPorts $managedSunshineExe -ForceUpdate
@@ -1717,7 +1778,8 @@ if ($PrepareSecondDisplay) {
             throw 'Interrupted independent Sunshine migration journal detected（检测到未完成的独立宿主迁移记录；请使用 -MigrateIndependentSunshine 续接完成，或使用 -RollbackIndependentSunshine 回滚至原服务）。'
         }
         Write-Host "Upgrade target: $localPrototypeDir; branch: local-prototype; service: $serviceExe; migrate: $([bool]($MigrateIndependentSunshine -or $localMigrated))"
-        Update-ExistingPanel $localPrototypeDir (Join-Path $PSScriptRoot 'app')
+        Update-ExistingPanel $localPrototypeDir (Join-Path $PSScriptRoot 'app') -RegisterUninstall:$ReleaseUpdate
+        if ($ReleaseUpdate) { exit 11 }
         if (Test-Path -LiteralPath $driverConfig -PathType Leaf) { Add-WideDisplayMode $driverConfig }
         Install-SecondDisplayTasks
         Enable-SecondDisplayPorts $existingExe

@@ -1,0 +1,82 @@
+﻿const http = require('node:http');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+
+const [, , portFile, executable] = process.argv;
+const bytes = fs.readFileSync(executable);
+const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
+const digest = sha256(bytes);
+const invalidSigned = Buffer.from(bytes);
+const certificateTable = invalidSigned.readUInt32LE(0x3c) + 24 + 144;
+invalidSigned.writeUInt32LE(invalidSigned.length, certificateTable);
+invalidSigned.writeUInt32LE(8, certificateTable + 4);
+const packageName = 'TabletDisplay-Setup-win-x64.exe';
+const hits = new Map();
+
+const server = http.createServer((request, response) => {
+    const [scenario, route] = request.url.split('/').slice(1);
+    if (scenario === 'stats') return response.end(JSON.stringify(Object.fromEntries(hits)));
+    hits.set(request.url, (hits.get(request.url) || 0) + 1);
+    const base = 'http://127.0.0.1:' + server.address().port + '/' + scenario;
+    if (route === 'catalog') {
+        const asset = (name, path) => ({ name, browser_download_url: base + '/' + path });
+        const row = (tag, flags = {}) => ({
+            tag_name: tag,
+            draft: false,
+            prerelease: false,
+            published_at: '2026-11-28T10:00:00Z',
+            body: '<b>Update notes</b>\ncontact@example.com token=hidden https://example.com/private',
+            assets: [
+                scenario === 'wrong-arch' ? asset('TabletDisplay-Setup-win-arm64.exe', 'package') :
+                    scenario === 'wrong-source' ? {name: packageName, browser_download_url: 'http://example.invalid/setup.exe'} :
+                        asset(packageName, 'package'),
+                ...(scenario === 'missing-list' ? [] : [asset('SHA256SUMS.txt', 'sums')]),
+                asset('TabletDisplay-Android-v12.10.apk', 'android')
+            ],
+            ...flags
+        });
+        let catalog = [
+            row('v8.0.0', {draft: true}),
+            row('v7.0.0', {prerelease: true}),
+            row('v6.0.0-rc.1'),
+            row('v0.3.1'),
+            row('0.3.0')
+        ];
+        if (scenario === '503' || scenario === '404') {
+            response.writeHead(Number(scenario));
+            return response.end();
+        }
+        if (scenario === 'current') catalog = [row('v0.3.0'), row('0.2.9')];
+        if (scenario === 'only-test') catalog = catalog.slice(0, 3);
+        if (scenario === 'empty') catalog = [];
+        if (scenario === 'wrong-version') catalog = [row('v0.3.2')];
+        if (scenario === 'timeout') return;
+        const send = () => response.end(JSON.stringify(catalog));
+        return scenario === 'slow' ? setTimeout(send, 1400) : send();
+    }
+    if (route === 'sums') {
+        const name = scenario === 'missing-line' ? 'other.exe' : packageName;
+        return response.end('\ufeff' + (scenario === 'bad-signature' ? sha256(invalidSigned) : digest) + '  ' + name + '\r\n');
+    }
+    if (route === 'package') {
+        if (scenario === 'bad-signature') return response.end(invalidSigned);
+        if (scenario === 'redirect') {
+            response.writeHead(302, { Location: base + '/download' });
+            return response.end();
+        }
+        if (scenario === 'bad-redirect') {
+            response.writeHead(302, { Location: 'http://example.invalid/file' });
+            return response.end();
+        }
+        if (scenario === 'tamper') {
+            const changed = Buffer.from(bytes);
+            changed[0] ^= 0xff;
+            return response.end(changed);
+        }
+        return response.end(bytes);
+    }
+    if (route === 'download') return response.end(bytes);
+    response.writeHead(404);
+    response.end();
+});
+server.listen(0, '127.0.0.1', () => fs.writeFileSync(portFile, String(server.address().port)));

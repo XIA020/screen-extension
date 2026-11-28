@@ -1,0 +1,554 @@
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+internal sealed class ReleaseUpdateManager : IDisposable
+{
+    private const string Repository = "/XIA020/screen-extension/releases";
+    private const string SumsName = "SHA256SUMS.txt";
+    private const string DownloadPrefix = "TabletDisplay-Update-";
+    private const int PackageLimit = 512 * 1024 * 1024;
+    private static readonly Uri Official = new Uri("https://api.github.com/repos" + Repository + "?per_page=100");
+    private static readonly Regex PackageName = new Regex(
+        @"^TabletDisplay-Setup(?:-(?:win(?:dows)?-)?(?:x64|amd64))?\.exe$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private readonly object gate = new object();
+    private readonly Uri catalog;
+    private readonly string tempRoot;
+    private readonly Func<bool> streaming;
+    private readonly Func<string, Process> launch;
+    private readonly bool fixture;
+    private bool busy, disposed;
+    private string state = "idle", message = "等待检查更新";
+    private Version deferred;
+    private Release release;
+    private Download staged;
+    private long received, total;
+
+    internal ReleaseUpdateManager(Func<bool> streaming)
+        : this(Official, Path.GetTempPath(), streaming, null) { }
+
+    internal ReleaseUpdateManager(Uri catalog, string tempRoot, Func<bool> streaming, Func<string, Process> launch)
+    {
+        fixture = launch != null;
+        if (fixture ? !IsLoopback(catalog) : !Official.Equals(catalog))
+            throw new ArgumentException("Invalid release catalog.");
+        this.catalog = catalog;
+        this.tempRoot = tempRoot;
+        this.streaming = streaming;
+        this.launch = launch ?? StartSetup;
+    }
+
+    internal object Describe()
+    {
+        lock (gate)
+            return new {
+                state, message, busy, received, total,
+                currentVersion = AppVersion.Number,
+                newVersion = release == null ? null : release.Version.ToString(),
+                publishedAt = release == null ? null : release.PublishedAt,
+                notes = release == null ? null : release.Notes,
+                windowsAsset = release == null ? null : release.Package.name,
+                androidVersion = release == null ? null : release.AndroidVersion,
+                androidHint = release == null || release.AndroidVersion == null ? null :
+                    "在 Android 设备上覆盖安装同签名 APK，以保留配对和数据。",
+                remind = release != null && deferred != release.Version && state != "installing",
+                canApply = !busy && release != null && state != "installing" && state != "complete"
+            };
+    }
+
+    internal void BeginCheck(bool manual)
+    {
+        lock (gate)
+        {
+            if (disposed || (state == "installing" || state == "complete")) return;
+            if (manual) deferred = null;
+            if (busy) return;
+            busy = true;
+            SetStatus("checking", "正在检查正式发布渠道…");
+            ThreadPool.QueueUserWorkItem(_ => {
+                if (!manual && !fixture) CleanExpiredDownloads();
+                Check();
+            });
+        }
+    }
+
+    internal void Defer(string version)
+    {
+        lock (gate)
+        {
+            if (!MatchesRelease(version) || busy || (state == "installing" || state == "complete")) return;
+            deferred = release.Version;
+        }
+    }
+
+    internal void BeginApply(string version)
+    {
+        lock (gate)
+        {
+            if (disposed || busy || state == "installing" || state == "complete" || !MatchesRelease(version)) return;
+            busy = true;
+            deferred = null;
+            received = total = 0;
+            SetStatus(staged == null ? "downloading" : "verifying",
+                staged == null ? "正在下载安装包和校验清单…" : "正在复核已下载的安装包…");
+            ThreadPool.QueueUserWorkItem(_ => Apply());
+        }
+    }
+
+    private bool MatchesRelease(string version)
+    {
+        return release != null && release.Version.ToString() == version;
+    }
+
+    private void Check()
+    {
+        Release found = null;
+        string result, detail;
+        bool stable = false, compatible = false;
+        try
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+            var rows = serializer.Deserialize<ReleaseRow[]>(ReadText(catalog, RequestKind.Catalog, 8 * 1024 * 1024, 5000));
+            if (rows == null) throw new InvalidDataException();
+            bool supportsWindowsX64 = Environment.Is64BitProcess && SupportsWindows11();
+            foreach (var row in rows)
+            {
+                Version version;
+                if (row == null || row.draft != false || row.prerelease != false ||
+                    !TryStableVersion(row.tag_name, out version)) continue;
+                stable = true;
+                var assets = (row.assets ?? new Asset[0]).Where(asset => asset != null && asset.name != null).ToArray();
+                var installers = assets.Where(asset => PackageName.IsMatch(asset.name)).ToArray();
+                if (installers.Length != 1 || !supportsWindowsX64) continue;
+                compatible = true;
+                if (version <= AppVersion.Current || found != null && version <= found.Version) continue;
+                var android = assets.FirstOrDefault(asset => asset.name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase));
+                var androidTag = android == null ? Match.Empty : Regex.Match(android.name, @"(?:^|[-_v])([0-9]+(?:\.[0-9]+){1,2})(?=[-_.])");
+                DateTimeOffset published;
+                found = new Release {
+                    Version = version, Notes = CleanNotes(row.body), Package = installers[0],
+                    Checksum = assets.SingleOrDefault(asset => asset.name == SumsName),
+                    PublishedAt = DateTimeOffset.TryParse(row.published_at, out published) ? published.ToString("o") : null,
+                    AndroidVersion = android == null ? null : androidTag.Success ? androidTag.Groups[1].Value : version.ToString()
+                };
+            }
+            result = found != null ? "available" : compatible ? "current" : "no-release";
+            detail = found != null ? "有可用的正式更新" : compatible ? "当前已是最新版" :
+                stable ? "暂无适用于 Windows x64 的正式安装包" : "暂无已发布的正式版";
+        }
+        catch (WebException error)
+        {
+            var response = error.Response as HttpWebResponse;
+            if (response != null)
+            {
+                using (response) detail = "正式发布渠道暂不可用（HTTP " + (int)response.StatusCode + "）";
+                result = "unavailable";
+            }
+            else
+            {
+                result = "offline";
+                detail = "当前离线或连接超时，无法检查更新";
+            }
+        }
+        catch (Exception)
+        {
+            result = "unavailable";
+            detail = "正式发布渠道暂不可用，无法读取发布信息";
+        }
+        Download old = null;
+        lock (gate)
+        {
+            if (disposed || found == null || release == null || !found.SameAssets(release))
+            {
+                old = staged;
+                staged = null;
+            }
+            release = found;
+            busy = false;
+            if (staged != null)
+                SetStatus("waiting-stream", "已校验，等待串流结束后覆盖安装");
+            else
+                SetStatus(result, detail);
+        }
+        if (old != null) old.Cleanup();
+    }
+
+    private void Apply()
+    {
+        Download download = null;
+        bool retain = false;
+        Process installer = null;
+        try
+        {
+            lock (gate) { download = staged; staged = null; }
+            if (download == null)
+            {
+                if (release.Checksum == null) throw new UpdateError("正式发布缺少 SHA256SUMS.txt 校验清单");
+                Uri sums = AssetUri(release.Checksum);
+                Uri package = AssetUri(release.Package);
+                download = new Download(tempRoot, release.Package.name);
+                CopyAsset(sums, download.SumPath, 256 * 1024, 10000, false);
+                download.ExpectedHash = ReadHash(File.ReadAllText(download.SumPath), release.Package.name);
+                CopyAsset(package, download.PackagePath, PackageLimit, 180000, true);
+            }
+
+            SetStatus("verifying", "正在验证 SHA-256 和安装包签名…");
+            using (var file = new FileStream(download.PackagePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                using (var sha = SHA256.Create())
+                {
+                    var actual = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "");
+                    if (!string.Equals(actual, download.ExpectedHash, StringComparison.OrdinalIgnoreCase))
+                        throw new UpdateError("安装包 SHA-256 校验失败，已取消安装");
+                }
+                bool hasEmbeddedSignature = VerifyPackage(file, download.PackagePath, release.Version);
+                VerifySignature(download.PackagePath, hasEmbeddedSignature);
+                if (streaming())
+                {
+                    lock (gate)
+                    {
+                        if (disposed) return;
+                        staged = download;
+                        retain = true;
+                        SetStatus("waiting-stream", "已校验，等待串流结束后覆盖安装");
+                    }
+                    return;
+                }
+                lock (gate)
+                {
+                    if (disposed) return;
+                    SetStatus("installing", "正在启动安装程序，请在 Windows 中确认");
+                }
+                installer = launch(download.PackagePath);
+            }
+            if (installer != null)
+            {
+                using (installer)
+                {
+                    installer.WaitForExit();
+                    if (installer.ExitCode != 0)
+                        throw new UpdateError("安装未完成（退出码 " + installer.ExitCode + "），可以重试");
+                }
+            }
+            SetStatus("complete", "安装程序已完成，请重新打开控制台");
+        }
+        catch (UpdateError error) { SetStatus("error", error.Message); }
+        catch (Win32Exception error)
+        {
+            SetStatus("error", error.NativeErrorCode == 1223 ? "已取消安装，可以重试" : "无法启动安装程序，可以重试");
+        }
+        catch (WebException error)
+        {
+            if (error.Response != null) error.Response.Close();
+            SetStatus("error", "下载安装包或校验清单失败，请检查网络后重试");
+        }
+        catch (Exception) { SetStatus("error", "更新未完成，无法读取或验证安装包，可以重试"); }
+        finally
+        {
+            if (!retain && download != null) download.Cleanup();
+            lock (gate) busy = false;
+        }
+    }
+
+    private void SetStatus(string next, string detail)
+    {
+        lock (gate) { state = next; message = detail; }
+    }
+
+    private static bool SupportsWindows11()
+    {
+        int build;
+        object registeredBuild = Microsoft.Win32.Registry.GetValue(
+            @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber", null);
+        return Environment.OSVersion.Platform == PlatformID.Win32NT &&
+            int.TryParse(registeredBuild as string, out build) && build >= 22000;
+    }
+
+    private static bool TryStableVersion(string tag, out Version version)
+    {
+        version = null;
+        if (tag == null || !Regex.IsMatch(tag, @"^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z"))
+            return false;
+        return Version.TryParse(tag.TrimStart('v').Split('+')[0], out version);
+    }
+
+    private static string CleanNotes(string raw)
+    {
+        string value = WebUtility.HtmlDecode((raw ?? "").Substring(0, Math.Min((raw ?? "").Length, 6000)));
+        value = Regex.Replace(value, @"<!--.*?(?:-->|\z)|<[^>]*>", "", RegexOptions.Singleline);
+        value = Regex.Replace(value, @"(?i)(?:https?://|mailto:)\S+|\b\S+@\S+\.[a-z]{2,}\b|\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*\S+", "[已隐藏]");
+        value = new string(value.Where(ch => ch == '\n' || !char.IsControl(ch) &&
+            char.GetUnicodeCategory(ch) != System.Globalization.UnicodeCategory.Format).ToArray()).Trim();
+        return value.Length <= 1600 ? value : value.Substring(0, 1600) + "…";
+    }
+
+    private enum RequestKind { Catalog, Asset }
+
+    private Uri AssetUri(Asset asset)
+    {
+        Uri uri;
+        if (!Uri.TryCreate(asset.browser_download_url, UriKind.Absolute, out uri) ||
+            !Allowed(uri, RequestKind.Asset, 0) ||
+            !fixture && !uri.AbsolutePath.EndsWith("/" + asset.name, StringComparison.Ordinal))
+            throw new UpdateError("正式发布的下载地址不受信任");
+        return uri;
+    }
+
+    private static bool IsLoopback(Uri uri)
+    {
+        return uri != null && uri.IsAbsoluteUri && uri.Scheme == "http" &&
+            uri.Host == "127.0.0.1" && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0;
+    }
+
+    private bool Allowed(Uri uri, RequestKind kind, int redirect)
+    {
+        if (fixture) return IsLoopback(uri) && uri.Port == catalog.Port;
+        if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
+            return false;
+        if (kind == RequestKind.Catalog) return Official.Equals(uri);
+        if (uri.Host == "github.com")
+            return uri.AbsolutePath.StartsWith(Repository + "/download/", StringComparison.OrdinalIgnoreCase);
+        return redirect > 0 && (uri.Host == "release-assets.githubusercontent.com" || uri.Host == "objects.githubusercontent.com");
+    }
+
+    private string ReadText(Uri uri, RequestKind kind, int limit, int timeout)
+    {
+        using (var output = new MemoryStream())
+        {
+            Transfer(uri, kind, output, limit, timeout, false);
+            return Encoding.UTF8.GetString(output.ToArray()).TrimStart('\uFEFF');
+        }
+    }
+
+    private void CopyAsset(Uri uri, string path, int limit, int timeout, bool progress)
+    {
+        using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            Transfer(uri, RequestKind.Asset, output, limit, timeout, progress);
+    }
+
+    private void Transfer(Uri uri, RequestKind kind, Stream output, int limit, int timeout, bool progress)
+    {
+        var clock = Stopwatch.StartNew();
+        for (int hop = 0; hop <= 4; hop++)
+        {
+            if (!Allowed(uri, kind, hop)) throw new UpdateError("拒绝不受信任的下载重定向");
+            int remaining = timeout - (int)clock.ElapsedMilliseconds;
+            if (remaining <= 0) throw new WebException("Timeout.", WebExceptionStatus.Timeout);
+            var request = (HttpWebRequest)WebRequest.Create(uri);
+            request.Proxy = fixture ? null : request.Proxy;
+            request.AllowAutoRedirect = false;
+            request.Timeout = remaining;
+            request.ReadWriteTimeout = Math.Min(remaining, 5000);
+            request.UserAgent = "TabletDisplay/" + AppVersion.Number;
+            using (new Timer(_ => request.Abort(), null, remaining, Timeout.Infinite))
+            using (var response = (HttpWebResponse)request.GetResponse())
+            {
+                int status = (int)response.StatusCode;
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                {
+                    Uri target;
+                    if (!Uri.TryCreate(uri, response.Headers["Location"], out target))
+                        throw new UpdateError("下载重定向地址无效");
+                    uri = target;
+                    continue;
+                }
+                if (status != 200 || response.ContentLength > limit)
+                    throw new UpdateError("发布文件响应无效或超过大小限制");
+                long count = 0;
+                if (progress) lock (gate) total = Math.Max(0, response.ContentLength);
+                using (var body = response.GetResponseStream())
+                {
+                    var buffer = new byte[64 * 1024];
+                    int length;
+                    while ((length = body.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        count += length;
+                        if (count > limit) throw new UpdateError("发布文件超过大小限制");
+                        output.Write(buffer, 0, length);
+                        if (progress) lock (gate) received = count;
+                    }
+                }
+                if (response.ContentLength >= 0 && count != response.ContentLength)
+                    throw new UpdateError("发布文件下载不完整");
+                return;
+            }
+        }
+        throw new UpdateError("下载重定向次数过多");
+    }
+
+    private static string ReadHash(string text, string name)
+    {
+        string hash = null;
+        foreach (string line in text.Split('\n'))
+        {
+            var match = Regex.Match(line.Trim(), @"^([a-fA-F0-9]{64})[ \t]+\*?(.+)$");
+            if (!match.Success || !string.Equals(match.Groups[2].Value, name, StringComparison.Ordinal)) continue;
+            if (hash != null) throw new UpdateError("SHA256SUMS.txt 含有重复的安装包校验条目");
+            hash = match.Groups[1].Value;
+        }
+        if (hash == null) throw new UpdateError("SHA256SUMS.txt 中缺少该安装包的校验条目");
+        return hash;
+    }
+
+    private static bool VerifyPackage(Stream file, string path, Version expected)
+    {
+        bool signed;
+        using (var reader = new BinaryReader(file, Encoding.UTF8, true))
+        {
+            if (file.Length < 64) throw new UpdateError("安装包格式无效");
+            file.Position = 0;
+            if (reader.ReadUInt16() != 0x5a4d) throw new UpdateError("安装包格式无效");
+            file.Position = 0x3c;
+            int pe = reader.ReadInt32();
+            if (pe < 64 || pe > file.Length - 6) throw new UpdateError("安装包格式无效");
+            file.Position = pe;
+            if (reader.ReadUInt32() != 0x4550 || reader.ReadUInt16() != 0x8664)
+                throw new UpdateError("安装包与 Windows x64 不兼容");
+            const int coffHeader = 24, securityDirectory = 144;
+            file.Position = (long)pe + 20;
+            int optionalSize = reader.ReadUInt16();
+            long optionalStart = (long)pe + coffHeader;
+            if (optionalSize < securityDirectory + 8 || optionalStart + optionalSize > file.Length)
+                throw new UpdateError("安装包格式无效");
+            file.Position = optionalStart;
+            if (reader.ReadUInt16() != 0x20b) throw new UpdateError("安装包与 Windows x64 不兼容");
+            file.Position = optionalStart + securityDirectory;
+            uint certificateOffset = reader.ReadUInt32(), certificateSize = reader.ReadUInt32();
+            signed = certificateOffset != 0 || certificateSize != 0;
+        }
+        Version embedded;
+        if (!TryStableVersion(FileVersionInfo.GetVersionInfo(path).ProductVersion, out embedded) || embedded != expected)
+            throw new UpdateError("安装包版本与正式发布版本不一致");
+        return signed;
+    }
+
+    private static void VerifySignature(string path, bool hasEmbeddedSignature)
+    {
+        var command = "$ProgressPreference='SilentlyContinue'; (Get-AuthenticodeSignature -LiteralPath '" + path.Replace("'", "''") + "').Status.ToString()";
+        var info = new ProcessStartInfo {
+            FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+        };
+        using (var process = Process.Start(info))
+        {
+            if (!process.WaitForExit(20000))
+            {
+                process.Kill();
+                throw new UpdateError("安装包签名校验超时");
+            }
+            string status = process.StandardOutput.ReadToEnd().Trim();
+            if (process.ExitCode != 0 || status != "Valid" && (status != "NotSigned" || hasEmbeddedSignature))
+                throw new UpdateError("安装包 Authenticode 签名无效，已取消安装");
+        }
+    }
+
+    private static Process StartSetup(string path)
+    {
+        return Process.Start(new ProcessStartInfo {
+            FileName = path, Arguments = "--release-update", WorkingDirectory = Path.GetDirectoryName(path),
+            UseShellExecute = true, Verb = "runas"
+        });
+    }
+
+    public void Dispose()
+    {
+        Download old;
+        lock (gate) { disposed = true; old = staged; staged = null; }
+        if (old != null) old.Cleanup();
+    }
+
+    private void CleanExpiredDownloads()
+    {
+        // A successful upgrade closes the panel. Clean its staging files on a later launch.
+        try
+        {
+            foreach (string path in Directory.EnumerateDirectories(tempRoot, DownloadPrefix + "*"))
+            {
+                Guid id;
+                string name = Path.GetFileName(path);
+                if (!name.StartsWith(DownloadPrefix, StringComparison.Ordinal) ||
+                    !Guid.TryParseExact(name.Substring(DownloadPrefix.Length), "N", out id) ||
+                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+                    Directory.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddDays(-1))
+                    continue;
+                foreach (string file in Directory.EnumerateFiles(path))
+                {
+                    string entry = Path.GetFileName(file);
+                    if (entry == SumsName || PackageName.IsMatch(entry)) File.Delete(file);
+                }
+                if (!Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private sealed class Download
+    {
+        private readonly string directory;
+        internal readonly string PackagePath, SumPath;
+        internal string ExpectedHash;
+
+        internal Download(string root, string name)
+        {
+            directory = Path.Combine(root, DownloadPrefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            PackagePath = Path.Combine(directory, name);
+            SumPath = Path.Combine(directory, SumsName);
+        }
+
+        internal void Cleanup()
+        {
+            try { File.Delete(PackagePath); File.Delete(SumPath); Directory.Delete(directory); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private sealed class UpdateError : Exception
+    {
+        internal UpdateError(string message) : base(message) { }
+    }
+
+    private sealed class Release
+    {
+        internal Version Version;
+        internal string Notes, PublishedAt, AndroidVersion;
+        internal Asset Package, Checksum;
+
+        internal bool SameAssets(Release other)
+        {
+            return Version == other.Version && Package.name == other.Package.name &&
+                Package.browser_download_url == other.Package.browser_download_url &&
+                Checksum != null && other.Checksum != null &&
+                Checksum.browser_download_url == other.Checksum.browser_download_url;
+        }
+    }
+
+    private sealed class ReleaseRow
+    {
+        public bool? draft { get; set; }
+        public bool? prerelease { get; set; }
+        public string tag_name { get; set; }
+        public string body { get; set; }
+        public string published_at { get; set; }
+        public Asset[] assets { get; set; }
+    }
+
+    private sealed class Asset
+    {
+        public string name { get; set; }
+        public string browser_download_url { get; set; }
+    }
+}

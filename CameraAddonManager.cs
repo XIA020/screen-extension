@@ -16,7 +16,8 @@ internal sealed class CameraAddonManager
     internal const string ComPath = @"virtual-camera\Source\VCamNetSampleSource.comhost.dll";
     internal const string ArchiveName = "TabletDisplay-VirtualCamera-win-x64.zip";
     private static readonly Uri OfficialReleases = new Uri("https://api.github.com/repos/XIA020/screen-extension/releases");
-    private static readonly Version PanelVersion = new Version(0, 2, 0);
+    // The 0.3 panel retains the existing camera process and frame protocol.
+    private static readonly Version LegacyCameraContract = new Version(0, 2, 0);
     private readonly object sync = new object();
     private readonly string appDirectory, temporaryRoot;
     private readonly Uri releases;
@@ -271,7 +272,10 @@ internal sealed class CameraAddonManager
                     !Version.TryParse(manifest.minPanelVersion, out lower) ||
                     !Version.TryParse(manifest.maxPanelVersion, out upper) || lower > upper)
                     throw new InvalidDataException("摄像头组件版本清单无效。");
-                return manifest.architecture == "win-x64" && lower <= PanelVersion && PanelVersion <= upper;
+                return manifest.architecture == "win-x64" &&
+                    (lower <= AppVersion.Current && AppVersion.Current <= upper ||
+                     AppVersion.Current.Major == 0 && AppVersion.Current.Minor == 3 &&
+                     lower <= LegacyCameraContract && LegacyCameraContract <= upper);
             }
         }
     }

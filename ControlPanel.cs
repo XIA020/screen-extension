@@ -83,6 +83,8 @@ internal sealed class ControlPanel : IDisposable
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool UnhookWinEvent(IntPtr hook);
 
+    private readonly ReleaseUpdateManager releaseUpdate;
+
     public ControlPanel(CameraPreview owner)
     {
         this.owner = owner;
@@ -133,6 +135,7 @@ internal sealed class ControlPanel : IDisposable
             }
         }
         primaryBasePort = ReadConfiguredBasePort(primaryConfigPath, 47989);
+        releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate);
         server.Prefixes.Add(Origin + "/");
         server.Start();
         using (var process = Process.GetCurrentProcess())
@@ -166,6 +169,7 @@ internal sealed class ControlPanel : IDisposable
         moveHook = SetWinEventHook(0x000b, 0x000b, IntPtr.Zero, windowEvent, 0, 0, 2);
         locationHook = SetWinEventHook(0x800b, 0x800b, IntPtr.Zero, windowEvent, 0, 0, 2);
         new Thread(Listen) { IsBackground = true }.Start();
+        releaseUpdate.BeginCheck(false);
         string captureData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             @"TabletDisplay\second-display\audio-capture");
         if (HasPrimaryIdentityRecovery(captureData))
@@ -365,7 +369,8 @@ internal sealed class ControlPanel : IDisposable
             bool isPageWatch = route == "/panel-page" && context.Request.HttpMethod == "GET";
             bool isAudioStatus = route == "/audio-mode" && context.Request.HttpMethod == "GET";
             bool isCameraAddon = route == "/camera-addon" || route == "/camera-addon/install";
-            if (isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
+            bool isReleaseUpdate = route == "/update" || route.StartsWith("/update/", StringComparison.Ordinal);
+            if (isReleaseUpdate || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
                  route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
@@ -444,6 +449,9 @@ internal sealed class ControlPanel : IDisposable
                     return;
                 case "/panel-page":
                     WatchPanelPage(request.QueryString["page"], response);
+                    return;
+                case "/update":
+                    Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
                     return;
                 case "/camera-addon":
                     Reply(response, new JavaScriptSerializer().Serialize(owner.CameraAddon.Describe()));
@@ -634,6 +642,14 @@ internal sealed class ControlPanel : IDisposable
                     RelayPairing(response, new JavaScriptSerializer().Serialize(new {
                         pin = pin, pairing_id = id, name = pairingName.Length == 0 ? "未命名设备" : pairingName
                     }), secondDisplay: secondDisplay);
+                    return;
+                case "/update/check":
+                case "/update/defer":
+                case "/update/apply":
+                    if (route == "/update/check") releaseUpdate.BeginCheck(true);
+                    else if (route == "/update/defer") releaseUpdate.Defer(request.QueryString["version"]);
+                    else releaseUpdate.BeginApply(request.QueryString["version"]);
+                    Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
                     return;
                 case "/camera-addon/install":
                     owner.CameraAddon.BeginInstall();
@@ -875,6 +891,14 @@ internal sealed class ControlPanel : IDisposable
         }
     }
 
+    private bool HasStreamForUpdate()
+    {
+        return HasControlViewer(1) || HasControlViewer(2) ||
+            nearby.HasPendingConnection(1) || nearby.HasPendingConnection(2) ||
+            HasStreamTransportOnPort(ReadConfiguredBasePort(primaryConfigPath, primaryBasePort) + 9) ||
+            HasActiveStreamTransport(1) || HasActiveStreamTransport(2);
+    }
+
     private bool IsSlotOccupied(int slot)
     {
         return HasControlViewer(slot) || HasActiveStreamTransport(slot);
@@ -890,7 +914,11 @@ internal sealed class ControlPanel : IDisposable
     {
         // The host can keep its Desktop application open after the viewer
         // disconnects. The video/control/audio UDP listeners track streaming.
-        int videoPort = slot == 1 ? 47998 : 49998;
+        return HasStreamTransportOnPort(slot == 1 ? 47998 : 49998);
+    }
+
+    private static bool HasStreamTransportOnPort(int videoPort)
+    {
         try
         {
             return IPGlobalProperties.GetIPGlobalProperties().GetActiveUdpListeners()
@@ -2839,6 +2867,7 @@ internal sealed class ControlPanel : IDisposable
     public void Dispose()
     {
         closing = true;
+        releaseUpdate.Dispose();
         lock (panelPageLock) Monitor.PulseAll(panelPageLock);
         identityCancellation.Set();
         lock (connectLifecycle)

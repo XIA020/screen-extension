@@ -97,10 +97,32 @@ p{color:#bbbdc2;margin-bottom:12px}
 .audio-modes { display:flex; flex-wrap:wrap; gap:3px; }
 .audio-modes button[aria-checked="true"] { background:#146382; color:white; }
 [data-audio-status]:empty { display:none; }
+#release-tools { margin: 0 0 12px; }
+#release-details { margin-top: 6px; max-width: 68ch; }
+#release-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+#release-summary, #release-time { font-size: .9em; }
 </style>
 </head>
 <body>
 <h1>屏幕扩展控制台</h1>
+<div id="release-tools">
+  <span id="release-version"></span>
+  <button id="release-check" type="button">检查更新</button>
+  <details id="release-details">
+    <summary id="release-summary">更新状态</summary>
+    <p id="release-status" role="status"></p>
+    <div id="release-offer" hidden>
+      <strong id="release-target"></strong>
+      <p id="release-time" hidden></p>
+      <p id="release-notes" hidden></p>
+      <p id="release-android" hidden></p>
+      <div class="actions">
+        <button id="release-apply" type="button">更新</button>
+        <button id="release-defer" type="button">稍后</button>
+      </div>
+    </div>
+  </details>
+</div>
 <nav aria-label="设置分类">
 <button aria-selected="false" data-tab="layout">屏幕排列</button>
 <button aria-selected="true" data-tab="devices">设备</button>
@@ -217,6 +239,63 @@ const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
 const audioDiagnostics = new URLSearchParams(location.search).get('timing') === '1';
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
+const releaseDetails = byId('release-details');
+let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0, lastReleaseReminder;
+function showRelease(status) {
+    releaseSnapshot = status;
+    byId('release-version').textContent = '当前版本 ' + status.currentVersion;
+    const reminder = status.remind ? status.newVersion : null;
+    if (reminder && reminder !== lastReleaseReminder) releaseDetails.open = true;
+    lastReleaseReminder = reminder;
+    byId('release-offer').hidden = !reminder;
+    byId('release-summary').textContent = reminder ? '有可用更新 ' + reminder : '更新状态';
+    let progress = status.message;
+    if (status.state === 'downloading' && status.received) {
+        const mb = bytes => (bytes / 1048576).toFixed(1) + ' MB';
+        progress += ' ' + mb(status.received) + (status.total ? ' / ' + mb(status.total) : '');
+    }
+    if (byId('release-status').textContent !== progress) byId('release-status').textContent = progress;
+    byId('release-target').textContent = status.newVersion ? status.currentVersion + ' → ' + status.newVersion : '';
+    const published = status.publishedAt ? new Date(status.publishedAt) : null;
+    showStatus(byId('release-time'), published ? '发布日期 ' + published.toLocaleDateString() : '');
+    showStatus(byId('release-notes'), status.notes);
+    showStatus(byId('release-android'), status.androidHint ? 'Android ' + status.androidVersion + '。' + status.androidHint : '');
+    byId('release-check').disabled = status.busy || status.state === 'complete';
+    byId('release-apply').disabled = !status.canApply;
+    byId('release-apply').textContent = status.state === 'waiting-stream' ? '继续安装' :
+        status.state === 'error' ? '重试更新' : '更新';
+    byId('release-defer').disabled = status.busy;
+}
+async function readRelease(action) {
+    if (releaseAction || !action && releasePoll) return;
+    if (action) releaseAction = true;
+    else releasePoll = true;
+    const revision = ++releaseRevision;
+    try {
+        const response = action
+            ? await fetch(endpoint('update/' + action, {version: releaseSnapshot?.newVersion || ''}), {method:'POST'})
+            : await fetch(endpoint('update'));
+        if (!response.ok) throw new Error('Update request failed');
+        const status = await response.json();
+        if (revision !== releaseRevision) return;
+        showRelease(status);
+        if (action === 'check' || action === 'apply') releaseDetails.open = true;
+        if (action === 'defer') releaseDetails.open = false;
+    } catch (_) {
+        if (revision === releaseRevision && (action || releaseDetails.open)) {
+            releaseDetails.open = true;
+            showStatus(byId('release-status'), '暂时无法读取更新状态，请重试。');
+        }
+    } finally {
+        if (action) releaseAction = false;
+        else releasePoll = false;
+    }
+}
+for (const action of ['check', 'apply', 'defer']) {
+    byId('release-' + action).addEventListener('click', () => readRelease(action));
+}
+readRelease();
+setInterval(readRelease, 1500);
 readAudioMode();
 setInterval(readAudioMode, 3000);
 const trackpad = byId('trackpad'), touchMode = byId('touch-mode');

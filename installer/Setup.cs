@@ -19,6 +19,7 @@ internal static class Setup
                 return 0;
             }
 
+            bool releaseUpdate = false;
             bool secondary = false;
             bool uninstall = false;
             bool silent = false;
@@ -30,7 +31,11 @@ internal static class Setup
             for (int i = 0; i < arguments.Length; i++)
             {
                 string arg = arguments[i];
-                if (string.Equals(arg, "--prepare-second-display", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(arg, "--release-update", StringComparison.OrdinalIgnoreCase))
+                {
+                    releaseUpdate = true;
+                }
+                else if (string.Equals(arg, "--prepare-second-display", StringComparison.OrdinalIgnoreCase))
                 {
                     secondary = true;
                 }
@@ -68,6 +73,8 @@ internal static class Setup
                 }
             }
 
+            if (releaseUpdate && (secondary || uninstall || migrateIndependent || rollbackIndependent || rollbackManaged))
+                return 2;
             if ((secondary && uninstall) ||
                 ((rollbackIndependent || rollbackManaged) && (uninstall || migrateIndependent || secondary)))
                 return 2;
@@ -96,6 +103,7 @@ internal static class Setup
             Extract(temporary);
 
             string scriptArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(temporary, "Install.ps1") + "\"";
+            if (releaseUpdate) scriptArgs += " -ReleaseUpdate";
             if (secondary) scriptArgs += " -PrepareSecondDisplay";
             if (migrateIndependent) scriptArgs += " -MigrateIndependentSunshine";
             if (rollbackIndependent) scriptArgs += " -RollbackIndependentSunshine";
