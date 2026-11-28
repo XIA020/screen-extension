@@ -808,11 +808,25 @@ function Set-SecondAdapter([bool]$Enable) {
     $task = Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -ErrorAction SilentlyContinue
     if (!$task) { return $false }
     if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
+    $baseline = (Get-ScheduledTaskInfo -InputObject $task).LastRunTime
     Start-ScheduledTask -InputObject $task
+    $sawRunning = $false
+    $failedResult = $null
     for ($attempt=0; $attempt -lt 28; $attempt++) {
         if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
+        $current = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath
+        $info = Get-ScheduledTaskInfo -InputObject $current
+        if ($current.State -eq 'Running') { $sawRunning = $true }
+        if ($current.State -notin 'Running','Queued' -and ($sawRunning -or $info.LastRunTime -gt $baseline) -and
+            $info.LastTaskResult -notin 0,267009,267045) {
+            if ($failedResult -eq $info.LastTaskResult) { break }
+            $failedResult = $info.LastTaskResult
+        } else {
+            $failedResult = $null
+        }
         Start-Sleep -Milliseconds 250
     }
+    if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
     $result = (Get-ScheduledTaskInfo -InputObject $task).LastTaskResult
     if ($Enable -and $result -eq 1167) {
         throw 'Second virtual adapter disconnected (1167)（第二路虚拟显卡未连接，请恢复虚拟显示驱动后重试）'

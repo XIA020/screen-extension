@@ -37,6 +37,8 @@ internal static class Stage1Checks
     private static ControlPanel PanelFixture(string directory)
     {
         var panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
+        var audioLock = PanelField("audioFollowLock");
+        if (audioLock != null) audioLock.SetValue(panel, new object());
         PanelField("panelPageLock").SetValue(panel, new object());
         PanelField("panelAge").SetValue(panel, Stopwatch.StartNew());
         var heartbeat = PanelField("panelHeartbeatPath");
@@ -413,6 +415,128 @@ internal static class Stage1Checks
             "live settings failure preserves config and restores previous host mode outside display lock");
     }
 
+#if STAGE3E_FIXTURE
+    private static ManualResetEvent cleanupEntered, cleanupRelease;
+    internal static bool CleanupFixtureActive { get { return cleanupEntered != null; } }
+
+    internal static void SlowCleanupFixture()
+    {
+        cleanupEntered.Set();
+        if (!cleanupRelease.WaitOne(5000)) throw new TimeoutException("Cleanup fixture timed out");
+    }
+
+    private static void IdleCleanupAndDrag(string directory)
+    {
+        var panel = PanelFixture(directory);
+        var displayLock = new object();
+        PanelField("displayLifecycle").SetValue(panel, displayLock);
+        PanelField("connectLifecycle").SetValue(panel, new object());
+        PanelField("idleDisplayRetries").SetValue(panel, new[] { new ControlPanel.IdleDisplayRetry(), new ControlPanel.IdleDisplayRetry() });
+        PanelField("token").SetValue(panel, "fixture");
+        var camera = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
+        typeof(CameraPreview).GetField("controlLock", Private).SetValue(camera, new object());
+        var sessionType = typeof(CameraPreview).GetNestedType("ControlSession", BindingFlags.NonPublic);
+        typeof(CameraPreview).GetField("sessions", Private).SetValue(camera, Array.CreateInstance(sessionType, 2));
+        PanelField("owner").SetValue(panel, camera);
+        PanelField("nearby").SetValue(panel, new NearbyDevices());
+        var app = new AudioFollowDisplay.AppProcess { Id = 1, Started = DateTime.UtcNow, Path = "drag.exe", IsCurrent = () => true };
+        var rows = new Dictionary<string, List<AudioFollowDisplay.AppProcess>> {
+            { app.Path, new List<AudioFollowDisplay.AppProcess> { app } }
+        };
+        var policy = new Policy();
+        var audio = new AudioFollowDisplay(Path.Combine(directory, "drag.json"), () => rows, () => policy, () => Endpoint);
+        audio.ConfigureLive("device", 2, true);
+        PanelField("audioFollow").SetValue(panel, audio);
+
+        var retry = new ControlPanel.IdleDisplayRetry();
+        DateTime now = DateTime.UtcNow;
+        Require(!retry.IsDue(now) && retry.IsDue(now.AddSeconds(8)), "idle cleanup starts only after eight seconds");
+        DateTime completed = now.AddSeconds(16);
+        foreach (int seconds in new[] { 30, 60, 120, 240, 300, 300 })
+        {
+            retry.Complete(completed, false);
+            if (retry.IsDue(completed.AddSeconds(seconds - 1)) || !retry.IsDue(completed.AddSeconds(seconds)))
+                throw new InvalidOperationException("Idle cleanup skipped exponential backoff");
+            completed = completed.AddSeconds(seconds);
+        }
+        Require(true, "failed cleanup backs off from completion, caps at 300 s and does not reenter at 8 s");
+        retry.Reset();
+        Require(!retry.IsDue(completed) && retry.IsDue(completed.AddSeconds(8)), "an occupied slot resets its failure backoff");
+
+        var clean = typeof(ControlPanel).GetMethod("CleanIdleDisplay", Private);
+        var update = typeof(ControlPanel).GetMethod("UpdateAudioFollow", Private);
+        int port = AvailablePort();
+        string url = "http://127.0.0.1:" + port + "/";
+        using (cleanupEntered = new ManualResetEvent(false))
+        using (cleanupRelease = new ManualResetEvent(false))
+        using (var routed = new ManualResetEvent(false))
+        using (var listener = new HttpListener())
+        using (var refresh = new ControlPanel.AudioRefreshScheduler(() => {
+            update.Invoke(panel, null);
+            routed.Set();
+        }))
+        {
+            listener.Prefixes.Add(url);
+            listener.Start();
+            PanelField("server").SetValue(panel, listener);
+            var listen = new Thread(() => typeof(ControlPanel).GetMethod("Listen", Private).Invoke(panel, null)) { IsBackground = true };
+            listen.Start();
+            var cleanup = System.Threading.Tasks.Task.Run(() => clean.Invoke(panel, new object[] { 2 }));
+            try
+            {
+                if (!cleanupEntered.WaitOne(3000)) throw new TimeoutException("Slow cleanup did not enter");
+                var request = (HttpWebRequest)WebRequest.Create(url + "audio-mode?key=fixture");
+                request.Proxy = null;
+                request.Timeout = 2000;
+                using (var response = (HttpWebResponse)request.GetResponse())
+                    Require(response.StatusCode == HttpStatusCode.OK && !cleanup.IsCompleted,
+                        "production GET /audio-mode returns HTTP 200 during slow cleanup");
+                Require(ControlPanel.AudioWindowDelay(0x000b) <= 50 && ControlPanel.AudioWindowDelay(0x800b) == 150,
+                    "move end schedules in at most 50 ms and location changes debounce at 150 ms");
+                app.Screens.Add("display-two");
+                double elapsed = Measure("Drag end to application policy write during slow cleanup", () => {
+                    refresh.Schedule(ControlPanel.AudioWindowDelay(0x000b));
+                    if (!routed.WaitOne(1500)) throw new TimeoutException("Route refresh did not finish");
+                });
+                Require(elapsed < 100 && policy.Writes == 2 && !cleanup.IsCompleted,
+                    "window movement runs UpdateAudioFollow and writes only the app roles in under 100 ms during cleanup");
+            }
+            finally
+            {
+                cleanupRelease.Set();
+                cleanup.Wait();
+                listener.Stop();
+                listen.Join(3000);
+            }
+        }
+        cleanupEntered = cleanupRelease = null;
+
+        int runs = 0;
+        using (var started = new ManualResetEvent(false))
+        using (var finish = new ManualResetEvent(false))
+        using (var repeated = new ManualResetEvent(false))
+        using (var refresh = new ControlPanel.AudioRefreshScheduler(() => {
+            if (Interlocked.Increment(ref runs) == 1)
+            {
+                started.Set();
+                finish.WaitOne(2000);
+            }
+            else repeated.Set();
+        }))
+        {
+            refresh.Schedule(0);
+            if (!started.WaitOne(2000)) throw new TimeoutException("First refresh did not start");
+            refresh.Schedule(ControlPanel.AudioWindowDelay(0x800b));
+            refresh.Schedule(ControlPanel.AudioWindowDelay(0x000b));
+            bool singleFlight = runs == 1;
+            finish.Set();
+            Require(singleFlight && repeated.WaitOne(1000) && runs == 2,
+                "window changes during an in-flight route coalesce into one pending refresh");
+        }
+    }
+
+#endif
+
     private static int Main(string[] args)
     {
         try
@@ -422,7 +546,13 @@ internal static class Stage1Checks
             ListenDispatch(args[0]);
             AudioState(args[0]);
             Tls(args[0], args[1]);
-            if (args[2] == "after") LiveAudioFlow(args[0]);
+            if (args[2] == "after")
+            {
+                LiveAudioFlow(args[0]);
+#if STAGE3E_FIXTURE
+                IdleCleanupAndDrag(args[0]);
+#endif
+            }
             return 0;
         }
         catch (Exception error)

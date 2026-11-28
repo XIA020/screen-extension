@@ -38,7 +38,9 @@ internal sealed class ControlPanel : IDisposable
     private readonly System.Threading.Timer lease;
     private readonly System.Threading.Timer displayTimer;
     private readonly object displayLifecycle = new object();
-    private readonly DateTime[] idleSince = new DateTime[2];
+    private readonly IdleDisplayRetry[] idleDisplayRetries = { new IdleDisplayRetry(), new IdleDisplayRetry() };
+    private bool idleCleanupQueued, idleCleanupActive;
+    private readonly object audioFollowLock = new object();
     private readonly DateTime[] captureChecked = new DateTime[2];
     private readonly Rectangle[] lastCapture = new Rectangle[2];
     private readonly object captureLock = new object();
@@ -46,7 +48,7 @@ internal sealed class ControlPanel : IDisposable
     private readonly string primaryLog;
     private readonly string primaryConfigPath;
     private readonly int primaryBasePort = 47989;
-    private string primaryTarget;
+    private volatile string primaryTarget;
     private long lastPage;
     private readonly AudioFollowDisplay audioFollow = new AudioFollowDisplay();
     private readonly ILiveAudioHostClient liveAudioClient = new LiveAudioHostClient();
@@ -72,7 +74,7 @@ internal sealed class ControlPanel : IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TabletDisplay", "primary-target");
 
-    private readonly System.Windows.Forms.Timer audioWindowTimer;
+    private readonly AudioRefreshScheduler audioWindowRefresh;
     private readonly WindowEventCallback windowEvent;
     private readonly IntPtr moveHook, locationHook;
     private delegate void WindowEventCallback(IntPtr hook, uint kind, IntPtr window, int objectId,
@@ -93,8 +95,10 @@ internal sealed class ControlPanel : IDisposable
         {
             var profile = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(
                 Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "managed.json")));
-            if (!profile.TryGetValue("primaryTarget", out primaryTarget) && File.Exists(PrimaryTargetPath))
-                primaryTarget = File.ReadAllText(PrimaryTargetPath);
+            string savedPrimaryTarget;
+            if (profile.TryGetValue("primaryTarget", out savedPrimaryTarget))
+                primaryTarget = savedPrimaryTarget;
+            else if (File.Exists(PrimaryTargetPath)) primaryTarget = File.ReadAllText(PrimaryTargetPath);
             string config;
             if (profile.TryGetValue("sunshineConfig", out config))
             {
@@ -154,18 +158,15 @@ internal sealed class ControlPanel : IDisposable
             if (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastPage) > Stopwatch.Frequency * 6)
                 owner.StopCameras();
         }, null, Timeout.Infinite, Timeout.Infinite);
-        displayTimer = new System.Threading.Timer(CheckIdleDisplays, null, 1000, 1000);
-        audioWindowTimer = new System.Windows.Forms.Timer { Interval = 350 };
-        audioWindowTimer.Tick += (sender, args) => {
-            audioWindowTimer.Stop();
-            if (!Monitor.TryEnter(displayLifecycle)) return;
-            try { if (!closing && audioFollow.Enabled) UpdateAudioFollow(ReadSecondaryDisplay()); }
-            finally { Monitor.Exit(displayLifecycle); }
-        };
+        audioWindowRefresh = new AudioRefreshScheduler(() => UpdateAudioFollow());
         windowEvent = (hook, kind, window, objectId, childId, thread, timestamp) => {
-            if (window != IntPtr.Zero && objectId == 0 && childId == 0 && audioFollow.Enabled && !audioWindowTimer.Enabled)
-                audioWindowTimer.Start();
+            if (!closing && window != IntPtr.Zero && objectId == 0 && childId == 0)
+                audioWindowRefresh.Schedule(AudioWindowDelay(kind));
         };
+        displayTimer = new System.Threading.Timer(_ => {
+            audioWindowRefresh.Schedule(0);
+            CheckIdleDisplays(null);
+        }, null, 1000, 1000);
         moveHook = SetWinEventHook(0x000b, 0x000b, IntPtr.Zero, windowEvent, 0, 0, 2);
         locationHook = SetWinEventHook(0x800b, 0x800b, IntPtr.Zero, windowEvent, 0, 0, 2);
         new Thread(Listen) { IsBackground = true }.Start();
@@ -488,15 +489,12 @@ internal sealed class ControlPanel : IDisposable
                     Reply(response, new JavaScriptSerializer().Serialize(state));
                     return;
                 case "/audio-mode":
-                    // A preflight may hold the lock while an external process is starting.
-                    // Leave the existing UI state in place and keep /state polling responsive.
-                    if (!Monitor.TryEnter(displayLifecycle))
+                    var description = DescribeAudioMode(audioTiming, true);
+                    if (description == null)
                     {
                         response.StatusCode = 503;
                         return;
                     }
-                    Monitor.Exit(displayLifecycle);
-                    var description = DescribeAudioMode(audioTiming);
                     if (audioTiming != null) audioTiming.Add("describe", routeStart);
                     FinishAudioTiming(response, audioTiming, routeStart);
                     Reply(response, new JavaScriptSerializer().Serialize(description));
@@ -559,23 +557,33 @@ internal sealed class ControlPanel : IDisposable
                 case "/invite":
                     lock (displayLifecycle)
                     {
-                        if ((audioFollow.Enabled && !audioFollow.IsLiveSwitch) || ReadAudioBinding() != null)
+                        if (ReadFollow(settings => settings.Enabled && !settings.IsLiveSwitch) || ReadAudioBinding() != null)
                             ReplyDeviceAction(response, () => { throw new InvalidOperationException(
                                 "请从设备列表连接。声音跟随一次只支持一台副屏。"); });
-                        else LaunchInvitation(response);
+                        else ReplyDeviceAction(response, () => {
+                            RequireDisplayPreparationAvailable();
+                            return ExecuteDisplayScript("launch.ps1", "-Invite");
+                        });
                     }
                     return;
                 case "/second-display":
                     lock (displayLifecycle)
                     {
-                        if ((audioFollow.Enabled && !audioFollow.IsLiveSwitch) || IsPrimaryTargetBorrowed())
+                        if (ReadFollow(settings => settings.Enabled && !settings.IsLiveSwitch) || IsPrimaryTargetBorrowed())
                             ReplyDeviceAction(response, () => { throw new InvalidOperationException(
                                 "请从设备列表连接，由控制台检查专用端点。"); });
-                        else RunDisplayScript(response, "Start-SecondDisplay.ps1", "");
+                        else ReplyDeviceAction(response, () => {
+                            RequireDisplayPreparationAvailable();
+                            return ExecuteDisplayScript("Start-SecondDisplay.ps1", "");
+                        });
                     }
                     return;
                 case "/second-display/stop":
-                    RunDisplayScript(response, "Start-SecondDisplay.ps1", "-Stop");
+                    lock (displayLifecycle)
+                        ReplyDeviceAction(response, () => {
+                            RequireDisplayPreparationAvailable();
+                            return ExecuteDisplayScript("Start-SecondDisplay.ps1", "-Stop");
+                        });
                     return;
                 case "/paired-devices/name":
                     Guid namedDevice;
@@ -710,7 +718,11 @@ internal sealed class ControlPanel : IDisposable
                     response.StatusCode = owner.SetStreamMode(slot, width, height, fps) ? 204 : 409;
                     return;
                 case "/layout":
-                    lock (displayLifecycle) ApplyDesktopLayout(request, response);
+                    lock (displayLifecycle)
+                    {
+                        if (idleCleanupActive) response.StatusCode = 409;
+                        else ApplyDesktopLayout(request, response);
+                    }
                     return;
                 case "/resolution":
                     HandleResolution(request, response, slot, true);
@@ -792,9 +804,10 @@ internal sealed class ControlPanel : IDisposable
 
     private string ReadPrimaryDisplay(string secondaryDisplay)
     {
-        if (primaryTarget != null)
+        string target = primaryTarget;
+        if (target != null)
         {
-            string primary = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(primaryTarget);
+            string primary = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(target);
             return secondaryDisplay != null && string.Equals(primary, secondaryDisplay, StringComparison.OrdinalIgnoreCase)
                 ? null : primary;
         }
@@ -1323,19 +1336,130 @@ internal sealed class ControlPanel : IDisposable
         return IsIndependentExtendedDisplay(slot, display);
     }
 
-    private void UpdateAudioFollow(string secondaryDisplay)
+    private T ReadFollow<T>(Func<AudioFollowDisplay, T> read)
     {
-        if (!audioFollow.NeedsUpdate) return;
-        if (audioFollow.IsLiveSwitch)
+        lock (audioFollowLock) return read(audioFollow);
+    }
+
+    private void UpdateAudioFollow()
+    {
+        lock (audioFollowLock)
         {
-            int slot = audioFollow.FollowSlot;
-            string display = ReadDisplayForSlot(slot, secondaryDisplay);
-            string endpoint = audioFollow.LiveFollowEndpoint;
-            audioFollow.Update(display, endpoint, LiveAudioFollowActive(slot, display));
-            return;
+            if (closing || !audioFollow.NeedsUpdate) return;
+            string secondaryDisplay = ReadSecondaryDisplay();
+            if (audioFollow.IsLiveSwitch)
+            {
+                int slot = audioFollow.FollowSlot;
+                string display = ReadDisplayForSlot(slot, secondaryDisplay);
+                string endpoint = audioFollow.LiveFollowEndpoint;
+                audioFollow.Update(display, endpoint, LiveAudioFollowActive(slot, display));
+                return;
+            }
+            string bound = ReadAudioBinding();
+            audioFollow.Update(secondaryDisplay, bound, AudioFollowActive(bound, secondaryDisplay));
         }
-        string bound = ReadAudioBinding();
-        audioFollow.Update(secondaryDisplay, bound, AudioFollowActive(bound, secondaryDisplay));
+    }
+
+    internal static int AudioWindowDelay(uint kind)
+    {
+        return kind == 0x000b ? 30 : 150;
+    }
+
+    internal sealed class AudioRefreshScheduler : IDisposable
+    {
+        private readonly object gate = new object();
+        private readonly Action refresh;
+        private readonly System.Threading.Timer timer;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private long due = -1;
+        private bool fast, running, pending, disposed;
+
+        internal AudioRefreshScheduler(Action refresh)
+        {
+            this.refresh = refresh;
+            timer = new System.Threading.Timer(Run, null, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        internal void Schedule(int delay)
+        {
+            lock (gate)
+            {
+                if (disposed) return;
+                if (running)
+                {
+                    if (delay != 0) pending = true;
+                    return;
+                }
+                // A periodic refresh or subsequent location event should not postpone a queued drop.
+                if (due >= 0 && (delay == 0 || fast && delay == 150)) return;
+                fast = delay != 150;
+                due = clock.ElapsedMilliseconds + delay;
+                timer.Change(delay, Timeout.Infinite);
+            }
+        }
+
+        private void Run(object ignored)
+        {
+            lock (gate)
+            {
+                if (disposed || running || due < 0) return;
+                long remaining = due - clock.ElapsedMilliseconds;
+                if (remaining > 0)
+                {
+                    timer.Change((int)remaining, Timeout.Infinite);
+                    return;
+                }
+                due = -1;
+                running = true;
+            }
+            while (true)
+            {
+                try { refresh(); }
+                catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+                lock (gate)
+                {
+                    if (disposed || !pending)
+                    {
+                        running = false;
+                        return;
+                    }
+                    pending = false;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                disposed = true;
+                timer.Dispose();
+            }
+        }
+    }
+
+    internal sealed class IdleDisplayRetry
+    {
+        private DateTime eligibleAt;
+        private int failures;
+
+        internal void Reset()
+        {
+            eligibleAt = DateTime.MinValue;
+            failures = 0;
+        }
+
+        internal bool IsDue(DateTime now)
+        {
+            if (eligibleAt == DateTime.MinValue) eligibleAt = now.AddSeconds(8);
+            return now >= eligibleAt;
+        }
+
+        internal void Complete(DateTime now, bool success)
+        {
+            failures = success ? 0 : Math.Min(5, failures + 1);
+            eligibleAt = now.AddSeconds(success ? 8 : Math.Min(300, 30 << (failures - 1)));
+        }
     }
 
     private void CheckIdleDisplays(object ignored)
@@ -1345,31 +1469,27 @@ internal sealed class ControlPanel : IDisposable
         {
             string second = ReadSecondaryDisplay();
             if (closing) return;
-            if (audioFollow.IsLiveSwitch)
+            int liveSlot = ReadFollow(settings => settings.IsLiveSwitch ? settings.FollowSlot : 0);
+            if (liveSlot == 1 || liveSlot == 2)
             {
-                int liveSlot = audioFollow.FollowSlot;
-                if (liveSlot == 1 || liveSlot == 2)
+                var liveDevice = owner.GetDeviceState(liveSlot);
+                if (!liveDevice.Available || !ReadFollow(settings => settings.AppliesTo(liveDevice.Id)))
                 {
-                    var liveDevice = owner.GetDeviceState(liveSlot);
-                    if (!liveDevice.Available || !audioFollow.AppliesTo(liveDevice.Id))
+                    liveSlotStates[liveSlot - 1] = null;
+                }
+                else
+                {
+                    var currentLive = liveSlotStates[liveSlot - 1];
+                    if (currentLive == null || DateTime.UtcNow - currentLive.CheckedUtc >= TimeSpan.FromSeconds(3))
                     {
-                        liveSlotStates[liveSlot - 1] = null;
-                    }
-                    else
-                    {
-                        var currentLive = liveSlotStates[liveSlot - 1];
-                        if (currentLive == null || DateTime.UtcNow - currentLive.CheckedUtc >= TimeSpan.FromSeconds(3))
-                        {
-                            // Refresh asynchronously so displayLifecycle is never held across HTTPS I/O.
-                            var snapshot = liveDevice;
-                            ThreadPool.QueueUserWorkItem(_ => {
-                                if (!closing) ProbeSlotLiveAudio(liveSlot, snapshot, true);
-                            });
-                        }
+                        // Refresh asynchronously so displayLifecycle is never held across HTTPS I/O.
+                        var snapshot = liveDevice;
+                        ThreadPool.QueueUserWorkItem(_ => {
+                            if (!closing) ProbeSlotLiveAudio(liveSlot, snapshot, true);
+                        });
                     }
                 }
             }
-            UpdateAudioFollow(second);
             bool managed = IsManagedDisplay();
             for (int slot = 1; slot <= 2; slot++)
             {
@@ -1381,7 +1501,7 @@ internal sealed class ControlPanel : IDisposable
                     int recoverySlot;
                     if (ordinary && ordinaryRecoverySlots.TryGetValue(device.Id, out recoverySlot) && recoverySlot == slot)
                         ordinaryRecoverySlots.Remove(device.Id);
-                    if (!ordinary && !audioFollow.AppliesTo(device.Id) && ordinaryRecoverySlots.ContainsKey(device.Id))
+                    if (!ordinary && !ReadFollow(settings => settings.AppliesTo(device.Id)) && ordinaryRecoverySlots.ContainsKey(device.Id))
                         owner.Disconnect(slot, device.Id, device.Session);
                     bool savedAudio;
                     if (pendingAudioRestore.TryGetValue(device.Id, out savedAudio))
@@ -1392,44 +1512,97 @@ internal sealed class ControlPanel : IDisposable
                 }
                 string slotDisplay = slot == 1 ? ReadPrimaryDisplay(second) : second;
                 CheckCaptureRecovery(slot, device, slotDisplay, managed);
-                bool exists = slot == 1
-                    ? slotDisplay != null || !managed && TabletDisplay.DisplayPaths.AvailableVirtualCount(false) > 0
-                    : File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")) ||
-                        !managed && TabletDisplay.DisplayPaths.AvailableMttCount() > 0;
-                int index = slot - 1;
-                if (audioTransition || !exists || nearby.HasPendingConnection(slot) || IsSlotOccupied(slot))
+                var retry = idleDisplayRetries[slot - 1];
+                if (!CanCleanIdleDisplay(slot, second, managed))
                 {
-                    idleSince[index] = DateTime.MinValue;
+                    retry.Reset();
                     continue;
                 }
-                DateTime now = DateTime.UtcNow;
-                if (idleSince[index] == DateTime.MinValue) idleSince[index] = now;
-                if (now - idleSince[index] < TimeSpan.FromSeconds(8)) continue;
-                idleSince[index] = now;
-                if (slot == 1)
+                if (!idleCleanupQueued && retry.IsDue(DateTime.UtcNow))
                 {
-                    FindPrimaryTarget();
-                    if (managed)
-                    {
-                        if (!IsPrimaryTargetBorrowed())
-                            TabletDisplay.DisplayPaths.DisableVirtual(ReadPrimaryDisplay(ReadSecondaryDisplay()), true);
-                    }
-                    else
-                    {
-                        var result = ExecuteDisplayScript("launch.ps1", "-ReleaseDisplay");
-                        if (result.status) primaryTarget = null;
-                        else Trace.TraceWarning(result.error);
-                    }
-                }
-                else
-                {
-                    var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", "-Stop -IfIdle");
-                    if (!result.status) Trace.TraceWarning(result.error);
+                    int candidate = slot;
+                    idleCleanupQueued = true;
+                    ThreadPool.QueueUserWorkItem(_ => CleanIdleDisplay(candidate));
                 }
             }
         }
         catch (Exception ex) { Trace.TraceWarning(ex.Message); }
         finally { Monitor.Exit(displayLifecycle); }
+    }
+
+    private bool CanCleanIdleDisplay(int slot, string second, bool managed)
+    {
+        if (closing || audioTransition || nearby.HasPendingConnection(slot) || IsSlotOccupied(slot))
+            return false;
+        if (slot == 1)
+            return managed ? !IsPrimaryTargetBorrowed() && ReadPrimaryDisplay(second) != null :
+                ReadPrimaryDisplay(second) != null || DisplayPaths.AvailableVirtualCount(false) > 0;
+        return File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")) ||
+            !managed && DisplayPaths.AvailableMttCount() > 0;
+    }
+
+    private void CleanIdleDisplay(int slot)
+    {
+        bool attempted = false, success = false, managed = false;
+        string primary = null;
+        try
+        {
+            // Connection operations take connectLifecycle before displayLifecycle. Reserve the
+            // topology only after confirming no such operation has passed its preparation gate.
+            if (!Monitor.TryEnter(connectLifecycle)) return;
+            try
+            {
+                lock (displayLifecycle)
+                {
+                    string second = ReadSecondaryDisplay();
+                    managed = IsManagedDisplay();
+                    if (!CanCleanIdleDisplay(slot, second, managed)) return;
+                    idleCleanupActive = true;
+                    if (slot == 1 && managed)
+                    {
+                        FindPrimaryTarget();
+                        primary = ReadPrimaryDisplay(second);
+                    }
+                    attempted = true;
+                }
+            }
+            finally { Monitor.Exit(connectLifecycle); }
+
+            if (slot == 1 && managed)
+            {
+                success = DisplayPaths.DisableVirtual(primary, true);
+            }
+            else
+            {
+                var result = slot == 1 ? ExecuteDisplayScript("launch.ps1", "-ReleaseDisplay") :
+                    ExecuteDisplayScript("Start-SecondDisplay.ps1", "-Stop -IfIdle");
+                success = result.status;
+                if (!success) Trace.TraceWarning(result.error);
+            }
+        }
+        catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+        finally
+        {
+            lock (displayLifecycle)
+            {
+                idleCleanupActive = false;
+                idleCleanupQueued = false;
+                var retry = idleDisplayRetries[slot - 1];
+                if (closing || audioTransition || nearby.HasPendingConnection(slot) || IsSlotOccupied(slot))
+                    retry.Reset();
+                else if (attempted)
+                {
+                    retry.Complete(DateTime.UtcNow, success);
+                    if (success && slot == 1 && !managed) primaryTarget = null;
+                }
+            }
+        }
+    }
+
+    private void RequireDisplayPreparationAvailable()
+    {
+        if (idleCleanupActive)
+            throw new InvalidOperationException("正在释放空闲副屏，请稍后重试连接或切换。");
     }
 
     private sealed class CaptureRecovery
@@ -1561,7 +1734,7 @@ internal sealed class ControlPanel : IDisposable
                 if (!device.Available || device.Id != id || !device.SavedAudio.HasValue)
                     throw new InvalidOperationException("设备连接已变化，请重试。");
                 string binding = ReadAudioBinding(out primaryIdentity, out borrowedPrimary, out boundTarget, out boundToken);
-                previousFollow = audioFollow.AppliesTo(id) && slot == 2 && binding != null;
+                previousFollow = ReadFollow(settings => settings.AppliesTo(id)) && slot == 2 && binding != null;
                 ordinarySlot = slot == 2 && primaryIdentity ? 1 : slot;
                 bool follow = mode == "follow";
                 pairedSlot = follow ? 2 : ordinarySlot;
@@ -1569,8 +1742,9 @@ internal sealed class ControlPanel : IDisposable
                     mode == "both" && slot == 2 && binding != null;
                 int other = slot == 1 ? 2 : 1;
                 if (follow && (IsSlotOccupied(other) || nearby.HasPendingConnection(other) ||
-                    audioFollow.Enabled && !audioFollow.AppliesTo(id)))
+                    ReadFollow(settings => settings.Enabled && !settings.AppliesTo(id))))
                     throw new InvalidOperationException("专用音频通道同一时间只支持一台副屏。");
+                if (reconnect) RequireDisplayPreparationAvailable();
                 if (reconnect && !device.CanDisconnect)
                     throw new InvalidOperationException("当前安卓客户端不支持自动断开重连，请更新客户端。");
                 if (reconnect && device.ReconnectTarget == null)
@@ -1635,7 +1809,7 @@ internal sealed class ControlPanel : IDisposable
                     var currentAfterPrepare = owner.GetDeviceState(slot);
                     if (!ReferenceEquals(currentAfterPrepare.Session, device.Session) || currentAfterPrepare.Id != id)
                         throw new InvalidOperationException("准备期间设备连接已变化，请重试。");
-                    audioFollow.Configure(id, mode == "follow", ordinarySlot == 1);
+                    lock (audioFollowLock) audioFollow.Configure(id, mode == "follow", ordinarySlot == 1);
                     changedAudio = device.SavedAudio != (mode != "host");
                     if (changedAudio && !owner.SetAudioMode(slot, mode != "host", device.Session))
                         throw new InvalidOperationException("设备未收到声音设置，请重试。");
@@ -1746,9 +1920,9 @@ internal sealed class ControlPanel : IDisposable
                         bool originalLive = ReferenceEquals(owner.GetDeviceState(slot).Session, device.Session);
                         if (previousFollow && originalLive)
                         {
-                            if (!audioFollow.AppliesTo(id)) audioFollow.Configure(id, true, primaryIdentity);
+                            if (!ReadFollow(settings => settings.AppliesTo(id))) lock (audioFollowLock) audioFollow.Configure(id, true, primaryIdentity);
                         }
-                        else audioFollow.CancelFollow(id);
+                        else lock (audioFollowLock) audioFollow.CancelFollow(id);
                         if (changedAudio)
                         {
                             pendingAudioRestore[id] = device.SavedAudio.Value;
@@ -1787,7 +1961,7 @@ internal sealed class ControlPanel : IDisposable
                     {
                         lock (displayLifecycle) ordinaryRecoverySlots[id] = ordinarySlot;
                         if (previousFollow)
-                            lock (displayLifecycle) audioFollow.Configure(id, true, primaryIdentity);
+                            lock (displayLifecycle) lock (audioFollowLock) audioFollow.Configure(id, true, primaryIdentity);
                         reconnectStage = "恢复原配对连接";
                         bool restored = false;
                         try
@@ -1803,7 +1977,7 @@ internal sealed class ControlPanel : IDisposable
                             {
                                 nearby.ReleaseConnection(recoverySlot, deviceId);
                                 if (previousFollow)
-                                    lock (displayLifecycle) audioFollow.CancelFollow(id);
+                                    lock (displayLifecycle) lock (audioFollowLock) audioFollow.CancelFollow(id);
                                 lock (displayLifecycle)
                                 {
                                     if (previousFollow && borrowed != null && !IsSlotOccupied(2) && IsPrimaryTargetBorrowed())
@@ -2068,10 +2242,10 @@ internal sealed class ControlPanel : IDisposable
             if (!ReferenceEquals(current.Session, device.Session) || current.Id != id)
                 throw new InvalidOperationException("设备连接已变化，请重试。");
 
-            wasFollow = audioFollow.AppliesTo(id);
+            wasFollow = ReadFollow(settings => settings.AppliesTo(id));
             if (mode == "follow")
             {
-                if (audioFollow.Enabled && !audioFollow.AppliesTo(id))
+                if (ReadFollow(settings => settings.Enabled && !settings.AppliesTo(id)))
                     throw new InvalidOperationException("声音跟随同一时间只支持一台副屏，请先关闭另一台副屏的声音跟随。");
                 if (current.Audio != true)
                 {
@@ -2121,6 +2295,7 @@ internal sealed class ControlPanel : IDisposable
         Exception configurationError = null;
         phaseStart = Stopwatch.GetTimestamp();
         lock (displayLifecycle)
+        lock (audioFollowLock)
         {
             if (timing != null) timing.Add("commitDisplayLock", phaseStart);
             var after = owner.GetDeviceState(slot);
@@ -2164,7 +2339,7 @@ internal sealed class ControlPanel : IDisposable
                     };
 
                     phaseStart = Stopwatch.GetTimestamp();
-                    UpdateAudioFollow(ReadSecondaryDisplay());
+                    UpdateAudioFollow();
                     if (timing != null) timing.Add("route", phaseStart);
                 }
             }
@@ -2186,7 +2361,7 @@ internal sealed class ControlPanel : IDisposable
         return true;
     }
 
-    private object DescribeAudioMode(AudioTiming timing = null)
+    private object DescribeAudioMode(AudioTiming timing = null, bool nonBlocking = false)
     {
         var primaryDevice = owner.GetDeviceState(1);
         var secondaryDevice = owner.GetDeviceState(2);
@@ -2197,7 +2372,12 @@ internal sealed class ControlPanel : IDisposable
         bool legacyAvailable = audioFollow.FollowEndpoint != null;
         bool liveAvailable = audioFollow.LiveFollowEndpoint != null;
         if (timing != null) timing.Add("describeAvailability", availabilityStarted);
-        lock (displayLifecycle)
+        if (nonBlocking)
+        {
+            if (!Monitor.TryEnter(audioFollowLock)) return null;
+        }
+        else Monitor.Enter(audioFollowLock);
+        try
         {
             string second = ReadSecondaryDisplay();
             string bound = ReadAudioBinding();
@@ -2228,6 +2408,7 @@ internal sealed class ControlPanel : IDisposable
                 slots = slots
             };
         }
+        finally { Monitor.Exit(audioFollowLock); }
     }
 
     private static object FormatSlotAudio(LiveSlotAudioState state)
@@ -2293,15 +2474,16 @@ internal sealed class ControlPanel : IDisposable
             string endpoint = null;
             lock (displayLifecycle)
             {
-                if (!audioFollow.AppliesTo(device.ToString("D")) &&
+                RequireDisplayPreparationAvailable();
+                if (!ReadFollow(settings => settings.AppliesTo(device.ToString("D"))) &&
                     (IsSlotOccupied(2) || nearby.HasPendingConnection(2)) && ReadAudioBinding() != null)
                     throw new InvalidOperationException("当前副屏使用专用声音通道，请先结束其连接。");
-                if (audioFollow.IsLiveSwitch && audioFollow.AppliesTo(device.ToString("D")))
-                    audioFollow.CancelFollow(device.ToString("D"));
-                following = audioFollow.AppliesTo(device.ToString("D")) && !audioFollow.IsLiveSwitch;
+                if (ReadFollow(settings => settings.IsLiveSwitch && settings.AppliesTo(device.ToString("D"))))
+                    lock (audioFollowLock) audioFollow.CancelFollow(device.ToString("D"));
+                following = ReadFollow(settings => settings.AppliesTo(device.ToString("D")) && !settings.IsLiveSwitch);
                 if (following)
                 {
-                    endpoint = audioFollow.Endpoint;
+                    endpoint = ReadFollow(settings => settings.Endpoint);
                     if (IsSlotOccupied(1) || IsSlotOccupied(2) || nearby.HasPendingConnection(1) ||
                         nearby.HasPendingConnection(2))
                         throw new InvalidOperationException("声音跟随限单台副屏，请结束当前连接后再连接。");
@@ -2316,7 +2498,7 @@ internal sealed class ControlPanel : IDisposable
                 bool usesPrimary;
                 lock (displayLifecycle)
                 {
-                    usesPrimary = audioFollow.AppliesTo(id) && audioFollow.ReusesPrimary;
+                    usesPrimary = ReadFollow(settings => settings.AppliesTo(id)) && ReadFollow(settings => settings.ReusesPrimary);
                     if (endpoint == null && pairedSlot == 0)
                         ordinaryRecoverySlots.TryGetValue(id, out pairedSlot);
                     if (following && usesPrimary && borrowedPrimaryTarget == null && IsManagedDisplay())
@@ -2333,9 +2515,9 @@ internal sealed class ControlPanel : IDisposable
                 if (liveTarget != null || !following) throw;
                 lock (displayLifecycle)
                 {
-                    if (audioFollow.ReusesPrimary) ordinaryRecoverySlots[id] = 1;
+                    if (ReadFollow(settings => settings.ReusesPrimary)) ordinaryRecoverySlots[id] = 1;
                     else ordinaryRecoverySlots[id] = 2;
-                    try { audioFollow.CancelFollow(id); }
+                    try { lock (audioFollowLock) audioFollow.CancelFollow(id); }
                     catch (Exception rollback)
                     {
                         throw new InvalidOperationException(error.Message + "。恢复声音模式时出错：" + rollback.Message, error);
@@ -2354,6 +2536,7 @@ internal sealed class ControlPanel : IDisposable
     {
         lock (displayLifecycle)
         {
+            RequireDisplayPreparationAvailable();
             var info = ReadHostInfo(slot);
             if (closing) throw new InvalidOperationException("控制台正在退出。");
             if (slot == 1 && IsPrimaryTargetBorrowed())
@@ -2367,7 +2550,7 @@ internal sealed class ControlPanel : IDisposable
             if (slot == 2)
             {
                 if (audioEndpoint != null && ((!preflight && IsSlotOccupied(1)) || IsSlotOccupied(2) ||
-                    !string.Equals(audioEndpoint, preflight ? audioFollow.FollowEndpoint : audioFollow.Endpoint,
+                    !string.Equals(audioEndpoint, preflight ? audioFollow.FollowEndpoint : ReadFollow(settings => settings.Endpoint),
                         StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException("连接状态或专用端点已变化，请重试。");
                 if (borrowedPrimaryTarget != null && (!IsManagedDisplay() ||
@@ -2384,7 +2567,7 @@ internal sealed class ControlPanel : IDisposable
                             !string.Equals(boundTarget, borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase))))
                         throw new InvalidOperationException("已核验的专用捕获已退出或发生变化，请重试。");
                 }
-                if (!preparedCapture && info != null && (preflight || audioEndpoint != null && audioFollow.ReusesPrimary ||
+                if (!preparedCapture && info != null && (preflight || audioEndpoint != null && ReadFollow(settings => settings.ReusesPrimary) ||
                     borrowedPrimaryTarget != null ||
                     !string.Equals(audioEndpoint, ReadAudioBinding(), StringComparison.OrdinalIgnoreCase)))
                 {
@@ -2420,7 +2603,7 @@ internal sealed class ControlPanel : IDisposable
                     if (audioEndpoint != null)
                     {
                         arguments += " -AudioEndpoint " + audioEndpoint;
-                        if (preflight || audioFollow.ReusesPrimary)
+                        if (preflight || ReadFollow(settings => settings.ReusesPrimary))
                         {
                             if (identity == null) throw new InvalidOperationException("主串流配对身份尚未准备。");
                             arguments += " -ReusePrimaryIdentity -IdentityToken " + identity;
@@ -2491,6 +2674,11 @@ internal sealed class ControlPanel : IDisposable
                         w = mode.Size.Width, h = mode.Size.Height, rates = mode.Rates
                     })
                 }));
+                return;
+            }
+            if (idleCleanupActive)
+            {
+                response.StatusCode = 409;
                 return;
             }
             int width, height;
@@ -2678,20 +2866,10 @@ internal sealed class ControlPanel : IDisposable
         return new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(DeviceNamesPath));
     }
 
-    private static void LaunchInvitation(HttpListenerResponse response)
-    {
-        RunDisplayScript(response, "launch.ps1", "-Invite");
-    }
-
     private sealed class DisplayScriptResult
     {
         public bool status { get; set; }
         public string error { get; set; }
-    }
-
-    private static void RunDisplayScript(HttpListenerResponse response, string scriptName, string arguments)
-    {
-        Reply(response, new JavaScriptSerializer().Serialize(ExecuteDisplayScript(scriptName, arguments)));
     }
 
     private static DisplayScriptResult ExecuteDisplayScript(string scriptName, string arguments)
@@ -2881,11 +3059,11 @@ internal sealed class ControlPanel : IDisposable
         lock (displayLifecycle)
         {
             displayTimer.Dispose();
-            audioFollow.Restore();
+            lock (audioFollowLock) audioFollow.Restore();
         }
         if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
         if (locationHook != IntPtr.Zero) UnhookWinEvent(locationHook);
-        audioWindowTimer.Dispose();
+        audioWindowRefresh.Dispose();
         lease.Dispose();
         tray.Visible = false;
         tray.ContextMenuStrip.Dispose();
