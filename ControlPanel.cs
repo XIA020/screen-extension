@@ -473,6 +473,7 @@ internal sealed class ControlPanel : IDisposable
                     state2["displayMode"] = ReadDisplayMode(2, secondaryDevice, secondaryDisplay, secondaryDisplay, main);
                     state["secondary"] = state2;
                     state["address"] = owner.LocalAddress;
+                    state["version"] = AppVersion.Number;
                     state["cameraAddon"] = owner.CameraAddon.Describe();
                     state["startupPending"] = owner.StartupPending;
                     state["startupFailed"] = owner.StartupFailed;

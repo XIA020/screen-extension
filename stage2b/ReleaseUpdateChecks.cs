@@ -232,9 +232,21 @@ internal static class ReleaseUpdateChecks
                 panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
                 typeof(ControlPanel).GetField("server", Private).SetValue(panel, server);
                 typeof(ControlPanel).GetField("token", Private).SetValue(panel, Token);
+                var owner = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
+                typeof(CameraPreview).GetField("controlLock", Private).SetValue(owner, new object());
+                var sessionField = typeof(CameraPreview).GetField("sessions", Private);
+                sessionField.SetValue(owner, Array.CreateInstance(sessionField.FieldType.GetElementType(), 2));
+                typeof(CameraPreview).GetField("primaryAddress", Private).SetValue(owner, IPAddress.Loopback);
+                typeof(CameraPreview).GetProperty("CameraAddon", Private).SetValue(owner, new CameraAddonManager(lab), null);
+                typeof(ControlPanel).GetField("owner", Private).SetValue(panel, owner);
                 var thread = new Thread(() => typeof(ControlPanel).GetMethod("Listen", Private).Invoke(panel, null)) { IsBackground = true };
                 thread.Start();
-                try { CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); }
+                try
+                {
+                    var state = Request(api + "/state?key=" + Token, "GET");
+                    Console.WriteLine("STATE_VERSION " + (string)state["version"]);
+                    CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting();
+                }
                 finally { server.Close(); thread.Join(3000); }
             }
             return 0;

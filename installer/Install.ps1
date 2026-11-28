@@ -471,6 +471,140 @@ function Remove-AppUninstallRegistration {
     }
 }
 
+function Initialize-UnicodeShellLink {
+    if ('TabletDisplay.UnicodeShellLink' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+namespace TabletDisplay
+{
+    public sealed class UnicodeShellLink
+    {
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+         InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellLinkW
+        {
+            // Keep the native vtable order, including methods we do not call.
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr findData, uint flags);
+            void GetIDList(out IntPtr idList);
+            void SetIDList(IntPtr idList);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int size);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder directory, int size);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int size);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int showCommand);
+            void SetShowCmd(int showCommand);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
+
+        private static readonly Type LinkType =
+            Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"));
+
+        public string TargetPath { get; private set; }
+        public string Arguments { get; private set; }
+        public string WorkingDirectory { get; private set; }
+        public string IconLocation { get; private set; }
+
+        public static UnicodeShellLink Read(string path)
+        {
+            var link = (IShellLinkW)Activator.CreateInstance(LinkType);
+            try
+            {
+                ((IPersistFile)link).Load(path, 0); // STGM_READ
+                var target = new StringBuilder(32768);
+                var arguments = new StringBuilder(32768);
+                var directory = new StringBuilder(32768);
+                var icon = new StringBuilder(32768);
+                int index;
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
+                link.GetArguments(arguments, arguments.Capacity);
+                link.GetWorkingDirectory(directory, directory.Capacity);
+                link.GetIconLocation(icon, icon.Capacity, out index);
+                return new UnicodeShellLink
+                {
+                    TargetPath = target.ToString(),
+                    Arguments = arguments.ToString(),
+                    WorkingDirectory = directory.ToString(),
+                    IconLocation = icon.Length == 0 ? "" : icon.ToString() + "," + index
+                };
+            }
+            finally { Marshal.ReleaseComObject(link); }
+        }
+
+        public static void Write(string path, string target, string arguments, string directory, string icon)
+        {
+            var link = (IShellLinkW)Activator.CreateInstance(LinkType);
+            try
+            {
+                var file = (IPersistFile)link;
+                if (System.IO.File.Exists(path)) file.Load(path, 0);
+                link.SetPath(target);
+                link.SetArguments(arguments);
+                link.SetWorkingDirectory(directory);
+                link.SetIconLocation(icon, 0);
+                file.Save(path, true);
+            }
+            finally { Marshal.ReleaseComObject(link); }
+        }
+    }
+}
+'@
+}
+
+function Get-DesktopShortcutTarget([string]$Path) {
+    Initialize-UnicodeShellLink
+    try {
+        return [TabletDisplay.UnicodeShellLink]::Read($Path).TargetPath
+    } catch {
+        if ($isolatedBase) {
+            try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8).Trim() } catch {}
+        }
+    }
+}
+
+function Remove-OwnedDesktopShortcut([string]$DesktopPath, [string]$FullApp) {
+    $shortcut = Join-Path $DesktopPath '屏幕扩展控制台.lnk'
+    if (!(Test-Path -LiteralPath $shortcut -PathType Leaf)) { return }
+    try {
+        Assert-RegularPath $shortcut
+        $targetPath = Get-DesktopShortcutTarget $shortcut
+        if ($targetPath -and [IO.Path]::IsPathRooted($targetPath) -and
+            [IO.Path]::GetFullPath($targetPath).StartsWith($FullApp, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+function New-DesktopShortcut([string]$Target, [string]$DesktopPath) {
+    $shortcut = Join-Path $DesktopPath '屏幕扩展控制台.lnk'
+    if (Test-Path -LiteralPath $shortcut) { return }
+    $null = New-Item -ItemType Directory -Path $DesktopPath -Force
+    $panelTarget = Join-Path $Target 'CameraPreview.exe'
+    $temporaryLink = Join-Path $DesktopPath ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
+    try {
+        if ($isolatedBase) {
+            Set-Content -LiteralPath $temporaryLink -Value $panelTarget -Encoding UTF8
+        } else {
+            Initialize-UnicodeShellLink
+            [TabletDisplay.UnicodeShellLink]::Write($temporaryLink, $panelTarget, '--launch', $Target, $panelTarget)
+        }
+        [IO.File]::Move($temporaryLink, $shortcut)
+    } finally {
+        [IO.File]::Delete($temporaryLink)
+    }
+}
+
 function Invoke-AppUninstall {
     # 1. 验证 app 路径合法性（拒绝误删外部或不明归属路径）
     if ([string]::IsNullOrWhiteSpace($app)) {
@@ -526,29 +660,7 @@ function Invoke-AppUninstall {
     )
 
     # 6. 清理桌面快捷方式（严格核验归属）
-    $shortcut = Join-Path $desktop '屏幕扩展控制台.lnk'
-    if (Test-Path -LiteralPath $shortcut -PathType Leaf) {
-        $targetPath = ''
-        if ($isolatedBase) {
-            try { $targetPath = (Get-Content -LiteralPath $shortcut -Raw).Trim() } catch {}
-        } else {
-            try {
-                $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-                $targetPath = [string]$link.TargetPath
-            } catch {}
-            if ([string]::IsNullOrWhiteSpace($targetPath)) {
-                try { $targetPath = (Get-Content -LiteralPath $shortcut -Raw).Trim() } catch {}
-            }
-        }
-        if (![string]::IsNullOrWhiteSpace($targetPath)) {
-            try {
-                $resolvedTarget = [IO.Path]::GetFullPath($targetPath)
-                if ($resolvedTarget.StartsWith($fullApp, [StringComparison]::OrdinalIgnoreCase)) {
-                    Remove-Item -LiteralPath $shortcut -Force -ErrorAction SilentlyContinue
-                }
-            } catch {}
-        }
-    }
+    Remove-OwnedDesktopShortcut $desktop $fullApp
 
     # 7. 清理注册表卸载入口
     Remove-AppUninstallRegistration
@@ -1463,22 +1575,26 @@ function Update-OwnedLegacyShortcut([string]$Target, [string]$DesktopPath) {
                 Assert-RegularPath $parent
             }
         }
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($shortcutPath)
-        if (![string]::Equals($link.TargetPath, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+        if (![string]::Equals((Get-DesktopShortcutTarget $shortcutPath), $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
     } catch { return }
 
     $temporaryLink = Join-Path $DesktopPath ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
     try {
         $originalHash = (Get-FileHash -LiteralPath $shortcutPath).Hash
         [IO.File]::Copy($shortcutPath, $temporaryLink)
-        $link = $shell.CreateShortcut($temporaryLink)
-        if (![string]::Equals($link.TargetPath, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
-        $link.TargetPath = $panelTarget
-        $link.Arguments = '--launch'
-        $link.WorkingDirectory = $Target
-        $link.IconLocation = "$panelTarget,0"
-        $link.Save()
+        try {
+            $currentTarget = [TabletDisplay.UnicodeShellLink]::Read($temporaryLink).TargetPath
+        } catch {
+            if (!$isolatedBase) { return }
+            $currentTarget = (Get-Content -LiteralPath $temporaryLink -Raw -Encoding UTF8).Trim()
+            if (![string]::Equals($currentTarget, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+            Set-Content -LiteralPath $temporaryLink -Value $panelTarget -Encoding UTF8
+            $currentTarget = $null
+        }
+        if ($null -ne $currentTarget) {
+            if (![string]::Equals($currentTarget, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+            [TabletDisplay.UnicodeShellLink]::Write($temporaryLink, $panelTarget, '--launch', $Target, $panelTarget)
+        }
         Assert-RegularPath $shortcutPath
         if ((Get-FileHash -LiteralPath $shortcutPath).Hash -ne $originalHash) { return }
         [IO.File]::Replace($temporaryLink, $shortcutPath, [NullString]::Value)
@@ -1978,28 +2094,7 @@ if (!$isolatedBase) {
     primaryTarget = $primaryTarget } |
     ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $app 'managed.json') -Encoding UTF8
 
-$shortcut = Join-Path $desktop '屏幕扩展控制台.lnk'
-if (!(Test-Path -LiteralPath $shortcut)) {
-    $null = New-Item -ItemType Directory -Path $desktop -Force
-    if ($isolatedBase) {
-        Set-Content -LiteralPath $shortcut -Value (Join-Path $app 'CameraPreview.exe') -Encoding UTF8
-    } else {
-        $temporaryLink = Join-Path $app ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
-        try {
-            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($temporaryLink)
-            $link.TargetPath = Join-Path $app 'CameraPreview.exe'
-            $link.Arguments = '--launch'
-            $link.WorkingDirectory = $app
-            $link.IconLocation = (Join-Path $app 'CameraPreview.exe') + ',0'
-            $link.Save()
-            [IO.File]::Move($temporaryLink, $shortcut)
-        } finally {
-            if (Test-Path -LiteralPath $temporaryLink) {
-                Remove-Item -LiteralPath $temporaryLink -Force
-            }
-        }
-    }
-}
+New-DesktopShortcut $app $desktop
 
 if ($InstallerSource -and (Test-Path -LiteralPath $InstallerSource -PathType Leaf)) {
     $installedSetup = Join-Path $app 'TabletDisplay-Setup.exe'

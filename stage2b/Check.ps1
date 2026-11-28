@@ -75,8 +75,11 @@ try {
         if ($server.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'Loopback release fixture failed to start.' }
         Start-Sleep -Milliseconds 20
     }
-    & "$lab\ReleaseUpdateChecks.exe" $lab (Get-Content -LiteralPath $portFile -Raw) $apiPort
-    if ($LASTEXITCODE) { throw "ReleaseUpdateChecks failed ($LASTEXITCODE)." }
+    $routeResults = & "$lab\ReleaseUpdateChecks.exe" $lab (Get-Content -LiteralPath $portFile -Raw) $apiPort
+    $routeExit = $LASTEXITCODE
+    $routeResults | Where-Object { $_ -notlike 'STATE_VERSION *' }
+    if ($routeExit) { throw "ReleaseUpdateChecks failed ($routeExit)." }
+    Confirm ($routeResults -ccontains 'STATE_VERSION 0.3.0') 'GET /state returns version 0.3.0'
 } finally { if (!$server.HasExited) { Stop-Process -Id $server.Id } }
 
 # Read the real setup resource without starting the elevated setup entry point.
@@ -96,6 +99,13 @@ $setupHash = (Get-FileHash -LiteralPath $setupPath).Hash
 "SETUP $((Get-Item -LiteralPath $setupPath).Length) bytes SHA-256 $setupHash"
 
 $installer = Join-Path $payload 'Install.ps1'
+$installerAst = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$null)
+$linkHelper = $installerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-UnicodeShellLink'
+}, $true)
+. ([scriptblock]::Create($linkHelper.Extent.Text))
+Initialize-UnicodeShellLink
 $regKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
 function Run-Upgrade([string]$Box, [int]$ExpectedExit) {
     $ErrorActionPreference = 'Continue'
@@ -166,10 +176,7 @@ foreach ($branch in 'managed','prototype','migrated') {
         $fixtureDesktop = Join-Path $box 'Desktop'
         $null = New-Item -ItemType Directory -Path $fixtureDesktop
         $desktopLink = Join-Path $fixtureDesktop '屏幕扩展控制台.lnk'
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($desktopLink)
-        $link.TargetPath = Join-Path $app 'launch.cmd'
-        $link.Save()
+        [TabletDisplay.UnicodeShellLink]::Write($desktopLink, (Join-Path $app 'launch.cmd'), '', $app, $panelPath)
     }
     $oldHash = (Get-FileHash -LiteralPath (Join-Path $app 'CameraPreview.exe')).Hash
     Run-Upgrade $box 1
@@ -182,7 +189,7 @@ foreach ($branch in 'managed','prototype','migrated') {
     $oldState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standin -Encoding UTF8
     Run-Upgrade $box 11
     if ($branch -eq 'managed') {
-        $link = $shell.CreateShortcut($desktopLink)
+        $link = [TabletDisplay.UnicodeShellLink]::Read($desktopLink)
         Confirm ($link.TargetPath -eq $panelPath -and $link.Arguments -eq '--launch' -and
             $link.WorkingDirectory -eq $app -and $link.IconLocation -eq "$panelPath,0") 'owned desktop shortcut migrates during managed update using registry version fallback'
     }

@@ -20,80 +20,84 @@ for ($i = 0; $i -lt $scripts.Count; $i++) {
     "PASS ControlPanel.html inline script $i"
 }
 
-$conditions = $ast.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.IfStatementAst] -and
-        $node.Extent.Text -match '^if \(.*-LiteralPath \$shortcut' -and
-        ($node.Extent.Text.Contains('$link.Arguments') -or $node.Extent.Text.Contains('$resolvedTarget.StartsWith'))
-}, $true)
-if ($conditions.Count -ne 2) { throw 'Expected the real creation and cleanup statements' }
-$create = [scriptblock]::Create(($conditions | Where-Object { $_.Extent.Text.Contains('$link.Arguments') }).Extent.Text)
-$cleanup = [scriptblock]::Create(($conditions | Where-Object { $_.Extent.Text.Contains('$resolvedTarget.StartsWith') }).Extent.Text)
-
-# Execute only the shortcut statements, with the actual COM path and a fixture desktop.
-$isolatedBase = $null
-$app = Join-Path $artifact 'fixture-installed-app'
-$desktop = Join-Path $artifact 'fixture-desktop'
-$fullApp = $app.TrimEnd('\') + '\'
-$shortcut = Join-Path $desktop 'Fixture Console.lnk'
-$null = New-Item -ItemType Directory -Path $app,$desktop -Force
-if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force }
-& $create
-$shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut($shortcut)
-$expected = Join-Path $app 'CameraPreview.exe'
-if ($link.TargetPath -ne $expected -or $link.Arguments -ne '--launch' -or $link.WorkingDirectory -ne $app -or
-    $link.IconLocation -ne "$expected,0") { throw 'Incorrect saved console shortcut' }
-'PASS COM shortcut persists target, arguments, work directory and icon'
-& $cleanup
-if (Test-Path -LiteralPath $shortcut) { throw 'Owned shortcut survived cleanup' }
-'PASS cleanup removes new shortcut'
-
-$link = $shell.CreateShortcut($shortcut)
-$link.TargetPath = Join-Path $app 'launch.cmd'
-$link.Save()
-& $cleanup
-if (Test-Path -LiteralPath $shortcut) { throw 'Legacy shortcut survived cleanup' }
-'PASS cleanup removes legacy shortcut'
-
-$link = $shell.CreateShortcut($shortcut)
-$link.TargetPath = Join-Path $artifact 'unowned.exe'
-$link.Save()
-& $create
-& $cleanup
-if (!(Test-Path -LiteralPath $shortcut) -or $shell.CreateShortcut($shortcut).TargetPath -ne (Join-Path $artifact 'unowned.exe')) {
-    throw 'Foreign shortcut was replaced or removed'
-}
-'PASS creation and cleanup preserve foreign shortcut'
-
-foreach ($name in 'Assert-RegularPath','Update-OwnedLegacyShortcut') {
+foreach ($name in 'Assert-RegularPath','Initialize-UnicodeShellLink','Get-DesktopShortcutTarget',
+    'New-DesktopShortcut','Update-OwnedLegacyShortcut','Remove-OwnedDesktopShortcut') {
     $definition = $ast.Find({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-$migrationPath = Join-Path $desktop '屏幕扩展控制台.lnk'
-$externalDirectory = Join-Path $artifact 'fixture-external'
+$isolatedBase = $null
+$box = Join-Path $artifact ('shortcut-' + [guid]::NewGuid().ToString('N'))
+$app = Join-Path $box 'ProgramFiles\TabletDisplay'
+$desktop = Join-Path $box 'Desktop'
+$shortcut = Join-Path $desktop '屏幕扩展控制台.lnk'
+$legacy = Join-Path $app 'launch.cmd'
+$panel = Join-Path $app 'CameraPreview.exe'
+$null = New-Item -ItemType Directory -Path $app,$desktop -Force
+'rem fixture' | Set-Content -LiteralPath $legacy -Encoding ASCII
+'fixture' | Set-Content -LiteralPath $panel -Encoding ASCII
+Initialize-UnicodeShellLink
+
+function Assert-PanelShortcut {
+    $link = [TabletDisplay.UnicodeShellLink]::Read($shortcut)
+    if ($link.TargetPath -ne $panel -or $link.Arguments -ne '--launch' -or
+        $link.WorkingDirectory -ne $app -or $link.IconLocation -ne "$panel,0") {
+        throw 'Incorrect saved console shortcut'
+    }
+}
+
+New-DesktopShortcut $app $desktop
+Assert-PanelShortcut
+'PASS Unicode creation persists target, arguments, work directory and icon'
+Remove-OwnedDesktopShortcut $desktop ($app + '\')
+if (Test-Path -LiteralPath $shortcut) { throw 'Fresh shortcut survived cleanup' }
+'PASS cleanup removes a freshly created shortcut'
+
+[TabletDisplay.UnicodeShellLink]::Write($shortcut, $legacy, '', $app, $legacy)
+if ([TabletDisplay.UnicodeShellLink]::Read($shortcut).TargetPath -ne $legacy) { throw 'Incorrect legacy fixture target' }
+$hash = (Get-FileHash -LiteralPath $shortcut).Hash
+$redirectedDesktop = Join-Path $box 'redirected-desktop'
+$null = New-Item -ItemType Junction -Path $redirectedDesktop -Target $desktop
+try {
+    Update-OwnedLegacyShortcut $app $redirectedDesktop
+    if ((Get-FileHash -LiteralPath $shortcut).Hash -ne $hash) { throw 'Shortcut under reparse desktop was modified' }
+    'PASS migration skips shortcut under reparse desktop'
+} finally { [IO.Directory]::Delete($redirectedDesktop) }
+
+Update-OwnedLegacyShortcut $app $desktop
+Assert-PanelShortcut
+'PASS Unicode migration replaces the Chinese legacy link in place and persists all four fields'
+
+function Invoke-FixtureUninstall {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'installer/Install.ps1') -IsolatedRoot $box -Uninstall
+    if ($LASTEXITCODE) { throw "Fixture uninstall failed: $LASTEXITCODE" }
+}
+Invoke-FixtureUninstall
+if (Test-Path -LiteralPath $shortcut) { throw 'Migrated shortcut survived uninstall' }
+'PASS isolated uninstall removes the owned migrated Unicode shortcut'
+
+$externalDirectory = Join-Path $box '外部程序'
 $null = New-Item -ItemType Directory -Path $externalDirectory -Force
 $externalTarget = Join-Path $externalDirectory 'launch.cmd'
 'rem fixture' | Set-Content -LiteralPath $externalTarget -Encoding ASCII
-$link = $shell.CreateShortcut($migrationPath)
-$link.TargetPath = $externalTarget
-$link.Save()
-$hash = (Get-FileHash -LiteralPath $migrationPath).Hash
+[TabletDisplay.UnicodeShellLink]::Write($shortcut, $externalTarget, '', $externalDirectory, $externalTarget)
+$hash = (Get-FileHash -LiteralPath $shortcut).Hash
+New-DesktopShortcut $app $desktop
 Update-OwnedLegacyShortcut $app $desktop
-if ((Get-FileHash -LiteralPath $migrationPath).Hash -ne $hash) { throw 'Foreign launch.cmd shortcut was modified' }
-'PASS migration preserves external launch.cmd shortcut byte for byte'
+Invoke-FixtureUninstall
+if ((Get-FileHash -LiteralPath $shortcut).Hash -ne $hash) { throw 'External shortcut was modified' }
+'PASS creation, migration and isolated uninstall preserve an external Unicode shortcut byte for byte'
 
-$redirectedDesktop = Join-Path $artifact ('fixture-desktop-link-' + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Junction -Path $redirectedDesktop -Target $desktop
-try {
-    $link = $shell.CreateShortcut($migrationPath)
-    $link.TargetPath = Join-Path $app 'launch.cmd'
-    $link.Save()
-    $hash = (Get-FileHash -LiteralPath $migrationPath).Hash
-    Update-OwnedLegacyShortcut $app $redirectedDesktop
-    if ((Get-FileHash -LiteralPath $migrationPath).Hash -ne $hash) { throw 'Shortcut under reparse desktop was modified' }
-    'PASS migration skips shortcut under reparse desktop'
-} finally { [IO.Directory]::Delete($redirectedDesktop) }
+$isolatedBase = $box
+Remove-Item -LiteralPath $shortcut -Force
+$null = New-Item -ItemType Directory -Path $app -Force
+$legacy | Set-Content -LiteralPath $shortcut -Encoding UTF8
+Update-OwnedLegacyShortcut $app $desktop
+if ((Get-Content -LiteralPath $shortcut -Raw -Encoding UTF8).Trim() -ne $panel) {
+    throw 'Isolated text shortcut failed to migrate'
+}
+Invoke-FixtureUninstall
+if (Test-Path -LiteralPath $shortcut) { throw 'Isolated text shortcut survived uninstall' }
+'PASS isolated text shortcut still migrates and is removed on uninstall'
