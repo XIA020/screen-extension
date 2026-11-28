@@ -5,7 +5,8 @@ param(
     [string]$Destination,
     [string]$Cache = (Join-Path ([IO.Path]::GetTempPath()) 'TabletDisplay-InstallerReview'),
     [Parameter(Mandatory)]
-    [string]$LiveHostRuntime
+    [string]$LiveHostRuntime,
+    [switch]$IncludeCameraRuntime
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ $cableAsset = @{
     Uri = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip'
     Hash = 'B950E39F01AF1D04EA623C8F6D8EB9B6EA5C477C637295FABF20631C85116BFB'
 }
+. (Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1')
 $assets = @(
     @{
         Name = 'Sunshine-Windows-AMD64-installer.msi'
@@ -27,12 +29,6 @@ $assets = @(
         Name = 'VDD.Control.25.7.23.zip'
         Release = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23'
         Hash = 'A701F2272E9FCF382849B24F913C6DD07597B3B1116525F2E90182F019609154'
-    },
-    @{
-        Name = 'windowsdesktop-runtime-win-x64.exe'
-        Uri = 'https://dotnetcli.azureedge.net/dotnet/WindowsDesktop/8.0.34/windowsdesktop-runtime-8.0.34-win-x64.exe'
-        Algorithm = 'SHA512'
-        Hash = 'e5d9049668425fdf88029005b33b563cd4793d5afc6841c9b9e1622119a06466536a60cb09708e0b6d58457c1c0c49ac415decba47ec7a06ebdf828aff903f62'
     }
 )
 
@@ -93,10 +89,12 @@ try { [void]$strictUtf8.GetString($patchBytes) } catch {
 $null = New-Item -ItemType Directory -Path $Cache -Force
 $msi = Get-VerifiedAsset $assets[0]
 $archive = Get-VerifiedAsset $assets[1]
-$runtime = Get-VerifiedAsset $assets[2]
+if ($IncludeCameraRuntime) {
+    $runtime = Get-VerifiedAsset $cameraDesktopRuntime
+    Assert-CameraRuntimeSignature $runtime
+}
 $cable = Get-VerifiedAsset $cableAsset
 Confirm-Signature $msi
-Confirm-Signature $runtime
 
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $output) {
@@ -124,7 +122,8 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $liveDest -Recurse
     }
     Confirm-Signature (Join-Path $driver 'mttvdd.cat')
-    Copy-Item -LiteralPath $msi,$runtime,$cable -Destination $working
+    Copy-Item -LiteralPath $msi,$cable -Destination $working
+    if ($IncludeCameraRuntime) { Copy-Item -LiteralPath $runtime -Destination $working }
     [IO.Directory]::Move($working, $output)
     Write-Output "安装组件已准备：$output"
 } finally {

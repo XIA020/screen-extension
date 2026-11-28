@@ -8,7 +8,7 @@
 2. 在安卓设备安装 `TabletDisplay-Android-12.10.apk`。
 3. 选择网络连接方式。无线连接时，在 Windows 开启移动热点，让手机或平板加入该热点，然后点「扫描网络上的设备」。有线连接时，用数据线连接电脑，在安卓系统开启「USB 共享网络」（无需开启 Windows 移动热点），稍候片刻待网络就绪，然后点「扫描 USB 设备」。若设备系统无此入口（如 MatePad），请改用无线热点。
 4. 让安卓应用停在首页。在 Windows「屏幕扩展控制台」的「设备」页选择设备并点「连接」。首次请在安卓端确认，再把它显示的配对码输入电脑控制台。
-5. 连接后可在设备卡调整桌面分辨率、桌面刷新率、串流帧率、声音和摄像头。在「屏幕排列」页调整屏幕位置。
+5. 连接后可在设备卡调整桌面分辨率、桌面刷新率、串流帧率、声音和摄像头。摄像头组件默认未安装，可在设备卡点击「下载并安装摄像头组件」。安装完成后可直接开启摄像头。在「屏幕排列」页调整屏幕位置。
 
 两端首页均提供「首次连接指引」。
 
@@ -22,7 +22,7 @@
 
 克隆仓库后运行 `git submodule update --init --recursive`，获取安卓串流组件的固定版本。
 
-- Windows 安装包需要 Windows PowerShell 5.1、.NET Framework 的 C# 编译器以及 .NET 8 SDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Setup.ps1 -Destination .\TabletDisplay-Setup.exe -LiveHostRuntime <已验证的 Sunshine 运行时目录>`。脚本编译控制台和虚拟摄像头，并下载及验证固定版本的依赖。自定义 Sunshine 运行时的固定源码、补丁和构建参数见 [源码说明](installer/live-audio-host/source/SOURCE-NOTICE.md)。
+- Windows 安装包需要 Windows PowerShell 5.1和 .NET Framework 的 C# 编译器。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Setup.ps1 -Destination .\TabletDisplay-Setup.exe -LiveHostRuntime <已验证的 Sunshine 运行时目录>`。脚本编译控制台，并下载及验证固定版本的主程序依赖。自定义 Sunshine 运行时的固定源码、补丁和构建参数见 [源码说明](installer/live-audio-host/source/SOURCE-NOTICE.md)。
 - Android 需要 JDK 17、Android SDK 和 `tablet-client/app/build.gradle` 指定的 NDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-AndroidRelease.ps1 -Destination .\TabletDisplay-Android-12.10.apk`。首次构建会为当前 Windows 用户生成本地签名密钥。覆盖更新需要沿用原有签名。
 
 ## 验证范围
@@ -30,4 +30,5 @@
 - 已在 Windows 11 与 MatePad、GT6 上验证热点扫描、配对、双独立副屏、按设备断开、单路复制后切回扩展，以及手机宽屏。
 - 双副屏的独立停用依赖主机提供两条可单独管理的虚拟显示路径。全新安装如果两块副屏共用一个 MTT 适配器，Windows 可能仍列出已停用的逻辑目标。完整双路冷安装、双设备同时从复制恢复扩展仍待验证。
 - 桌面控制台是已验收的连接入口。直接从安卓端点主机的流程尚无独立副屏准备检查。
+- 独立构建摄像头组件需要 .NET 8 SDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-VirtualCameraAddon.ps1 -Destination .\out\camera`，生成 `TabletDisplay-VirtualCamera-win-x64.zip` 和 `SHA256SUMS.txt`。控制台从项目的 GitHub 正式发行版读取这对附件，按包内清单选择兼容版本。若同一发行版同时提供其他安装包，将各附件的 SHA-256 条目合并到同一份校验清单。
 - 虚拟摄像头第三方许可和依赖版本见 [第三方组件](installer/ThirdParty.md)。Android 源码基于 Moonlight Android，许可见 [GPL-3.0](tablet-client/LICENSE.txt)。

@@ -6,7 +6,11 @@ param(
     [switch]$RollbackIndependentSunshine,
     [switch]$RollbackManagedHost,
     [string]$InstallerSource,
-    [string]$IsolatedRoot
+    [string]$IsolatedRoot,
+    [switch]$InstallVirtualCameraAddon,
+    [switch]$UninstallVirtualCameraAddon,
+    [string]$AddonArchive,
+    [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
@@ -44,6 +48,9 @@ $localPrototypeDir = if ($isolatedBase) { Join-Path $isolatedBase 'Projects\Tabl
 $localPrototypeService = if ($isolatedBase) { Join-Path $isolatedBase 'Sunshine2\tools\sunshinesvc.exe' } else { 'D:\APP\chuanliu\Sunshine2\tools\sunshinesvc.exe' }
 $standinStatePath = if ($isolatedBase) { Join-Path $isolatedBase 'standin-state.json' } else { $null }
 . (Join-Path $PSScriptRoot 'VBCableOneClick.ps1')
+$cameraModule = Join-Path $PSScriptRoot 'app\CameraAddon.ps1'
+if (!(Test-Path -LiteralPath $cameraModule -PathType Leaf)) { $cameraModule = Join-Path $PSScriptRoot 'CameraAddon.ps1' }
+if (Test-Path -LiteralPath $cameraModule -PathType Leaf) { . $cameraModule }
 
 function Read-StandinState {
     if ($standinStatePath -and (Test-Path -LiteralPath $standinStatePath -PathType Leaf)) {
@@ -324,7 +331,7 @@ function Unregister-CameraCom([string]$DllPath) {
         Add-StandinHistory "Unregister-Com:$DllPath"
         return
     }
-    $null = Invoke-Installer "$env:SystemRoot\System32\regsvr32.exe" ('/u /s "{0}"' -f $DllPath)
+    Invoke-CameraCom $DllPath -Unregister
 }
 
 $uninstallKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
@@ -490,10 +497,7 @@ function Invoke-AppUninstall {
     Remove-OwnedCable $app
 
     # 3. 注销虚拟摄像头 COM
-    $cameraDll = Join-Path $app 'virtual-camera\Source\VCamNetSampleSource.comhost.dll'
-    if (Test-Path -LiteralPath $cameraDll -PathType Leaf) {
-        Unregister-CameraCom $cameraDll
-    }
+    Remove-CameraAddon $app ${function:Unregister-CameraCom}
 
     # 4. 清理本项目创建的防火墙规则
     Remove-FirewallRulesByName @(
@@ -555,7 +559,9 @@ function Invoke-AppUninstall {
             'ThirdParty.md',
             'managed.json',
             'TabletDisplay-Setup.exe',
-            'virtual-camera'
+            'CameraAddon.ps1',
+            'CameraDesktopRuntime.ps1',
+            'Install-VirtualCameraAddon.ps1'
         )
         foreach ($item in $appItemsToRemove) {
             $itemPath = Join-Path $app $item
@@ -1418,6 +1424,9 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
     )
     Assert-RegularPath $Target
     Assert-RegularPath $Source
+    if (Test-Path -LiteralPath (Join-Path $Source 'Install-VirtualCameraAddon.ps1') -PathType Leaf) {
+        $files += 'CameraAddon.ps1','CameraDesktopRuntime.ps1','Install-VirtualCameraAddon.ps1'
+    }
     $sources = @{}
     foreach ($name in $files) {
         $destination = Join-Path $Target $name
@@ -1580,6 +1589,29 @@ function Clear-CopiedReadOnly([string]$Path) {
 
 # ----------------- 执行入口 -----------------
 
+if ($InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256) {
+    if (!$isolatedBase -or $PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
+        $RollbackIndependentSunshine -or $RollbackManagedHost -or
+        $InstallVirtualCameraAddon -eq $UninstallVirtualCameraAddon -or
+        ($InstallVirtualCameraAddon -and (!$AddonArchive -or !$ExpectedSha256)) -or
+        ($UninstallVirtualCameraAddon -and ($AddonArchive -or $ExpectedSha256))) {
+        throw 'Invalid camera add-on options（此入口仅用于隔离测试，实机请使用安装目录的 Install-VirtualCameraAddon.ps1）。'
+    }
+    if ($InstallVirtualCameraAddon) {
+        Install-CameraAddon $app $AddonArchive $ExpectedSha256 {
+            param($dll)
+            $state = Read-StandinState
+            if (!$state) { $state = [pscustomobject]@{} }
+            $state | Add-Member comRegistrations (@($state.comRegistrations | Where-Object { $_ }) + $dll) -Force -MemberType NoteProperty
+            Write-StandinState $state
+            Add-StandinHistory "Register-Com:$dll"
+        } ${function:Unregister-CameraCom} {} 'loopback-fixture'
+    } else {
+        Remove-CameraAddon $app ${function:Unregister-CameraCom}
+    }
+    exit 0
+}
+
 if ($RollbackIndependentSunshine) {
     Assert-RegularPath $localPrototypeDir
     Invoke-RollbackHostMigration $localPrototypeDir
@@ -1608,6 +1640,7 @@ if ($Uninstall) {
         )
         foreach ($rule in (Get-CaptureRules $localPrototypeDir)) { Remove-OwnedCaptureRule $rule }
         Remove-OwnedCable $localPrototypeDir
+        Remove-CameraAddon $localPrototypeDir ${function:Unregister-CameraCom}
         Remove-CapturePayload $localPrototypeDir (Join-Path $PSScriptRoot 'app')
         exit 0
     }
@@ -1828,14 +1861,6 @@ Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app') -Recurse -File | ForE
     Clear-CopiedReadOnly $dst
 }
 if (!$isolatedBase) {
-    $desktopRuntime = Join-Path $env:ProgramFiles 'dotnet\shared\Microsoft.WindowsDesktop.App'
-    if (!(Get-ChildItem -LiteralPath $desktopRuntime -Directory -Filter '8.0.*' -ErrorAction SilentlyContinue)) {
-        $runtime = Join-Path $PSScriptRoot 'windowsdesktop-runtime-win-x64.exe'
-        $result = Invoke-Installer $runtime '/install /quiet /norestart' @(0,3010)
-        if ($result -eq 3010) { throw 'Restart required（摄像头组件要求重启。重启后重新运行安装包）。' }
-    }
-    $camera = Join-Path $app 'virtual-camera\Source\VCamNetSampleSource.comhost.dll'
-    $null = Invoke-Installer "$env:SystemRoot\System32\regsvr32.exe" ('/s "{0}"' -f $camera)
     $primaryTarget = [TabletDisplay.DisplayPaths]::VirtualTarget($display, $true)
 } else {
     $primaryTarget = 'IsolatedPrimaryTarget'

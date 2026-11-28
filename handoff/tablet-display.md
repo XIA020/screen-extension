@@ -37,3 +37,7 @@
 - 2026 年 11 月 19 日，Windows 台式机完成 GitHub 私有仓库预发布。发布页 https://github.com/XIA020/screen-extension/releases/tag/v0.2.0 ，标签指向 bc77c7cf3d9de0cfbfeb46ec1868d6229cf5ffde。发布附件包含 Windows 安装包、安卓 12.8 APK、项目源码与 SHA-256 清单，四项均与本地核对一致。
 - 最新桌面安装包位于「屏幕扩展」文件夹。候选原件位于 D:/TabletDisplayTest/Release-0.2.0/verified。MatePad 已实际测试横竖屏教程及连续三轮免确认重连，GT6 有线串流和 MatePad 无线串流曾同时通过。全新 Windows 双路安装仍待实机验证。
 - 视频工作由用户在另一个对话使用 Remotion 继续，可引用该预发布版本和上述真机测试结果。
+
+## 阶段 2A 摄像头按需安装
+
+- 2026-11-29，Windows 台式机，隔离分支 next/stage2a-optional-camera。默认安装包、独立摄像头包和离线回归已通过。工单 task_88281fe7c054，派发 ctx_0a2a3e6b5ffd。构建哈希、日志和续接步骤见根目录 stage2a-report.md。下一步是在授权后的干净 Windows 11 虚拟机完成 UAC、运行时、COM 及活动串流验收。

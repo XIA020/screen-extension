@@ -35,7 +35,7 @@ internal sealed class ControlPanel : IDisposable
     private readonly NotifyIcon tray;
     private readonly Icon trayIcon;
     private string existingSunshineAuthorization;
-    private readonly System.Windows.Forms.Timer lease;
+    private readonly System.Threading.Timer lease;
     private readonly System.Threading.Timer displayTimer;
     private readonly object displayLifecycle = new object();
     private readonly DateTime[] idleSince = new DateTime[2];
@@ -146,12 +146,11 @@ internal sealed class ControlPanel : IDisposable
             Icon = trayIcon ?? SystemIcons.Application, Text = "屏幕扩展控制台", Visible = true, ContextMenuStrip = menu
         };
         tray.DoubleClick += (sender, args) => Open();
-        lease = new System.Windows.Forms.Timer { Interval = 500 };
-        lease.Tick += (sender, args) => {
-            if (owner.CameraEnabled && System.Diagnostics.Stopwatch.GetTimestamp() - Interlocked.Read(ref lastPage) > System.Diagnostics.Stopwatch.Frequency * 6)
+        lease = new System.Threading.Timer(_ => {
+            if (closing || !owner.CameraEnabled) return;
+            if (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastPage) > Stopwatch.Frequency * 6)
                 owner.StopCameras();
-        };
-        lease.Start();
+        }, null, Timeout.Infinite, Timeout.Infinite);
         displayTimer = new System.Threading.Timer(CheckIdleDisplays, null, 1000, 1000);
         audioWindowTimer = new System.Windows.Forms.Timer { Interval = 350 };
         audioWindowTimer.Tick += (sender, args) => {
@@ -365,7 +364,8 @@ internal sealed class ControlPanel : IDisposable
             bool isPairingRequest = route == "/pair" || route == "/paired-devices";
             bool isPageWatch = route == "/panel-page" && context.Request.HttpMethod == "GET";
             bool isAudioStatus = route == "/audio-mode" && context.Request.HttpMethod == "GET";
-            if (isPairingRequest || isPageWatch || isAudioStatus || context.Request.HttpMethod == "POST" &&
+            bool isCameraAddon = route == "/camera-addon" || route == "/camera-addon/install";
+            if (isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
                  route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
@@ -445,6 +445,9 @@ internal sealed class ControlPanel : IDisposable
                 case "/panel-page":
                     WatchPanelPage(request.QueryString["page"], response);
                     return;
+                case "/camera-addon":
+                    Reply(response, new JavaScriptSerializer().Serialize(owner.CameraAddon.Describe()));
+                    return;
                 case "/state":
                     Interlocked.Exchange(ref lastPage, System.Diagnostics.Stopwatch.GetTimestamp());
                     string secondaryDisplay = ReadSecondaryDisplay();
@@ -462,6 +465,7 @@ internal sealed class ControlPanel : IDisposable
                     state2["displayMode"] = ReadDisplayMode(2, secondaryDevice, secondaryDisplay, secondaryDisplay, main);
                     state["secondary"] = state2;
                     state["address"] = owner.LocalAddress;
+                    state["cameraAddon"] = owner.CameraAddon.Describe();
                     state["startupPending"] = owner.StartupPending;
                     state["startupFailed"] = owner.StartupFailed;
                     state["startupMessage"] = owner.StartupMessage;
@@ -631,6 +635,10 @@ internal sealed class ControlPanel : IDisposable
                         pin = pin, pairing_id = id, name = pairingName.Length == 0 ? "未命名设备" : pairingName
                     }), secondDisplay: secondDisplay);
                     return;
+                case "/camera-addon/install":
+                    owner.CameraAddon.BeginInstall();
+                    response.StatusCode = 202;
+                    return;
                 case "/camera":
                     int command;
                     if (!int.TryParse(request.QueryString["command"], out command) || command < 0 || command > 3)
@@ -639,7 +647,10 @@ internal sealed class ControlPanel : IDisposable
                         return;
                     }
                     Interlocked.Exchange(ref lastPage, System.Diagnostics.Stopwatch.GetTimestamp());
-                    response.StatusCode = owner.SetCamera(slot, command) ? 204 : 409;
+                    bool cameraChanged = owner.SetCamera(slot, command);
+                    if (cameraChanged && command == 1) lease.Change(500, 500);
+                    else if (!owner.CameraEnabled && owner.CameraAddon.Ready) lease.Change(Timeout.Infinite, Timeout.Infinite);
+                    response.StatusCode = cameraChanged ? 204 : 409;
                     return;
                 case "/audio":
                     bool play;

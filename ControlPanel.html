@@ -171,6 +171,8 @@ p{color:#bbbdc2;margin-bottom:12px}
 <p data-audio-status role="status"></p>
 <label><input type="checkbox" data-camera disabled>开启摄像头</label>
 <button type="button" data-lens hidden disabled>切换前后摄像头</button>
+<button type="button" data-camera-install>下载并安装摄像头组件</button>
+<p data-camera-status role="status">虚拟摄像头组件默认未安装，可按需下载安装</p>
 <button type="button" data-disconnect hidden>断开连接</button>
 <button type="button" data-open-pairing hidden>解除配对</button>
 </div>
@@ -666,6 +668,8 @@ function setupDeviceControls(card,slot) {
     card.insertBefore(widget,card.querySelector('.touch-setting'));
     const audio = widget.querySelectorAll('[data-audio-mode]'), camera = widget.querySelector('[data-camera]');
     const lens = widget.querySelector('[data-lens]');
+    const installCamera = widget.querySelector('[data-camera-install]');
+    const cameraStatus = widget.querySelector('[data-camera-status]');
     const disconnect = widget.querySelector('[data-disconnect]');
     const disconnectHint = widget.querySelector('[data-disconnect-hint]');
     const openPairing = widget.querySelector('[data-open-pairing]');
@@ -762,6 +766,20 @@ function setupDeviceControls(card,slot) {
         } catch (_) { message = '无法更改摄像头状态。'; }
         finally { changing = false; }
     }
+    let cameraSubmission = false, cameraRequestMessage = '';
+    installCamera.onclick = async () => {
+        cameraSubmission = installCamera.disabled = true;
+        cameraRequestMessage = '';
+        try {
+            const response = await fetch(endpoint('camera-addon/install'), {method:'POST'});
+            if (!response.ok) throw new Error('camera add-on request failed');
+        } catch (_) {
+            cameraRequestMessage = '无法提交摄像头安装请求，请重试。';
+            showStatus(cameraStatus, cameraRequestMessage);
+        } finally {
+            cameraSubmission = false;
+        }
+    };
     camera.onchange = () => cameraCommand(camera.checked ? 1 : 0);
     lens.onclick = () => cameraCommand(2);
 
@@ -834,15 +852,23 @@ function setupDeviceControls(card,slot) {
             audioStatusText = isLegacySlot ? ('传统通道 · ' + baseStatus) : baseStatus;
         }
         showStatus(widget.querySelector('[data-audio-status]'), audioStatusText);
-        camera.disabled = changing || !session.available;
-        if (!changing) camera.checked = session.enabled === true;
-        lens.disabled = changing || !session.enabled || !session.switchable || !session.receiving;
-        lens.hidden = !session.enabled || !session.switchable;
+        const addon = state?.cameraAddon;
+        const cameraReady = addon?.state === 'installed';
+        camera.disabled = !cameraReady || changing || !session.available;
+        if (!changing || !cameraReady) camera.checked = cameraReady && session.enabled === true;
+        lens.disabled = !cameraReady || changing || !session.enabled || !session.switchable || !session.receiving;
+        lens.hidden = !cameraReady || !session.enabled || !session.switchable;
+        installCamera.hidden = cameraReady;
+        installCamera.disabled = !addon || addon.busy || cameraSubmission;
+        if (addon?.busy || cameraReady) cameraRequestMessage = '';
+        const progress = addon?.state === 'downloading' && addon.total > 0
+            ? ' ' + Math.floor(100 * addon.received / addon.total) + '%' : '';
+        showStatus(cameraStatus, cameraReady ? '' : (cameraRequestMessage || addon?.message || '虚拟摄像头组件默认未安装，可按需下载安装') + progress);
         const pendingAudio = supported && session.audio !== session.savedAudio
             ? '声音设置已保存，重连后生效。' : '';
         showStatus(feedback,disconnecting ? '正在断开连接…' :
             message || (savingAudio ? (state?.reconnectStage ? '' : '正在保存声音设置…') : pendingAudio));
-        preview.hidden = !(session.enabled || session.receiving || session.denied);
+        preview.hidden = !cameraReady || !(session.enabled || session.receiving || session.denied);
         placeholder.textContent = session.denied ? '设备未授权摄像头' : '等待设备回传画面';
     }
 

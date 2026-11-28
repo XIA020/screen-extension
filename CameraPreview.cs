@@ -15,15 +15,16 @@ internal sealed class CameraPreview : Form
     private readonly IPAddress primaryAddress;
     private TcpListener frameListener;
     private byte[] latestJpeg;
-    private string requestedName;
-    private string cameraName;
+    private readonly object cameraHostLock = new object();
+    private int cameraHostRequested;
+    internal CameraAddonManager CameraAddon { get; private set; }
     private Process cameraHost;
     private bool connected;
     private int cameraSlot, closingCameraSlot, pendingCameraSlot;
     private readonly ControlSession[] sessions = new ControlSession[2];
     private readonly object controlLock = new object();
     private int receiveClients;
-    private bool disposed;
+    private volatile bool disposed;
     private ControlPanel panel;
     private volatile int startupState;
     private volatile string startupMessage;
@@ -193,7 +194,7 @@ internal sealed class CameraPreview : Form
         lock (controlLock)
         {
             var session = sessions[slot - 1];
-            if (session == null || !session.Remote) return false;
+            if (session == null || !session.Remote || (!CameraAddon.Ready && command != 0 && command != 3)) return false;
             if (command == 2)
                 return cameraSlot == slot && session.CanSwitch && Send(session, writer => writer.Write((byte)2));
             if (command == 1)
@@ -256,27 +257,19 @@ internal sealed class CameraPreview : Form
     private CameraPreview(IPAddress address, int port)
     {
         primaryAddress = address;
+        CameraAddon = new CameraAddonManager(AppDomain.CurrentDomain.BaseDirectory);
         listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
-        frameListener = new TcpListener(IPAddress.Loopback, 47997);
-        try { frameListener.Start(); }
-        catch { listener.Stop(); throw; }
-        new Thread(ServeLocalFrames) { IsBackground = true }.Start();
         try { panel = new ControlPanel(this); }
         catch {
             listener.Stop();
-            if (frameListener != null) frameListener.Stop();
             throw;
         }
 
         var worker = new Thread(Receive) { IsBackground = true };
         worker.Start();
-        var refresh = new System.Windows.Forms.Timer { Interval = 500 };
-        refresh.Tick += (sender, args) => { if (frameListener != null) UpdateVirtualCamera(); };
-        refresh.Start();
         Disposed += (sender, args) =>
         {
-            refresh.Dispose();
             panel.Dispose();
             lock (controlLock)
             {
@@ -286,8 +279,11 @@ internal sealed class CameraPreview : Form
                     if (session != null) session.Client.Close();
             }
             listener.Stop();
-            if (frameListener != null) frameListener.Stop();
-            StopVirtualCamera();
+            lock (cameraHostLock)
+            {
+                if (frameListener != null) frameListener.Stop();
+                StopVirtualCamera();
+            }
         };
     }
 
@@ -536,6 +532,7 @@ internal sealed class CameraPreview : Form
                         if (length < 0 || length > 512 * 1024) break;
                         byte[] jpeg = reader.ReadBytes(length);
                         if (jpeg.Length != length) break;
+                        if (!CameraAddon.Ready) continue;
                         using (var data = new MemoryStream(jpeg))
                         using (Image.FromStream(data, false, true))
                         {
@@ -543,8 +540,9 @@ internal sealed class CameraPreview : Form
                             {
                                 if (remote && cameraSlot != slot) continue;
                                 Volatile.Write(ref latestJpeg, jpeg);
-                                Volatile.Write(ref requestedName, "屏幕扩展");
                                 connected = true;
+                                if (Volatile.Read(ref cameraHostRequested) == 0 && Interlocked.Exchange(ref cameraHostRequested, 1) == 0)
+                                    ThreadPool.QueueUserWorkItem(_ => StartVirtualCamera());
                             }
                         }
                     }
@@ -574,13 +572,13 @@ internal sealed class CameraPreview : Form
         }
     }
 
-    private void ServeLocalFrames()
+    private void ServeLocalFrames(TcpListener frames)
     {
         while (true)
         {
             try
             {
-                using (var client = frameListener.AcceptTcpClient())
+                using (var client = frames.AcceptTcpClient())
                 using (var writer = new BinaryWriter(client.GetStream()))
                 {
                     client.SendTimeout = 250;
@@ -595,16 +593,18 @@ internal sealed class CameraPreview : Form
         }
     }
 
-    private void UpdateVirtualCamera()
+    private void StartVirtualCamera()
     {
-        string name = Volatile.Read(ref requestedName);
-        if (name == null || name == cameraName) return;
-        var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-            @"virtual-camera\Host\bin\Release\net8.0-windows\TabletCameraHost.exe");
-        if (!File.Exists(path)) return;
-        StopVirtualCamera();
-        cameraName = name;
-        var start = new ProcessStartInfo(path, "\"" + name + " 摄像头\"")
+        lock (cameraHostLock)
+        {
+            if (!disposed && CameraAddon.Ready) LaunchVirtualCamera();
+        }
+    }
+
+    private void LaunchVirtualCamera()
+    {
+        var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, CameraAddonManager.HostPath);
+        var start = new ProcessStartInfo(path, "\"屏幕扩展 摄像头\"")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -612,13 +612,21 @@ internal sealed class CameraPreview : Form
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        var frames = new TcpListener(IPAddress.Loopback, 47997);
         try
         {
+            frames.Start();
             cameraHost = Process.Start(start);
             cameraHost.BeginOutputReadLine();
             cameraHost.BeginErrorReadLine();
+            frameListener = frames;
+            new Thread(() => ServeLocalFrames(frames)) { IsBackground = true }.Start();
         }
-        catch (System.ComponentModel.Win32Exception) { }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            frames.Stop();
+            Trace.TraceError("Camera host or frame listener start: {0}", error);
+        }
     }
 
     private void StopVirtualCamera()
