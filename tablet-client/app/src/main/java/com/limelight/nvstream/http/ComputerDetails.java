@@ -9,6 +9,14 @@ public class ComputerDetails {
         ONLINE, OFFLINE, UNKNOWN
     }
 
+    public ComputerDetails atDiscoveredAddress(String address, int port) {
+        ComputerDetails connection = new ComputerDetails(this);
+        connection.activeAddress = new AddressTuple(address, port);
+        connection.httpsPort = 0; // Rediscover HTTPS at the signed invitation's HTTP port.
+        connection.state = State.ONLINE;
+        return connection;
+    }
+
     public static class AddressTuple {
         public String address;
         public int port;

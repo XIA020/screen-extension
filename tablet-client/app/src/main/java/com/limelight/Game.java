@@ -137,6 +137,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 command -> runOnUiThread(() -> {
                     if (generation != cameraGeneration) return;
                     if (command == 7) {
+                        LimeLog.info("Display reconnect: console requested old stream exit, slot " + slot);
                         stopConnection();
                         finish();
                     } else if (command == 2) {

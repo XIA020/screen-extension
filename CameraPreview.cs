@@ -25,6 +25,11 @@ internal sealed class CameraPreview : Form
     private int receiveClients;
     private bool disposed;
     private ControlPanel panel;
+    private volatile int startupState;
+    private volatile string startupMessage;
+    public bool StartupPending { get { return startupState == 1; } }
+    public bool StartupFailed { get { return startupState == 2; } }
+    public string StartupMessage { get { return startupMessage; } }
     public string LocalAddress { get { return primaryAddress.ToString(); } }
 
     internal sealed class StreamMode
@@ -46,6 +51,7 @@ internal sealed class CameraPreview : Form
         public bool Remote, CanSwitch, Denied, CanDisconnect, CanSelectDisplay;
         public bool? Trackpad, Audio, SavedAudio;
         public StreamMode Active, Saved;
+        public NearbyDevices.Device ReconnectTarget;
     }
 
     internal sealed class DeviceState
@@ -55,6 +61,8 @@ internal sealed class CameraPreview : Form
         public string Name, Id;
         public bool? Trackpad, Audio, SavedAudio;
         public StreamMode Active, Saved;
+        internal object Session;
+        internal NearbyDevices.Device ReconnectTarget;
     }
 
     public DeviceState GetDeviceState(int slot)
@@ -78,7 +86,9 @@ internal sealed class CameraPreview : Form
                 Audio = session == null ? null : session.Audio,
                 SavedAudio = session == null ? null : session.SavedAudio,
                 Active = session == null ? null : session.Active,
-                Saved = session == null ? null : session.Saved
+                Saved = session == null ? null : session.Saved,
+                Session = session,
+                ReconnectTarget = session == null ? null : session.ReconnectTarget
             };
         }
     }
@@ -105,24 +115,26 @@ internal sealed class CameraPreview : Form
         }
     }
 
-    public bool SetAudioMode(int slot, bool enabled)
+    public bool SetAudioMode(int slot, bool enabled, object expectedSession = null)
     {
         lock (controlLock)
         {
             var session = sessions[slot - 1];
-            return session != null && session.SavedAudio.HasValue && Send(session, writer => {
+            return session != null && (expectedSession == null || ReferenceEquals(session, expectedSession)) &&
+                session.SavedAudio.HasValue && Send(session, writer => {
                 writer.Write((byte)6);
                 writer.Write(enabled);
             });
         }
     }
 
-    public bool Disconnect(int slot, string deviceId)
+    public bool Disconnect(int slot, string deviceId, object expectedSession = null)
     {
         lock (controlLock)
         {
             var session = sessions[slot - 1];
-            return session != null && session.CanDisconnect && session.Id == deviceId &&
+            return session != null && (expectedSession == null || ReferenceEquals(session, expectedSession)) &&
+                session.CanDisconnect && session.Id == deviceId &&
                 Send(session, writer => writer.Write((byte)7));
         }
     }
@@ -282,17 +294,21 @@ internal sealed class CameraPreview : Form
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length == 1 && args[0] == "--open-devices")
+        bool desktop = args.Length == 1 && args[0] == "--launch";
+        if (desktop || args.Length == 1 && args[0] == "--open-devices")
         {
             EventWaitHandle runningPanel;
-            if (!EventWaitHandle.TryOpenExisting(OpenDevicesEvent, out runningPanel)) return 1;
-            using (runningPanel) runningPanel.Set();
-            return 0;
+            if (EventWaitHandle.TryOpenExisting(OpenDevicesEvent, out runningPanel))
+            {
+                using (runningPanel) runningPanel.Set();
+                return 0;
+            }
+            if (!desktop) return 1;
         }
-        IPAddress address;
-        int port;
-        if (args.Length != 2 || !IPAddress.TryParse(args[0], out address) ||
-            !int.TryParse(args[1], out port) || port < 1 || port > 65535)
+        IPAddress address = IPAddress.Loopback;
+        int port = 47996;
+        if (!desktop && (args.Length != 2 || !IPAddress.TryParse(args[0], out address) ||
+            !int.TryParse(args[1], out port) || port < 1 || port > 65535))
             return 2;
 
         Application.EnableVisualStyles();
@@ -307,9 +323,16 @@ internal sealed class CameraPreview : Form
                 using (var openTimer = new System.Windows.Forms.Timer { Interval = 250 })
                 {
                     openTimer.Tick += (sender, e) => {
-                        if (openDevices.WaitOne(0)) window.panel.Open("#devices");
+                        if (!openDevices.WaitOne(0)) return;
+                        if (window.StartupFailed) window.InitializeDesktop();
+                        window.panel.Open("#devices");
                     };
                     openTimer.Start();
+                    if (desktop)
+                    {
+                        window.InitializeDesktop();
+                        window.panel.Open("#devices");
+                    }
                     Application.Run(application);
                 }
             }
@@ -320,6 +343,44 @@ internal sealed class CameraPreview : Form
             MessageBox.Show(error.Message, "无法启动屏幕扩展控制台");
             return 1;
         }
+    }
+
+    private void InitializeDesktop()
+    {
+        startupMessage = "正在检查网络…";
+        startupState = 1;
+        ThreadPool.QueueUserWorkItem(ignored => {
+            try
+            {
+                string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launch.ps1");
+                string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                using (var launcher = new Process { StartInfo = new ProcessStartInfo(powershell,
+                    "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Desktop -PanelReady") {
+                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+                    } })
+                {
+                    launcher.OutputDataReceived += (sender, data) => {
+                        if (data.Data == null) return;
+                        if (data.Data.StartsWith("[2/3]", StringComparison.Ordinal))
+                            startupMessage = "正在启动串流组件… 如果 Windows 询问管理员权限，请确认。";
+                        else if (data.Data.StartsWith("[3/3]", StringComparison.Ordinal))
+                            startupMessage = "正在检查虚拟副屏…";
+                    };
+                    launcher.Start();
+                    launcher.BeginOutputReadLine();
+                    launcher.WaitForExit();
+                    if (launcher.ExitCode != 0) throw new InvalidOperationException();
+                }
+                startupMessage = null;
+                startupState = 0;
+            }
+            catch (Exception error)
+            {
+                if (!(error is InvalidOperationException) && !(error is System.ComponentModel.Win32Exception)) throw;
+                startupMessage = "启动失败。请检查管理员权限提示，再从桌面重新打开控制台。";
+                startupState = 2;
+            }
+        });
     }
 
     private void Receive()
@@ -394,6 +455,9 @@ internal sealed class CameraPreview : Form
                         candidate.Audio = reader.ReadBoolean();
                         candidate.SavedAudio = reader.ReadBoolean();
                     }
+                    if (supportsDisconnect)
+                        candidate.ReconnectTarget = NearbyDevices.FromControlSession(candidate.Id,
+                            client.Client.LocalEndPoint as IPEndPoint, client.Client.RemoteEndPoint as IPEndPoint);
                     client.ReceiveTimeout = remote ? 10000 : 2000;
                     client.SendTimeout = 500;
                     lock (controlLock)

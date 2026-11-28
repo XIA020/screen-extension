@@ -94,6 +94,9 @@ p{color:#bbbdc2;margin-bottom:12px}
  .device-modes label{justify-content:space-between}
  .device-modes select{max-width:70%}
 }
+.audio-modes { display:flex; flex-wrap:wrap; gap:3px; }
+.audio-modes button[aria-checked="true"] { background:#146382; color:white; }
+[data-audio-status]:empty { display:none; }
 </style>
 </head>
 <body>
@@ -108,6 +111,7 @@ p{color:#bbbdc2;margin-bottom:12px}
 <div class="actions"><button id="apply" type="button" disabled>应用排列</button></div>
 </section>
 <section id="devices">
+<p id="startup-status" role="status" hidden></p>
 <div class="device-heading">
 <h2>设备</h2>
 <div class="actions">
@@ -120,7 +124,7 @@ p{color:#bbbdc2;margin-bottom:12px}
 <summary>首次连接指引</summary>
 <ul>
 <li><strong>无线：</strong>在 Windows「设置 → 网络和 Internet → 移动热点」开启热点，在手机或平板的 Wi-Fi 设置里加入该热点。回到控制台点「扫描网络上的设备」。</li>
-<li><strong>USB：</strong>用数据线连接，在手机或平板的系统设置里开启「USB 共享网络」。回到控制台点「扫描 USB 设备」。如果设备没有这个开关，请使用无线方式。</li>
+<li><strong>USB 有线：</strong>用数据线连接电脑，在安卓系统设置开启「USB 共享网络」即可走有线串流，无需开启 Windows 移动热点（真我 GT6 已实测通过；若设备无该入口如 MatePad，请改用无线热点）。若遇到断开或重新插拔数据线，安卓系统通常会自动关闭该开关，请重新进入设置开启并稍候片刻，再点「扫描 USB 设备」。</li>
 </ul>
 <p>让安卓端「屏幕扩展」停在首页。在电脑选择设备并点「连接」，首次请在安卓端确认，再把它显示的配对码输入电脑控制台。</p>
 </details>
@@ -159,7 +163,12 @@ p{color:#bbbdc2;margin-bottom:12px}
 <p data-resolution-note role="status" hidden></p>
 <p data-fps-note role="status" hidden></p>
 <div class="device-actions">
-<label><input type="checkbox" data-audio disabled>同时播放声音</label>
+<div role="radiogroup" aria-label="声音播放方式" class="audio-modes">
+<button type="button" role="radio" aria-checked="false" data-audio-mode="both" disabled>主屏副屏同时播放</button>
+<button type="button" role="radio" aria-checked="false" data-audio-mode="host" disabled>仅主屏播放</button>
+<button type="button" role="radio" aria-checked="false" data-audio-mode="follow" disabled>声音跟随窗口</button>
+</div>
+<p data-audio-status role="status"></p>
 <label><input type="checkbox" data-camera disabled>开启摄像头</label>
 <button type="button" data-lens hidden disabled>切换前后摄像头</button>
 <button type="button" data-disconnect hidden>断开连接</button>
@@ -185,12 +194,24 @@ p{color:#bbbdc2;margin-bottom:12px}
 </div>
 </template>
 </section>
-<p id="notice" role="status"></p>
+
+<p id="notice" role="status"></p><p id="reconnect-stage" role="status" hidden></p>
 <script>
 const byId = id => document.getElementById(id);
+let audioMode = {};
+async function readAudioMode() {
+    try {
+        const response = await fetch(endpoint('audio-mode'));
+        if (response.ok) audioMode = await response.json();
+    } catch (_) {}
+}
+
+
 const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
+readAudioMode();
+setInterval(readAudioMode, 3000);
 const trackpad = byId('trackpad'), touchMode = byId('touch-mode');
 const diagram = byId('diagram');
 let state, drag, transform;
@@ -201,7 +222,7 @@ const notice = message => byId('notice').textContent = message;
 const pairAccess = byId('pair-access'), accessStatus = byId('pair-access-status');
 const pairedPanel = byId('paired-panel'), pairedToggle = byId('paired-toggle');
 const primaryCard = byId('primary-device'), secondaryCard = byId('secondary-device');
-const historyView = location.hash === '#paired-devices';
+let historyView = location.hash === '#paired-devices';
 let openPairedOnLoad = historyView;
 const cards = [primaryCard,secondaryCard], linkRequests = new Map();
 let connectedIds = '';
@@ -390,6 +411,7 @@ const scanStatus = byId('scan-status'), scanList = byId('discovered-list');
 const discovered = new Map();
 let scanning = false, connecting = false, scanTransport = 'network';
 let showInitialGuide = true;
+let needsInitialScan = true;
 
 function enableScanning(enabled) {
     scanButton.disabled = usbScanButton.disabled = !enabled;
@@ -424,7 +446,7 @@ function drawDiscovered() {
 }
 
 async function scanDevices(transport = scanTransport) {
-    if (scanning || connecting) return;
+    if (scanning || connecting || state?.startupPending || state?.startupFailed) return;
     scanTransport = transport;
     scanning = true;
     enableScanning(false);
@@ -440,7 +462,8 @@ async function scanDevices(transport = scanTransport) {
             discovered.set(device.id,{...device,name:readableDeviceName(device.name)});
         }
         drawDiscovered();
-        showStatus(scanStatus,scanList.children.length ? '' : '未发现可连接设备。请打开手机或平板上的「屏幕扩展」。');
+        showStatus(scanStatus,scanList.children.length ? '' :
+            (transport === 'usb' ? '未发现 USB 扩展设备。请保持安卓端在「屏幕扩展」首页；若刚重新插线，请检查「USB 共享网络」是否开启。' : '未发现可连接设备。请打开手机或平板上的「屏幕扩展」。'));
     } catch (error) {
         discovered.clear();
         drawDiscovered();
@@ -455,7 +478,10 @@ async function connectDevice(device) {
     connecting = true;
     enableScanning(false);
     drawDiscovered();
-    showStatus(scanStatus,'正在准备连接…');
+    showStatus(scanStatus,'正在准备独立副屏，准备好后会向设备发送连接邀请。');
+    const preparationHint = setTimeout(() => {
+        showStatus(scanStatus,'串流组件仍在启动，连接邀请尚未发送。请保持扩展端应用在首页。');
+    }, 8000);
     try {
         const response = await fetch(endpoint('devices/connect',{id:device.id}),{method:'POST'});
         const result = await response.json();
@@ -467,6 +493,7 @@ async function connectDevice(device) {
         updateCards();
     } catch (error) { showStatus(scanStatus,error.message); }
     finally {
+        clearTimeout(preparationHint);
         connecting = false;
         enableScanning(true);
         drawDiscovered();
@@ -632,7 +659,7 @@ function setupResolution(widget,slot) {
 function setupDeviceControls(card,slot) {
     const widget = byId('device-controls-template').content.firstElementChild.cloneNode(true);
     card.insertBefore(widget,card.querySelector('.touch-setting'));
-    const audio = widget.querySelector('[data-audio]'), camera = widget.querySelector('[data-camera]');
+    const audio = widget.querySelectorAll('[data-audio-mode]'), camera = widget.querySelector('[data-camera]');
     const lens = widget.querySelector('[data-lens]');
     const disconnect = widget.querySelector('[data-disconnect]');
     const disconnectHint = widget.querySelector('[data-disconnect-hint]');
@@ -686,19 +713,31 @@ function setupDeviceControls(card,slot) {
         }
     };
 
-    audio.onchange = async () => {
-        const requested = {value:audio.checked,expires:Date.now()+5000};
-        savingAudio = requested;
-        audio.disabled = true;
+    audio.forEach(button => button.onclick = async () => {
+        const selected = button.dataset.audioMode;
+        const device = sessionFor(slot);
+        if (savingAudio || !device.deviceId) return;
+        savingAudio = selected;
+        audio.forEach(option => option.disabled = true);
         message = '';
+        notice('');
+        showStatus(feedback, '正在保存声音设置…');
         try {
-            const response = await fetch(endpoint('audio',{screen:slot,enabled:requested.value}),{method:'POST'});
-            if (!response.ok) throw Error();
-        } catch (_) {
-            if (savingAudio === requested) savingAudio = null;
-            message = '无法保存声音设置。';
+            const response = await fetch(endpoint('audio-mode',{screen:slot,id:device.deviceId,mode:selected}),{method:'POST'});
+            const result = await response.json();
+            if (!response.ok || result.error) throw Error(result.error || '无法切换声音模式。');
+            audioMode = result;
+            updateCards();
+        } catch (error) {
+            message = error.message || '无法切换声音模式。';
+            if (sessionFor(slot).deviceId !== device.deviceId) notice(message);
+            await readAudioMode();
+            updateCards();
+        } finally {
+            savingAudio = null;
+            updateCards();
         }
-    };
+    });
 
     async function cameraCommand(command) {
         if (changing) return;
@@ -742,12 +781,46 @@ function setupDeviceControls(card,slot) {
         showStatus(disconnectHint,session.available && !session.canDisconnect ?
             ('canDisconnect' in session ? '请将扩展设备更新到 12.5 或更新版本' : '请先安装新版 Windows 控制台') : '');
         const supported = typeof session.savedAudio === 'boolean';
-        if (savingAudio && (session.savedAudio === savingAudio.value || Date.now() >= savingAudio.expires || !supported)) {
-            if (supported && session.savedAudio !== savingAudio.value) message = '设备未确认声音设置，请重试。';
-            savingAudio = null;
+        const slotAudio = audioMode.slots?.[String(slot)] || null;
+        const isLiveSlot = slotAudio?.engine === 'live' && slotAudio.deviceId === session.deviceId;
+        const isLegacySlot = Boolean(slotAudio?.engine && slotAudio.engine.startsWith('legacy'));
+        if (slotAudio?.authRequired && slot === 1 && session.available) pairAccess.hidden = false;
+        const activeAudio = isLiveSlot && slotAudio.mode
+            ? slotAudio.mode
+            : (audioMode.followDevice && audioMode.followDevice === session.deviceId
+                ? 'follow' : session.savedAudio === true ? 'both' : 'host');
+        const followReady = isLiveSlot ? Boolean(audioMode.liveAvailable ?? audioMode.available) : Boolean(audioMode.available);
+        audio.forEach(button => {
+            const mode = button.dataset.audioMode;
+            button.disabled = !supported || Boolean(savingAudio) || (mode === 'follow' && !followReady);
+            button.setAttribute('aria-checked', String(supported && mode === activeAudio));
+        });
+        let audioStatusText = '';
+        if (session.available && !supported) {
+            audioStatusText = '请在扩展设备上覆盖安装 Android 12.9 或更新版本，再重新连接。';
+        } else if (supported && isLiveSlot) {
+            if (!followReady && activeAudio !== 'follow') {
+                audioStatusText = '同串流实时切换已就绪（声音跟随需 Windows 11 24H2 及 VB-CABLE 驱动）。';
+            } else if (activeAudio === 'follow') {
+                audioStatusText = '同串流实时切换 · ' + (audioMode.status || '正在按应用窗口所在屏幕切换声音。');
+            } else if (activeAudio === 'host') {
+                audioStatusText = '同串流实时切换 · 仅主屏播放（不断连）。';
+            } else {
+                audioStatusText = '同串流实时切换 · 主屏副屏同时播放（不断连）。';
+            }
+        } else if (supported && slotAudio?.engine === 'auth-required') {
+            audioStatusText = '主串流支持同串流实时切换，请在上方验证 Sunshine 账号密码以解锁。';
+        } else if (supported && slotAudio?.engine === 'unverified-host') {
+            audioStatusText = slotAudio.diagnostic || '无法核验主串流 TLS 证书，已暂停同串流切换。';
+        } else if (supported && (slotAudio?.engine === 'unreachable' || slotAudio?.engine === 'protocol-error' || slotAudio?.engine === 'unknown-host' || slotAudio?.engine === 'forbidden')) {
+            audioStatusText = slotAudio.diagnostic || '主串流本地控制接口当前不可用，已暂停切换（不会触发断连）。';
+        } else if (supported && (slotAudio?.engine === 'session-ambiguous' || slotAudio?.engine === 'session-not-found' || slotAudio?.engine === 'audio-inactive')) {
+            audioStatusText = slotAudio.diagnostic || '正在确认当前串流会话绑定…';
+        } else if (supported && (!audioMode.available || activeAudio === 'follow' || slot === 2 && audioMode.captureBound || isLegacySlot)) {
+            const baseStatus = audioMode.status || '正在读取声音通道状态…';
+            audioStatusText = isLegacySlot ? ('传统通道 · ' + baseStatus) : baseStatus;
         }
-        audio.disabled = !supported || Boolean(savingAudio);
-        audio.checked = savingAudio ? savingAudio.value : session.savedAudio === true;
+        showStatus(widget.querySelector('[data-audio-status]'), audioStatusText);
         camera.disabled = changing || !session.available;
         if (!changing) camera.checked = session.enabled === true;
         lens.disabled = changing || !session.enabled || !session.switchable || !session.receiving;
@@ -755,7 +828,7 @@ function setupDeviceControls(card,slot) {
         const pendingAudio = supported && session.audio !== session.savedAudio
             ? '声音设置已保存，重连后生效。' : '';
         showStatus(feedback,disconnecting ? '正在断开连接…' :
-            message || (savingAudio ? '正在保存声音设置…' : pendingAudio));
+            message || (savingAudio ? (state?.reconnectStage ? '' : '正在保存声音设置…') : pendingAudio));
         preview.hidden = !(session.enabled || session.receiving || session.denied);
         placeholder.textContent = session.denied ? '设备未授权摄像头' : '等待设备回传画面';
     }
@@ -791,9 +864,40 @@ for (const button of document.querySelectorAll('[data-tab]')) {
         if (enteringDevices) scanDevices();
     };
 }
-if (location.hash === '#devices' || location.hash === '#paired-devices') {
+function openConsoleSection(section) {
+    if (section !== '#devices' && section !== '#paired-devices') return;
+    historyView = section === '#paired-devices';
+    history.replaceState(null, '', section);
     document.querySelector('[data-tab="devices"]').click();
+    if (historyView) {
+        if (state) showPairHistory(true);
+        else openPairedOnLoad = true;
+    }
 }
+openConsoleSection(location.hash);
+
+let panelEvents, panelRetry;
+const panelPage = crypto.randomUUID();
+function watchConsolePage() {
+    const events = new EventSource(endpoint('panel-page', {page:panelPage}));
+    panelEvents = events;
+    events.onmessage = event => openConsoleSection(event.data);
+    events.onerror = () => {
+        if (events === panelEvents && events.readyState === EventSource.CLOSED)
+            panelRetry = setTimeout(watchConsolePage, 1000);
+    };
+}
+watchConsolePage();
+addEventListener('pagehide', () => {
+    clearTimeout(panelRetry);
+    const events = panelEvents;
+    panelEvents = null;
+    events.close();
+    navigator.sendBeacon(endpoint('panel-page', {page:panelPage}));
+});
+addEventListener('pageshow', event => {
+    if (event.persisted) watchConsolePage();
+});
 
 trackpad.onchange = async () => {
     const requested = {enabled:trackpad.checked, deadline:Date.now()+5000};
@@ -830,6 +934,7 @@ async function refresh() {
         const response = await fetch(endpoint('state'));
         if (!response.ok) throw new Error();
         const next = await response.json();
+        showStatus(byId('reconnect-stage'), next.reconnectStage || '');
         if (!('layout' in next) && next.main?.w) {
             const screens = [{...next.main,id:'main',name:'主屏',primary:true,movable:false}];
             if (next.display && next.extended?.w) screens.push({...next.extended,
@@ -848,6 +953,13 @@ async function refresh() {
             if (drag && !visible.has(drag.id)) drag = null;
         }
         state = next;
+        showStatus(byId('startup-status'), state.startupMessage || '');
+        const canScan = !state.startupPending && !state.startupFailed;
+        if (!scanning && !connecting) enableScanning(canScan);
+        if (needsInitialScan && canScan && !byId('devices').hidden) {
+            needsInitialScan = false;
+            scanDevices();
+        }
         updateTouchMode();
         for (const control of pairControls) control.poll();
         updateCards();
@@ -864,6 +976,7 @@ async function refresh() {
         draw();
         trackpad.disabled = true;
         touchMode.textContent = '控制面板连接已断开';
+        showStatus(byId('reconnect-stage'), '');
         for (const control of deviceControls) {
             control.update({},null,0);
             control.refreshFrame({});
@@ -1089,7 +1202,6 @@ byId('apply').onclick = async () => {
 };
 addEventListener('resize', draw);
 refresh();
-if (!byId('devices').hidden) scanDevices();
 </script>
 </body>
 </html>

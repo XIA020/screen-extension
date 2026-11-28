@@ -63,7 +63,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     private View noPcFoundLayout;
     private PcGridAdapter pcGridAdapter;
     private ShortcutHelper shortcutHelper;
-    private ComputerManagerService.ComputerManagerBinder managerBinder;
+    private volatile ComputerManagerService.ComputerManagerBinder managerBinder;
     private final DisplayInvitation displayInvitation = new DisplayInvitation(this, () -> managerBinder);
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
     private boolean pairing, openingDesktop;
@@ -492,7 +492,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
                         if (toastSuccess) {
                             startComputerUpdates();
-                            connectDesktop(connection, true, invitationKey);
+                            connectDesktop(connection, true, invitationKey, true);
                         }
                         else {
                             // Start polling again if we're still in the foreground
@@ -506,15 +506,22 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
     void acceptDiscoveredHost(String address, int port, String hostId, String invitationKey) {
         final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-        if (binder == null || !inForeground || pairing || openingDesktop) return;
+        if (binder == null || !inForeground || pairing || openingDesktop) {
+            LimeLog.info("Display reconnect: rejected before host verification, homepage unavailable or busy");
+            return;
+        }
+        ComputerDetails known = binder.getComputer(hostId);
+        if (known != null && known.serverCert != null) {
+            LimeLog.info("Display reconnect: confirmed invite, using saved pairing without changing saved address");
+            reconnectDiscoveredHost(known, address, port, invitationKey);
+            return;
+        }
         openingDesktop = true;
         new Thread(() -> {
             ComputerDetails resolved = null;
             try {
                 ComputerDetails.AddressTuple target = new ComputerDetails.AddressTuple(address, port);
-                ComputerDetails known = binder.getComputer(hostId);
-                NvHTTP host = new NvHTTP(target, known == null ? 0 : known.httpsPort,
-                        binder.getUniqueId(), known == null ? null : known.serverCert,
+                NvHTTP host = new NvHTTP(target, 0, binder.getUniqueId(), null,
                         PlatformBinding.getCryptoProvider(this));
                 ComputerDetails advertised = host.getComputerDetails(false);
                 if (hostId.equalsIgnoreCase(advertised.uuid)) {
@@ -524,7 +531,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                             && target.equals(addition.activeAddress)) resolved = addition;
                 }
             } catch (IOException | XmlPullParserException error) {
-                LimeLog.warning("Unable to verify discovered host: " + error);
+                LimeLog.warning("Display invitation: host verification failed: " + error.getClass().getSimpleName());
             } catch (InterruptedException error) {
                 Thread.currentThread().interrupt();
             }
@@ -535,7 +542,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 if (computer == null) {
                     Toast.makeText(this, R.string.tablet_display_connect_failed, Toast.LENGTH_LONG).show();
                 } else if (computer.pairState == PairState.PAIRED || computer.serverCert != null) {
-                    connectDesktop(computer, false, invitationKey);
+                    connectDesktop(computer, false, invitationKey, true);
                 } else {
                     doPair(computer, invitationKey);
                 }
@@ -544,50 +551,81 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     }
 
     void connectDesktop(ComputerDetails computer, boolean newlyPaired) {
-        connectDesktop(computer, newlyPaired, null);
+        connectDesktop(computer, newlyPaired, null, false);
     }
 
-    void reconnectDiscoveredHost(ComputerDetails known, String address, int port) {
-        ComputerDetails connection = new ComputerDetails(known);
-        connection.activeAddress = new ComputerDetails.AddressTuple(address, port);
-        connection.state = ComputerDetails.State.ONLINE;
-        connectDesktop(connection, false, null);
+    void reconnectDiscoveredHost(ComputerDetails known, String address, int port, String invitationKey) {
+        ComputerDetails connection = known.atDiscoveredAddress(address, port);
+        connectDesktop(connection, false, invitationKey, false, true);
     }
 
-    private void connectDesktop(ComputerDetails computer, boolean newlyPaired, String invitationKey) {
+    private void connectDesktop(ComputerDetails computer, boolean newlyPaired, String invitationKey,
+                                boolean confirmed) {
+        connectDesktop(computer, newlyPaired, invitationKey, confirmed, false);
+    }
+
+    private void connectDesktop(ComputerDetails computer, boolean newlyPaired, String invitationKey,
+                                boolean confirmed, boolean reuseOnly) {
         ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-        if (pairing || openingDesktop || binder == null || !inForeground) return;
+        if (pairing || openingDesktop || binder == null || !inForeground) {
+            if (reuseOnly) LimeLog.info("Display reconnect: homepage unavailable or busy");
+            return;
+        }
 
         openingDesktop = true;
         new Thread(() -> {
+            String stage = "serverinfo";
             try {
+                if (reuseOnly) LimeLog.info("Display reconnect: resolving invited HTTP port " + computer.activeAddress.port);
                 NvHTTP host = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort, binder.getUniqueId(), computer.serverCert,
                         PlatformBinding.getCryptoProvider(this));
+                if (computer.httpsPort == 0) {
+                    ComputerDetails advertised = host.getComputerDetails(false);
+                    if (!computer.uuid.equalsIgnoreCase(advertised.uuid)) {
+                        throw new IOException("Streaming host identity changed");
+                    }
+                    computer.httpsPort = advertised.httpsPort;
+                }
+                stage = "pinned TLS applist";
+                if (reuseOnly) LimeLog.info("Display reconnect: checking Desktop over HTTPS port " + computer.httpsPort);
                 NvApp desktop = host.getAppByName("Desktop");
                 runOnUiThread(() -> {
                     openingDesktop = false;
-                    if (!inForeground || managerBinder != binder) return;
+                    if (!inForeground || managerBinder != binder) {
+                        if (reuseOnly) LimeLog.info("Display reconnect: homepage left before stream start");
+                        return;
+                    }
                     if (desktop == null) {
+                        if (reuseOnly) LimeLog.warning("Display reconnect: Desktop missing from applist");
                         Toast.makeText(this, R.string.tablet_display_desktop_missing, Toast.LENGTH_LONG).show();
                     } else {
+                        if (reuseOnly) LimeLog.info("Display reconnect: starting Desktop activity");
                         displayInvitation.remember(computer, invitationKey);
                         ServerHelper.doStart(this, desktop, computer, binder);
                     }
                 });
             } catch (IOException | XmlPullParserException error) {
-                LimeLog.warning("Unable to load Desktop: " + error);
+                LimeLog.warning("Display reconnect: " + stage + " failed: " + error.getClass().getSimpleName() +
+                        (error instanceof HostHttpResponseException ?
+                                " status=" + ((HostHttpResponseException) error).getErrorCode() : ""));
                 runOnUiThread(() -> {
                     openingDesktop = false;
                     if (!inForeground || managerBinder != binder) return;
-                    if (!newlyPaired && computer.serverCert != null &&
+                    if (!reuseOnly && !newlyPaired && computer.serverCert != null &&
                             error instanceof HostHttpResponseException &&
                             ((HostHttpResponseException) error).getErrorCode() == 401) {
-                        new android.app.AlertDialog.Builder(this)
-                                .setTitle(R.string.display_pairing_rejected_title)
-                                .setMessage(R.string.display_pairing_rejected_message)
-                                .setPositiveButton(android.R.string.ok, null)
-                                .show();
+                        if (confirmed) {
+                            doPair(computer, invitationKey);
+                        } else {
+                            new android.app.AlertDialog.Builder(this)
+                                    .setTitle(R.string.display_pairing_rejected_title)
+                                    .setMessage(R.string.display_pairing_rejected_message)
+                                    .setNegativeButton(android.R.string.cancel, null)
+                                    .setPositiveButton(R.string.display_reconnect_action,
+                                            (dialog, which) -> doPair(computer, invitationKey))
+                                    .show();
+                        }
                     } else {
                         Toast.makeText(this, newlyPaired ? R.string.tablet_display_paired_connect_failed
                                 : R.string.tablet_display_connect_failed, Toast.LENGTH_LONG).show();

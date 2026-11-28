@@ -1,0 +1,3529 @@
+diff --git a/docs/configuration.md b/docs/configuration.md
+index afba89c..28d81ba 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -973,6 +973,32 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
+     </tr>
+ </table>
+ 
++### live_audio_source_switch
++
++<table>
++    <tr>
++        <td>Description</td>
++        <td colspan="2">
++            Enables session-scoped live audio capture source switching (physical loopback, explicit active sink,
++            or in-stream silence) over the authenticated local-only API without reconnecting the stream or
++            modifying Windows default audio endpoints.
++            @note{Disabled by default so legacy audio capture and sink behavior remain unchanged.}
++        </td>
++    </tr>
++    <tr>
++        <td>Default</td>
++        <td colspan="2">@code{}
++            disabled
++            @endcode</td>
++    </tr>
++    <tr>
++        <td>Example</td>
++        <td colspan="2">@code{}
++            live_audio_source_switch = enabled
++            @endcode</td>
++    </tr>
++</table>
++
+ ### adapter_name
+ 
+ <table>
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 00ddb12..21b3c8b 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -4,7 +4,13 @@
+  */
+ // standard includes
+ #include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <future>
++#include <mutex>
+ #include <thread>
++#include <unordered_map>
+ 
+ // lib includes
+ #include <opus/opus_multistream.h>
+@@ -33,6 +39,36 @@ namespace audio {
+   static void stop_audio_control(audio_ctx_t &);
+   static void apply_surround_params(opus_stream_config_t &stream, const stream_params_t &params);
+ 
++  struct source_switch_command_t {
++    std::uint64_t session_id {0};
++    platf::audio_source_request_t request;
++    std::shared_ptr<std::promise<source_switch_result_t>> completion;
++  };
++
++  struct live_session_state_t {
++    std::mutex mutex;
++    std::condition_variable cv;
++    std::uint64_t session_id {0};
++    bool active {true};
++    bool stopping {false};
++    platf::mic_t *active_mic {nullptr};
++    platf::audio_source_request_t active_source;
++    std::uint64_t switch_generation {0};
++    std::atomic<std::uint64_t> encoder_instance_id {0};
++    std::atomic<std::uint64_t> frames_captured {0};
++    std::atomic<std::uint64_t> frames_encoded {0};
++    std::deque<source_switch_command_t> pending_commands;
++  };
++
++  static std::mutex live_sessions_mutex;
++  static std::unordered_map<std::uint64_t, std::shared_ptr<live_session_state_t>> live_sessions;
++  static std::atomic<std::uint64_t> next_encoder_instance_id {0};
++
++#ifdef SUNSHINE_TESTS
++  static std::mutex test_factory_mutex;
++  static std::function<std::unique_ptr<platf::audio_control_t>()> test_audio_control_factory;
++#endif
++
+   /**
+    * @brief Select the Opus stream configuration for a channel count and quality tier.
+    *
+@@ -106,8 +142,9 @@ namespace audio {
+    * @param samples Queue of captured PCM sample buffers to encode.
+    * @param config Audio stream settings negotiated with the client.
+    * @param channel_data Stream session carried with each encoded packet.
++   * @param live_state Optional live-switchable session status tracking state.
+    */
+-  void encodeThread(sample_queue_t samples, config_t config, stream::session_t *channel_data) {
++  static void encodeThreadImpl(sample_queue_t samples, config_t config, stream::session_t *channel_data, std::shared_ptr<live_session_state_t> live_state) {
+     auto packets = mail::man->queue<packet_t>(mail::audio_packets);
+     auto stream = stream_configs[map_stream(config.channels, config.flags[config_t::HIGH_QUALITY])];
+     if (config.flags[config_t::CUSTOM_SURROUND_PARAMS]) {
+@@ -127,6 +164,16 @@ namespace audio {
+       OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+       nullptr
+     )};
++    if (!opus) {
++      BOOST_LOG(error) << "Couldn't create Opus encoder"sv;
++      packets->stop();
++      return;
++    }
++
++    const auto enc_id = next_encoder_instance_id.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (live_state) {
++      live_state->encoder_instance_id.store(enc_id, std::memory_order_release);
++    }
+ 
+     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
+     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
+@@ -149,9 +196,19 @@ namespace audio {
+ 
+       packet.fake_resize(bytes);
+       packets->raise(channel_data, std::move(packet));
++      if (live_state) {
++        live_state->frames_encoded.fetch_add(1, std::memory_order_relaxed);
++      }
+     }
+   }
+ 
++  /**
++   * @brief Legacy 3-argument encodeThread entry point preserved for direct unit tests and callers.
++   */
++  void encodeThread(sample_queue_t samples, config_t config, stream::session_t *channel_data) {
++    encodeThreadImpl(std::move(samples), std::move(config), channel_data, nullptr);
++  }
++
+   /**
+    * @brief Run the capture loop for this backend.
+    */
+@@ -184,50 +241,135 @@ namespace audio {
+       return;
+     }
+ 
+-    // Order of priority:
+-    // 1. Virtual sink
+-    // 2. Audio sink
+-    // 3. Host
+-    std::string *sink = &ref->sink.host;
+-    if (!config::audio.sink.empty()) {
+-      sink = &config::audio.sink;
+-    }
++    const bool live_switch_enabled = config.flags[config_t::LIVE_SOURCE_SWITCH];
++    auto frame_size = config.packetDuration * stream.sampleRate / 1000;
++    bool host_audio = config.flags[config_t::HOST_AUDIO];
++    bool continuous_audio = config.flags[config_t::CONTINUOUS_AUDIO];
+ 
+-    // Prefer the virtual sink if host playback is disabled or there's no other sink
+-    if (ref->sink.null && (!config.flags[config_t::HOST_AUDIO] || sink->empty())) {
+-      auto &null = *ref->sink.null;
+-      switch (stream.channelCount) {
+-        case 2:
+-          sink = &null.stereo;
+-          break;
+-        case 6:
+-          sink = &null.surround51;
+-          break;
+-        case 8:
+-          sink = &null.surround71;
+-          break;
++    std::unique_ptr<platf::mic_t> mic;
++    platf::audio_source_request_t active_source {};
++    std::shared_ptr<live_session_state_t> live_state;
++
++    if (live_switch_enabled) {
++      if (config.session_id == 0) {
++        BOOST_LOG(error) << "LIVE_SOURCE_SWITCH requires a non-zero session_id"sv;
++        return;
+       }
+-    }
+ 
+-    // Only the first to start a session may change the default sink
+-    if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
+-      // If the selected sink is different than the current one, change sinks.
+-      ref->restore_sink = ref->sink.host != *sink;
+-      if (ref->restore_sink) {
+-        if (control->set_sink(*sink)) {
++      // Never touch OS default audio endpoints or restore_sink in live-source-switch mode.
++      active_source = config.initial_source.value_or(platf::audio_source_request_t {
++        platf::audio_source_mode_e::physical_loopback,
++        {}
++      });
++
++      mic = control->open_source(
++        active_source,
++        stream.mapping,
++        stream.channelCount,
++        stream.sampleRate,
++        frame_size,
++        continuous_audio
++      );
++      if (!mic) {
++        return;
++      }
++
++      live_state = std::make_shared<live_session_state_t>();
++      live_state->session_id = config.session_id;
++      live_state->active = true;
++      live_state->active_mic = mic.get();
++      live_state->active_source = active_source;
++
++      {
++        std::lock_guard lg {live_sessions_mutex};
++        if (live_sessions.contains(config.session_id)) {
++          BOOST_LOG(error) << "Duplicate live audio session_id: "sv << config.session_id;
+           return;
+         }
++        live_sessions.emplace(config.session_id, live_state);
++      }
++    } else {
++      // Order of priority:
++      // 1. Virtual sink
++      // 2. Audio sink
++      // 3. Host
++      std::string *sink = &ref->sink.host;
++      if (!config::audio.sink.empty()) {
++        sink = &config::audio.sink;
+       }
+-    }
+ 
+-    auto frame_size = config.packetDuration * stream.sampleRate / 1000;
+-    bool host_audio = config.flags[config_t::HOST_AUDIO];
+-    bool continuous_audio = config.flags[config_t::CONTINUOUS_AUDIO];
+-    auto mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
+-    if (!mic) {
+-      return;
++      // Prefer the virtual sink if host playback is disabled or there's no other sink
++      if (ref->sink.null && (!config.flags[config_t::HOST_AUDIO] || sink->empty())) {
++        auto &null = *ref->sink.null;
++        switch (stream.channelCount) {
++          case 2:
++            sink = &null.stereo;
++            break;
++          case 6:
++            sink = &null.surround51;
++            break;
++          case 8:
++            sink = &null.surround71;
++            break;
++        }
++      }
++
++      // Only the first to start a session may change the default sink
++      if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
++        // If the selected sink is different than the current one, change sinks.
++        ref->restore_sink = ref->sink.host != *sink;
++        if (ref->restore_sink) {
++          if (control->set_sink(*sink)) {
++            return;
++          }
++        }
++      }
++
++      mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
++      if (!mic) {
++        return;
++      }
+     }
+ 
++    auto unregister_live_session_fg = util::fail_guard([&live_state]() {
++      if (!live_state) {
++        return;
++      }
++
++      std::deque<source_switch_command_t> leftover;
++      platf::audio_source_request_t final_source;
++      std::uint64_t final_gen = 0;
++
++      {
++        std::lock_guard lg {live_sessions_mutex};
++        live_sessions.erase(live_state->session_id);
++      }
++
++      {
++        std::lock_guard lg {live_state->mutex};
++        live_state->active = false;
++        live_state->stopping = true;
++        live_state->active_mic = nullptr;
++        final_source = live_state->active_source;
++        final_gen = live_state->switch_generation;
++        leftover.swap(live_state->pending_commands);
++      }
++      live_state->cv.notify_all();
++
++      for (auto &cmd : leftover) {
++        if (cmd.completion) {
++          cmd.completion->set_value(source_switch_result_t {
++            false,
++            "Session ended before audio source switch could complete",
++            final_source.mode,
++            final_source.sink,
++            final_gen,
++            source_switch_error_e::session_ended
++          });
++        }
++      }
++    });
++
+     // Audio is initialized, so we don't want to print the failure message
+     init_failure_fg.disable();
+ 
+@@ -235,7 +377,7 @@ namespace audio {
+     platf::adjust_thread_priority(platf::thread_priority_e::critical);
+ 
+     auto samples = std::make_shared<sample_queue_t::element_type>(30);
+-    std::jthread thread {encodeThread, samples, config, channel_data};
++    std::jthread thread {encodeThreadImpl, samples, config, channel_data, live_state};
+ 
+     auto fg = util::fail_guard([&samples, &thread, &shutdown_event]() {
+       samples->stop();
+@@ -244,9 +386,119 @@ namespace audio {
+       shutdown_event->view();
+     });
+ 
++    auto process_pending_switches = [&]() -> bool {
++      if (!live_state) {
++        return false;
++      }
++
++      bool switched_any = false;
++      for (;;) {
++        source_switch_command_t cmd;
++        {
++          std::lock_guard lg {live_state->mutex};
++          if (live_state->pending_commands.empty()) {
++            if (live_state->active_mic) {
++              live_state->active_mic->clear_interrupt();
++            }
++            break;
++          }
++          cmd = std::move(live_state->pending_commands.front());
++          live_state->pending_commands.pop_front();
++        }
++
++        if (cmd.session_id != live_state->session_id) {
++          std::lock_guard lg {live_state->mutex};
++          if (cmd.completion) {
++            cmd.completion->set_value(source_switch_result_t {
++              false,
++              "Session ID mismatch",
++              live_state->active_source.mode,
++              live_state->active_source.sink,
++              live_state->switch_generation,
++              source_switch_error_e::invalid_session
++            });
++          }
++          continue;
++        }
++
++        // Pre-open and validate target source BEFORE touching the currently active capture object.
++        auto candidate = control->open_source(
++          cmd.request,
++          stream.mapping,
++          stream.channelCount,
++          stream.sampleRate,
++          frame_size,
++          continuous_audio
++        );
++
++        if (candidate) {
++          std::unique_ptr<platf::mic_t> previous_mic;
++          std::uint64_t new_gen = 0;
++          {
++            std::lock_guard lg {live_state->mutex};
++            previous_mic = std::move(mic);
++            mic = std::move(candidate);
++            active_source = cmd.request;
++            live_state->active_mic = mic.get();
++            live_state->active_source = active_source;
++            new_gen = ++live_state->switch_generation;
++            if (!live_state->pending_commands.empty()) {
++              live_state->active_mic->interrupt_wait();
++            } else {
++              live_state->active_mic->clear_interrupt();
++            }
++          }
++          // Release the previous capture stream only after the new one is active.
++          previous_mic.reset();
++          switched_any = true;
++
++          if (cmd.completion) {
++            cmd.completion->set_value(source_switch_result_t {
++              true,
++              {},
++              active_source.mode,
++              active_source.sink,
++              new_gen,
++              source_switch_error_e::none
++            });
++          }
++        } else {
++          // Failure path: preserve the previously active capture stream untouched.
++          platf::audio_source_request_t kept_source;
++          std::uint64_t kept_gen = 0;
++          {
++            std::lock_guard lg {live_state->mutex};
++            kept_source = live_state->active_source;
++            kept_gen = live_state->switch_generation;
++            if (live_state->pending_commands.empty() && live_state->active_mic) {
++              live_state->active_mic->clear_interrupt();
++            }
++          }
++
++          if (cmd.completion) {
++            cmd.completion->set_value(source_switch_result_t {
++              false,
++              "Failed to pre-open requested audio source; previous source preserved",
++              kept_source.mode,
++              kept_source.sink,
++              kept_gen,
++              source_switch_error_e::open_failed
++            });
++          }
++        }
++      }
++
++      return switched_any;
++    };
++
+     int samples_per_frame = frame_size * stream.channelCount;
+ 
+     while (!shutdown_event->peek()) {
++      process_pending_switches();
++      if (shutdown_event->peek()) {
++        break;
++      }
++
+       std::vector<float> sample_buffer;
+       sample_buffer.resize(samples_per_frame);
+ 
+@@ -254,22 +506,68 @@ namespace audio {
+       switch (status) {
+         case platf::capture_e::ok:
+           break;
++        case platf::capture_e::interrupted:
++          continue;
+         case platf::capture_e::timeout:
+           continue;
+         case platf::capture_e::reinit:
++          if (process_pending_switches()) {
++            continue;
++          }
+           BOOST_LOG(info) << "Reinitializing audio capture"sv;
+-          mic.reset();
++          {
++            std::unique_ptr<platf::mic_t> old_mic;
++            if (live_state) {
++              std::lock_guard lg {live_state->mutex};
++              live_state->active_mic = nullptr;
++              old_mic = std::move(mic);
++            } else {
++              old_mic = std::move(mic);
++            }
++            old_mic.reset();
++          }
+           do {
+-            mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
+-            if (!mic) {
+-              BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
++            if (live_switch_enabled) {
++              if (process_pending_switches() && mic) {
++                break;
++              }
++              mic = control->open_source(
++                active_source,
++                stream.mapping,
++                stream.channelCount,
++                stream.sampleRate,
++                frame_size,
++                continuous_audio
++              );
++              if (!mic) {
++                BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
++                std::unique_lock ul {live_state->mutex};
++                live_state->cv.wait_for(ul, 250ms, [&]() {
++                  return live_state->stopping || !live_state->pending_commands.empty() || shutdown_event->peek();
++                });
++              }
++            } else {
++              mic = control->microphone(stream.mapping, stream.channelCount, stream.sampleRate, frame_size, continuous_audio, host_audio);
++              if (!mic) {
++                BOOST_LOG(warning) << "Couldn't re-initialize audio input"sv;
++              }
+             }
+-          } while (!mic && !shutdown_event->view(5s));
++          } while (!mic && (live_switch_enabled ? !shutdown_event->peek() : !shutdown_event->view(5s)));
++          if (mic && live_state) {
++            std::lock_guard lg {live_state->mutex};
++            live_state->active_mic = mic.get();
++            if (!live_state->pending_commands.empty()) {
++              live_state->active_mic->interrupt_wait();
++            }
++          }
+           continue;
+         default:
+           return;
+       }
+ 
++      if (live_state) {
++        live_state->frames_captured.fetch_add(1, std::memory_order_relaxed);
++      }
+       samples->raise(std::move(sample_buffer));
+     }
+   }
+@@ -318,9 +616,27 @@ namespace audio {
+     // The default sink has not been replaced yet.
+     ctx.restore_sink = false;
+ 
++#ifdef SUNSHINE_TESTS
++    {
++      std::function<std::unique_ptr<platf::audio_control_t>()> factory;
++      {
++        std::lock_guard lg {test_factory_mutex};
++        factory = test_audio_control_factory;
++      }
++      if (factory) {
++        ctx.control = factory();
++      } else {
++        ctx.control = platf::audio_control();
++      }
++    }
++    if (!ctx.control) {
++      return 0;
++    }
++#else
+     if (!(ctx.control = platf::audio_control())) {
+       return 0;
+     }
++#endif
+ 
+     auto sink = ctx.control->sink_info();
+     if (!sink) {
+@@ -355,4 +671,172 @@ namespace audio {
+     stream.coupledStreams = params.coupledStreams;
+     stream.mapping = params.mapping.data();
+   }
++
++  source_switch_result_t switch_session_source(
++    std::uint64_t session_id,
++    const platf::audio_source_request_t &request,
++    std::chrono::milliseconds timeout
++  ) {
++    if (session_id == 0) {
++      return source_switch_result_t {
++        false,
++        "Invalid session_id (0)",
++        platf::audio_source_mode_e::physical_loopback,
++        {},
++        0,
++        source_switch_error_e::invalid_session
++      };
++    }
++
++    std::shared_ptr<live_session_state_t> state;
++    {
++      std::lock_guard lg {live_sessions_mutex};
++      auto it = live_sessions.find(session_id);
++      if (it == live_sessions.end()) {
++        return source_switch_result_t {
++          false,
++          "Unknown or inactive audio session",
++          platf::audio_source_mode_e::physical_loopback,
++          {},
++          0,
++          source_switch_error_e::session_not_found
++        };
++      }
++      state = it->second;
++    }
++
++    auto completion = std::make_shared<std::promise<source_switch_result_t>>();
++    auto future = completion->get_future();
++
++    {
++      std::lock_guard lg {state->mutex};
++      if (!state->active || state->stopping) {
++        return source_switch_result_t {
++          false,
++          "Audio session is no longer active",
++          state->active_source.mode,
++          state->active_source.sink,
++          state->switch_generation,
++          source_switch_error_e::session_ended
++        };
++      }
++
++      state->pending_commands.push_back(source_switch_command_t {
++        session_id,
++        request,
++        completion
++      });
++      if (state->active_mic) {
++        state->active_mic->interrupt_wait();
++      }
++    }
++    state->cv.notify_one();
++
++    if (future.wait_for(timeout) != std::future_status::ready) {
++      std::lock_guard lg {state->mutex};
++      return source_switch_result_t {
++        false,
++        "Timed out waiting for audio capture thread to apply source switch",
++        state->active_source.mode,
++        state->active_source.sink,
++        state->switch_generation,
++        source_switch_error_e::timeout
++      };
++    }
++
++    return future.get();
++  }
++
++  live_session_status_t get_session_audio_status(std::uint64_t session_id) {
++    std::shared_ptr<live_session_state_t> state;
++    {
++      std::lock_guard lg {live_sessions_mutex};
++      auto it = live_sessions.find(session_id);
++      if (it == live_sessions.end()) {
++        return live_session_status_t {};
++      }
++      state = it->second;
++    }
++
++    std::lock_guard lg {state->mutex};
++    return live_session_status_t {
++      state->active && !state->stopping,
++      state->session_id,
++      state->active_source.mode,
++      state->active_source.sink,
++      state->switch_generation,
++      state->encoder_instance_id.load(std::memory_order_acquire),
++      state->frames_captured.load(std::memory_order_relaxed),
++      state->frames_encoded.load(std::memory_order_relaxed)
++    };
++  }
++
++  void notify_session_stopping(std::uint64_t session_id) {
++    if (session_id == 0) {
++      return;
++    }
++
++    std::shared_ptr<live_session_state_t> state;
++    {
++      std::lock_guard lg {live_sessions_mutex};
++      auto it = live_sessions.find(session_id);
++      if (it == live_sessions.end()) {
++        return;
++      }
++      state = it->second;
++    }
++
++    {
++      std::lock_guard lg {state->mutex};
++      state->stopping = true;
++      if (state->active_mic) {
++        state->active_mic->interrupt_wait();
++      }
++    }
++    state->cv.notify_all();
++  }
++
++  std::string_view audio_source_mode_to_string(platf::audio_source_mode_e mode) {
++    switch (mode) {
++      case platf::audio_source_mode_e::physical_loopback:
++        return "physical_loopback"sv;
++      case platf::audio_source_mode_e::explicit_sink:
++        return "explicit_sink"sv;
++      case platf::audio_source_mode_e::silence:
++        return "silence"sv;
++    }
++    return "unknown"sv;
++  }
++
++  std::string_view audio_source_mode_to_control_mode(platf::audio_source_mode_e mode) {
++    switch (mode) {
++      case platf::audio_source_mode_e::physical_loopback:
++        return "both"sv;
++      case platf::audio_source_mode_e::explicit_sink:
++        return "follow"sv;
++      case platf::audio_source_mode_e::silence:
++        return "host"sv;
++    }
++    return "unknown"sv;
++  }
++
++  std::optional<platf::audio_source_mode_e> parse_audio_source_mode(std::string_view text) {
++    if (text == "physical_loopback"sv || text == "both"sv) {
++      return platf::audio_source_mode_e::physical_loopback;
++    }
++    if (text == "explicit_sink"sv || text == "follow"sv) {
++      return platf::audio_source_mode_e::explicit_sink;
++    }
++    if (text == "silence"sv || text == "host"sv) {
++      return platf::audio_source_mode_e::silence;
++    }
++    return std::nullopt;
++  }
++
++#ifdef SUNSHINE_TESTS
++  void set_test_audio_control_factory(std::function<std::unique_ptr<platf::audio_control_t>()> factory) {
++    std::lock_guard lg {test_factory_mutex};
++    test_audio_control_factory = std::move(factory);
++  }
++#endif
+ }  // namespace audio
+diff --git a/src/audio.h b/src/audio.h
+index a670925..a68edd8 100644
+--- a/src/audio.h
++++ b/src/audio.h
+@@ -11,6 +11,12 @@
+ 
+ #include <array>
+ #include <bitset>
++#include <chrono>
++#include <cstdint>
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
+ 
+ namespace stream {
+   struct session_t;
+@@ -69,6 +75,7 @@ namespace audio {
+       HOST_AUDIO,  ///< Host audio
+       CUSTOM_SURROUND_PARAMS,  ///< Custom surround parameters
+       CONTINUOUS_AUDIO,  ///< Continuous audio
++      LIVE_SOURCE_SWITCH,  ///< Enable session-scoped in-stream audio source switching without touching OS defaults
+       MAX_FLAGS  ///< Maximum number of flags
+     };
+ 
+@@ -79,6 +86,47 @@ namespace audio {
+     stream_params_t customStreamParams;  ///< Custom Opus layout used when CUSTOM_SURROUND_PARAMS is enabled.
+ 
+     std::bitset<MAX_FLAGS> flags;  ///< Enabled audio feature flags.
++
++    std::uint64_t session_id {0};  ///< Active stream session ID authorizing live source switch commands.
++    std::optional<platf::audio_source_request_t> initial_source;  ///< Initial source selected when LIVE_SOURCE_SWITCH is enabled.
++  };
++
++  /**
++   * @brief Structured error category for a live audio source switch attempt.
++   */
++  enum class source_switch_error_e : int {
++    none = 0,  ///< Switch succeeded.
++    invalid_session,  ///< Session ID was zero or malformed.
++    session_not_found,  ///< Session does not have an active live-switchable audio pipeline.
++    session_ended,  ///< Session stopped before the switch could complete.
++    open_failed,  ///< Requested sink could not be validated or pre-opened; previous source preserved.
++    timeout,  ///< Timed out waiting for the capture thread to apply the switch.
++  };
++
++  /**
++   * @brief Result returned for a session-scoped live audio source switch command.
++   */
++  struct source_switch_result_t {
++    bool ok {false};  ///< True when the requested source was pre-opened and swapped into the active pipeline.
++    std::string error;  ///< Diagnostic error message when ok is false.
++    platf::audio_source_mode_e active_mode {platf::audio_source_mode_e::physical_loopback};  ///< Source mode active after the command.
++    std::string active_sink;  ///< Sink identifier active after the command.
++    std::uint64_t switch_generation {0};  ///< Monotonic count of successful in-stream source switches for this session.
++    source_switch_error_e error_code {source_switch_error_e::none};  ///< Categorized error code when ok is false.
++  };
++
++  /**
++   * @brief Runtime status snapshot for a live-switchable session audio pipeline.
++   */
++  struct live_session_status_t {
++    bool active {false};  ///< True when the session currently has an active capture pipeline.
++    std::uint64_t session_id {0};  ///< Session identifier.
++    platf::audio_source_mode_e active_mode {platf::audio_source_mode_e::physical_loopback};  ///< Current capture source mode.
++    std::string active_sink;  ///< Current capture sink identifier (empty for default physical loopback or silence).
++    std::uint64_t switch_generation {0};  ///< Number of completed source switches in this session.
++    std::uint64_t encoder_instance_id {0};  ///< Monotonic ID of the single Opus encoder instance serving this session.
++    std::uint64_t frames_captured {0};  ///< Total PCM frames delivered from capture to the encoder queue.
++    std::uint64_t frames_encoded {0};  ///< Total Opus frames emitted to mail::audio_packets.
+   };
+ 
+   /**
+@@ -144,4 +192,50 @@ namespace audio {
+    * @param ctx Native context object used by the operation or callback.
+    */
+   bool is_audio_ctx_sink_available(const audio_ctx_t &ctx);
++
++  /**
++   * @brief Switch the live audio capture source of an active session without reconnecting or altering OS defaults.
++   *
++   * @param session_id Target session identifier; commands for unknown or inactive sessions are rejected.
++   * @param request Desired audio source mode and optional endpoint identifier.
++   * @param timeout Maximum time to wait for the capture thread to pre-open and apply the switch.
++   * @return Structured result describing success/failure and the currently active source.
++   */
++  source_switch_result_t switch_session_source(
++    std::uint64_t session_id,
++    const platf::audio_source_request_t &request,
++    std::chrono::milliseconds timeout = std::chrono::milliseconds {2000}
++  );
++
++  /**
++   * @brief Read a thread-safe status snapshot for a live-switchable session.
++   */
++  live_session_status_t get_session_audio_status(std::uint64_t session_id);
++
++  /**
++   * @brief Wake an active live-switchable audio capture thread when its stream session is stopping.
++   */
++  void notify_session_stopping(std::uint64_t session_id);
++
++  /**
++   * @brief Convert an audio source mode enum to its canonical low-level API name.
++   */
++  std::string_view audio_source_mode_to_string(platf::audio_source_mode_e mode);
++
++  /**
++   * @brief Convert an audio source mode enum to its product control mode name (both/follow/host).
++   */
++  std::string_view audio_source_mode_to_control_mode(platf::audio_source_mode_e mode);
++
++  /**
++   * @brief Parse a low-level or product audio mode name (both/follow/host or physical_loopback/explicit_sink/silence).
++   */
++  std::optional<platf::audio_source_mode_e> parse_audio_source_mode(std::string_view text);
++
++#ifdef SUNSHINE_TESTS
++  /**
++   * @brief Install or clear an isolated audio_control_t factory for unit/prototype verification.
++   */
++  void set_test_audio_control_factory(std::function<std::unique_ptr<platf::audio_control_t>()> factory);
++#endif
+ }  // namespace audio
+diff --git a/src/config.cpp b/src/config.cpp
+index 81c7965..1ef6f56 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -806,6 +806,7 @@ namespace config {
+     true,  // stream audio
+     true,  // install_steam_drivers
+     false,  // external_audio
++    false,  // live_audio_source_switch
+   };
+ 
+   /**
+@@ -1815,6 +1816,7 @@ namespace config {
+     bool_f(vars, "stream_audio", audio.stream);
+     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
+     bool_f(vars, "external_audio", audio.external_audio);
++    bool_f(vars, "live_audio_source_switch", audio.live_audio_source_switch);
+ 
+     string_restricted_f(vars, "origin_web_ui_allowed", nvhttp.origin_web_ui_allowed, {"pc"sv, "lan"sv, "wan"sv});
+ 
+diff --git a/src/config.h b/src/config.h
+index f1a8491..42d5476 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -244,6 +244,7 @@ namespace config {
+     bool stream;  ///< Enable audio streaming to clients
+     bool install_steam_drivers;  ///< Install Steam audio drivers for enhanced compatibility
+     bool external_audio;  ///< Windows capture-only mode; an external router owns endpoint defaults and formats.
++    bool live_audio_source_switch;  ///< Enable session-scoped in-stream audio source switching without touching OS defaults.
+   };
+ 
+   /**
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 7a5f0c6..b91530b 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -44,6 +44,7 @@
+ #endif
+ 
+ // local includes
++#include "audio.h"
+ #include "config.h"
+ #include "confighttp.h"
+ #include "crypto.h"
+@@ -94,6 +95,7 @@ namespace confighttp {
+     using license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Provider for the current libvirtualhid license status.
+ #ifdef SUNSHINE_TESTS
+     std::optional<nlohmann::json> permission_status_override;  ///< Deterministic permission statuses for HTTP tests.
++    std::optional<std::string> remote_address_override;  ///< Optional remote IP override for local-only access tests.
+ #endif
+ #if defined(linux) || defined(__FreeBSD__) || defined(SUNSHINE_TESTS)
+     using portal_token_path_provider_t = std::function<fs::path()>;  ///< Provider for the XDG Portal token path.
+@@ -196,6 +198,14 @@ namespace confighttp {
+   void clear_sensitive_string_for_testing(std::string &value) {
+     const scoped_sensitive_string_clear_t clear_value {value};
+   }
++
++  void set_remote_address_override_for_testing(std::string address) {
++    remote_address_override = std::move(address);
++  }
++
++  void reset_remote_address_override_for_testing() {
++    remote_address_override.reset();
++  }
+ #endif
+ 
+   // CSRF token management
+@@ -2543,6 +2553,337 @@ namespace confighttp {
+     }
+   }
+ 
++  namespace {
++    constexpr std::size_t MAX_AUDIO_SOURCE_REQUEST_BYTES = 8192;
++    constexpr std::size_t MAX_AUDIO_SINK_BYTES = 512;
++
++    void send_json_status(const resp_https_t &response, const SimpleWeb::StatusCode code, const nlohmann::json &output_tree) {
++      SimpleWeb::CaseInsensitiveMultimap headers;
++      headers.emplace("Content-Type", "application/json");
++      headers.emplace("X-Frame-Options", "DENY");
++      headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
++      response->write(code, output_tree.dump(), headers);
++    }
++
++    bool require_local_loopback(const resp_https_t &response, const req_https_t &request) {
++      std::string address;
++#ifdef SUNSHINE_TESTS
++      if (remote_address_override) {
++        address = *remote_address_override;
++      } else
++#endif
++      {
++        address = net::addr_to_normalized_string(request->remote_endpoint().address());
++      }
++
++      try {
++        if (net::from_address(address) == net::PC) {
++          return true;
++        }
++      } catch (const std::exception &) {
++        // Fall through to fail-closed 403 below.
++      }
++
++      BOOST_LOG(warning) << "Session audio control: ["sv << address << "] -- denied (local loopback required)"sv;
++      nlohmann::json tree;
++      tree["ok"] = false;
++      tree["status"] = false;
++      tree["status_code"] = SimpleWeb::StatusCode::client_error_forbidden;
++      tree["error"] = "Local loopback access required";
++      send_json_status(response, SimpleWeb::StatusCode::client_error_forbidden, tree);
++      return false;
++    }
++
++    std::optional<std::uint64_t> parse_positive_uint64(std::string_view text) {
++      if (text.empty()) {
++        return std::nullopt;
++      }
++      std::uint64_t value = 0;
++      const auto *begin = text.data();
++      const auto *end = text.data() + text.size();
++      const auto [ptr, ec] = std::from_chars(begin, end, value);
++      if (ec != std::errc {} || ptr != end || value == 0) {
++        return std::nullopt;
++      }
++      return value;
++    }
++
++    bool has_control_characters(std::string_view text) {
++      return std::ranges::any_of(text, [](const unsigned char ch) {
++        return ch < 0x20U || ch == 0x7FU;
++      });
++    }
++
++    bool is_whitespace_only(std::string_view text) {
++      return std::ranges::all_of(text, [](const unsigned char ch) {
++        return std::isspace(ch) != 0;
++      });
++    }
++
++    nlohmann::json build_session_audio_json(const rtsp_stream::active_session_info_t &info, const audio::live_session_status_t &audio_status) {
++      nlohmann::json item;
++      item["session_id"] = info.session_id;
++      item["client_name"] = info.client_name;
++      item["unique_id"] = info.unique_id;
++      item["peer_address"] = info.peer_address;
++      item["state"] = info.running ? "running" : "starting";
++      item["live_switch_enabled"] = info.live_audio_switch_enabled;
++      item["audio_active"] = audio_status.active;
++      if (audio_status.active) {
++        item["mode"] = audio::audio_source_mode_to_control_mode(audio_status.active_mode);
++        item["active_mode"] = audio::audio_source_mode_to_string(audio_status.active_mode);
++        item["active_sink"] = audio_status.active_sink;
++        item["switch_generation"] = audio_status.switch_generation;
++        item["encoder_instance_id"] = audio_status.encoder_instance_id;
++        item["frames_captured"] = audio_status.frames_captured;
++        item["frames_encoded"] = audio_status.frames_encoded;
++      }
++      return item;
++    }
++  }  // namespace
++
++  /**
++   * @brief Query active streaming session live-audio status (authenticated, local loopback only).
++   *
++   * @api_examples{/api/session/audio-source|:| GET|:| null}
++   */
++  void getSessionAudioSource(const resp_https_t &response, const req_https_t &request) {
++    if (!require_local_loopback(response, request)) {
++      return;
++    }
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    print_req(request);
++
++    const auto query_params = request->parse_query_string();
++    if (const auto sid_it = query_params.find("session_id"); sid_it != query_params.end()) {
++      const auto session_id = parse_positive_uint64(sid_it->second);
++      if (!session_id) {
++        bad_request(response, "session_id must be a positive integer");
++        return;
++      }
++
++      const auto active_session = rtsp_stream::find_active_session(*session_id);
++      if (!active_session) {
++        nlohmann::json err;
++        err["ok"] = false;
++        err["status"] = false;
++        err["status_code"] = SimpleWeb::StatusCode::client_error_not_found;
++        err["error"] = "Active streaming session not found";
++        send_json_status(response, SimpleWeb::StatusCode::client_error_not_found, err);
++        return;
++      }
++
++      auto output_tree = build_session_audio_json(*active_session, audio::get_session_audio_status(*session_id));
++      output_tree["ok"] = true;
++      output_tree["status"] = true;
++      send_response(response, output_tree);
++      return;
++    }
++
++    nlohmann::json output_tree;
++    output_tree["ok"] = true;
++    output_tree["status"] = true;
++    output_tree["live_audio_source_switch_config"] = config::audio.live_audio_source_switch;
++    output_tree["sessions"] = nlohmann::json::array();
++    for (const auto &info : rtsp_stream::list_active_sessions()) {
++      output_tree["sessions"].push_back(build_session_audio_json(info, audio::get_session_audio_status(info.session_id)));
++    }
++    send_response(response, output_tree);
++  }
++
++  /**
++   * @brief Switch an active streaming session's live audio source (authenticated, local loopback only).
++   *
++   * @api_examples{/api/session/audio-source|:| POST|:| {"session_id":1,"mode":"follow","sink":"CABLE Input (VB-Audio Virtual Cable)"}}
++   */
++  void setSessionAudioSource(const resp_https_t &response, const req_https_t &request) {
++    if (!require_local_loopback(response, request)) {
++      return;
++    }
++    if (!authenticate(response, request)) {
++      return;
++    }
++
++    const std::string client_id = get_client_id(request);
++    if (!validate_csrf_token(response, request, client_id)) {
++      return;
++    }
++    if (!check_content_type(response, request, "application/json")) {
++      return;
++    }
++
++    print_req(request);
++
++    std::string body;
++    body.reserve(256);
++    std::array<char, 1024> chunk {};
++    while (request->content.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || request->content.gcount() > 0) {
++      const auto count = static_cast<std::size_t>(request->content.gcount());
++      if (body.size() + count > MAX_AUDIO_SOURCE_REQUEST_BYTES) {
++        bad_request(response, "Request payload too large");
++        return;
++      }
++      body.append(chunk.data(), count);
++    }
++
++    nlohmann::json input_tree;
++    try {
++      input_tree = nlohmann::json::parse(body);
++    } catch (const nlohmann::json::exception &e) {
++      BOOST_LOG(warning) << "SetSessionAudioSource: invalid JSON: "sv << e.what();
++      bad_request(response, "Invalid JSON payload");
++      return;
++    }
++
++    if (!input_tree.is_object()) {
++      bad_request(response, "Request body must be a JSON object");
++      return;
++    }
++
++    if (!input_tree.contains("session_id")) {
++      bad_request(response, "session_id is required");
++      return;
++    }
++    const auto &sid_val = input_tree["session_id"];
++    if (sid_val.is_boolean() || (!sid_val.is_number_integer() && !sid_val.is_number_unsigned())) {
++      bad_request(response, "session_id must be a positive integer");
++      return;
++    }
++    std::uint64_t session_id = 0;
++    if (sid_val.is_number_integer()) {
++      const auto signed_id = sid_val.get<std::int64_t>();
++      if (signed_id <= 0) {
++        bad_request(response, "session_id must be a positive integer");
++        return;
++      }
++      session_id = static_cast<std::uint64_t>(signed_id);
++    } else {
++      session_id = sid_val.get<std::uint64_t>();
++      if (session_id == 0) {
++        bad_request(response, "session_id must be a positive integer");
++        return;
++      }
++    }
++
++    if (!input_tree.contains("mode") || !input_tree["mode"].is_string()) {
++      bad_request(response, "mode must be a string");
++      return;
++    }
++    const auto mode_str = input_tree["mode"].get<std::string>();
++    const auto parsed_mode = audio::parse_audio_source_mode(mode_str);
++    if (!parsed_mode) {
++      bad_request(response, "mode must be one of: both, follow, host, physical_loopback, explicit_sink, silence");
++      return;
++    }
++
++    std::string sink;
++    if (input_tree.contains("sink") && !input_tree["sink"].is_null()) {
++      if (!input_tree["sink"].is_string()) {
++        bad_request(response, "sink must be a string");
++        return;
++      }
++      sink = input_tree["sink"].get<std::string>();
++      if (sink.size() > MAX_AUDIO_SINK_BYTES) {
++        bad_request(response, "sink exceeds maximum allowed length");
++        return;
++      }
++      if (has_control_characters(sink)) {
++        bad_request(response, "sink must not contain control characters");
++        return;
++      }
++      if (!sink.empty() && is_whitespace_only(sink)) {
++        bad_request(response, "sink must not be whitespace only");
++        return;
++      }
++    }
++
++    if (*parsed_mode == platf::audio_source_mode_e::explicit_sink) {
++      if (sink.empty()) {
++        bad_request(response, "sink is required for explicit_sink/follow mode");
++        return;
++      }
++      if (sink.starts_with("virtual-"sv)) {
++        bad_request(response, "sink must not use internal virtual-sink descriptors");
++        return;
++      }
++    } else if (*parsed_mode == platf::audio_source_mode_e::silence) {
++      if (!sink.empty()) {
++        bad_request(response, "sink must be empty for silence/host mode");
++        return;
++      }
++    } else if (!sink.empty() && sink.starts_with("virtual-"sv)) {
++      bad_request(response, "sink must not use internal virtual-sink descriptors");
++      return;
++    }
++
++    const auto active_session = rtsp_stream::find_active_session(session_id);
++    if (!active_session) {
++      nlohmann::json err;
++      err["ok"] = false;
++      err["status"] = false;
++      err["status_code"] = SimpleWeb::StatusCode::client_error_not_found;
++      err["session_id"] = session_id;
++      err["error"] = "Active streaming session not found";
++      send_json_status(response, SimpleWeb::StatusCode::client_error_not_found, err);
++      return;
++    }
++
++    if (!active_session->live_audio_switch_enabled) {
++      nlohmann::json err;
++      err["ok"] = false;
++      err["status"] = false;
++      err["status_code"] = SimpleWeb::StatusCode::client_error_conflict;
++      err["session_id"] = session_id;
++      err["error"] = "Live audio source switching is not enabled for this session";
++      send_json_status(response, SimpleWeb::StatusCode::client_error_conflict, err);
++      return;
++    }
++
++    const auto result = audio::switch_session_source(
++      session_id,
++      platf::audio_source_request_t {*parsed_mode, sink}
++    );
++
++    nlohmann::json output_tree;
++    output_tree["ok"] = result.ok;
++    output_tree["status"] = result.ok;
++    output_tree["session_id"] = session_id;
++    output_tree["mode"] = audio::audio_source_mode_to_control_mode(result.active_mode);
++    output_tree["active_mode"] = audio::audio_source_mode_to_string(result.active_mode);
++    output_tree["active_sink"] = result.active_sink;
++    output_tree["switch_generation"] = result.switch_generation;
++
++    if (result.ok) {
++      send_response(response, output_tree);
++      return;
++    }
++
++    SimpleWeb::StatusCode status_code = SimpleWeb::StatusCode::client_error_bad_request;
++    switch (result.error_code) {
++      case audio::source_switch_error_e::open_failed:
++        status_code = SimpleWeb::StatusCode::client_error_unprocessable_entity;
++        break;
++      case audio::source_switch_error_e::timeout:
++        status_code = SimpleWeb::StatusCode::server_error_gateway_timeout;
++        break;
++      case audio::source_switch_error_e::session_not_found:
++      case audio::source_switch_error_e::session_ended:
++        status_code = SimpleWeb::StatusCode::client_error_conflict;
++        break;
++      case audio::source_switch_error_e::invalid_session:
++      case audio::source_switch_error_e::none:
++        status_code = SimpleWeb::StatusCode::client_error_bad_request;
++        break;
++    }
++
++    output_tree["status_code"] = status_code;
++    output_tree["error"] = result.error;
++    send_json_status(response, status_code, output_tree);
++  }
++
+   /**
+    * @brief Start the HTTPS configuration server.
+    */
+@@ -2601,6 +2942,8 @@ namespace confighttp {
+     server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
+     server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
+     server.resource["^/api/restart$"]["POST"] = restart;
++    server.resource["^/api/session/audio-source$"]["GET"] = getSessionAudioSource;
++    server.resource["^/api/session/audio-source$"]["POST"] = setSessionAudioSource;
+     server.resource["^/api/permissions$"]["GET"] = getPermissions;
+     server.resource["^/api/permissions/request$"]["POST"] = requestPermission;
+     server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
+diff --git a/src/confighttp.h b/src/confighttp.h
+index fb37931..4248132 100644
+--- a/src/confighttp.h
++++ b/src/confighttp.h
+@@ -201,7 +201,26 @@ namespace confighttp {
+    */
+   void saveApp(const resp_https_t &response, const req_https_t &request);
+ 
++  /**
++   * @brief Return active session live-audio status over the authenticated local-only API.
++   */
++  void getSessionAudioSource(const resp_https_t &response, const req_https_t &request);
++
++  /**
++   * @brief Switch an active session's live audio capture source over the authenticated local-only API.
++   */
++  void setSessionAudioSource(const resp_https_t &response, const req_https_t &request);
++
+ #ifdef SUNSHINE_TESTS
++  /**
++   * @brief Override the observed remote IP address for local-only access control tests.
++   */
++  void set_remote_address_override_for_testing(std::string address);
++
++  /**
++   * @brief Clear any remote IP address override after tests.
++   */
++  void reset_remote_address_override_for_testing();
+   /**
+    * @brief Replace native permission statuses for deterministic HTTP tests.
+    *
+diff --git a/src/platform/common.h b/src/platform/common.h
+index de03e7c..0b185ea 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -866,6 +866,23 @@ namespace platf {
+     logging::time_delta_periodic_logger sleep_overshoot_logger = {debug, "Frame capture sleep overshoot"};  ///< Periodic logger for capture sleep overshoot measurements.
+   };
+ 
++  /**
++   * @brief Live audio capture source selection mode for in-stream switching.
++   */
++  enum class audio_source_mode_e : int {
++    physical_loopback,  ///< Capture host physical output loopback (default render device if sink empty, or explicit physical sink).
++    explicit_sink,  ///< Capture an explicitly identified render sink (e.g. VB-CABLE) without modifying OS default endpoints.
++    silence,  ///< Emit silent PCM frames at negotiated frame pacing without holding or changing an OS audio endpoint.
++  };
++
++  /**
++   * @brief Live audio capture source request for an active stream session.
++   */
++  struct audio_source_request_t {
++    audio_source_mode_e mode {audio_source_mode_e::physical_loopback};  ///< Requested capture source mode.
++    std::string sink;  ///< Required for explicit_sink; optional explicit physical endpoint for physical_loopback.
++  };
++
+   /**
+    * @brief Audio capture source used by the streaming pipeline.
+    */
+@@ -879,6 +896,18 @@ namespace platf {
+      */
+     virtual capture_e sample(std::vector<float> &frame_buffer) = 0;
+ 
++    /**
++     * @brief Interrupt a blocked capture wait so pending session-scoped source switches run promptly.
++     */
++    virtual void interrupt_wait() {
++    }
++
++    /**
++     * @brief Clear any previously signaled capture wait interruption once pending commands are drained.
++     */
++    virtual void clear_interrupt() {
++    }
++
+     virtual ~mic_t() = default;
+   };
+ 
+@@ -908,6 +937,28 @@ namespace platf {
+      */
+     virtual std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous, [[maybe_unused]] bool host_audio_enabled) = 0;
+ 
++    /**
++     * @brief Pre-open and start a capture stream for a live source request without changing OS default audio endpoints.
++     *
++     * @param request Requested audio source mode and optional endpoint identifier.
++     * @param mapping Opus channel mapping table for the requested layout.
++     * @param channels Number of audio channels in the stream.
++     * @param sample_rate Audio sample rate in hertz.
++     * @param frame_size Number of samples captured per audio frame.
++     * @param continuous Whether silent audio should continue to be emitted during capture timeouts.
++     * @return Newly started capture object on success, or nullptr on failure.
++     */
++    virtual std::unique_ptr<mic_t> open_source(
++      [[maybe_unused]] const audio_source_request_t &request,
++      [[maybe_unused]] const std::uint8_t *mapping,
++      [[maybe_unused]] int channels,
++      [[maybe_unused]] std::uint32_t sample_rate,
++      [[maybe_unused]] std::uint32_t frame_size,
++      [[maybe_unused]] bool continuous
++    ) {
++      return nullptr;
++    }
++
+     /**
+      * @brief Check if the audio sink is available in the system.
+      * @param sink Sink to be checked.
+diff --git a/src/platform/windows/audio.cpp b/src/platform/windows/audio.cpp
+index d12d015..3713e23 100644
+--- a/src/platform/windows/audio.cpp
++++ b/src/platform/windows/audio.cpp
+@@ -6,6 +6,7 @@
+ 
+ // standard includes
+ #include <array>
++#include <chrono>
+ #include <format>
+ #include <functional>
+ #include <type_traits>
+@@ -560,6 +561,110 @@ namespace platf::audio {
+     std::atomic_bool default_render_device_changed_flag;
+   };
+ 
++  /**
++   * @brief Thread-local refcounted Pro Audio MMCSS guard so overlapping pre-open/swap never drops MMCSS.
++   */
++  struct thread_mmcss_guard_t {
++    void acquire() {
++      if (acquired) {
++        return;
++      }
++      if (tls_refcount == 0) {
++        DWORD task_index = 0;
++        tls_handle = AvSetMmThreadCharacteristics("Pro Audio", &task_index);
++        if (!tls_handle) {
++          BOOST_LOG(error) << "Couldn't associate audio capture thread with Pro Audio MMCSS task [0x" << util::hex(GetLastError()).to_string_view() << ']';
++          return;
++        }
++      }
++      ++tls_refcount;
++      acquired = true;
++    }
++
++    void release() {
++      if (!acquired) {
++        return;
++      }
++      acquired = false;
++      if (--tls_refcount == 0 && tls_handle) {
++        AvRevertMmThreadCharacteristics(tls_handle);
++        tls_handle = nullptr;
++      }
++    }
++
++    ~thread_mmcss_guard_t() {
++      release();
++    }
++
++    bool acquired {false};
++    inline static thread_local HANDLE tls_handle {nullptr};
++    inline static thread_local int tls_refcount {0};
++  };
++
++  /**
++   * @brief Paced silent audio source for host-only mode without closing or mutating OS audio endpoints.
++   */
++  class mic_silence_t: public mic_t {
++  public:
++    mic_silence_t(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out):
++        frame_duration {std::chrono::nanoseconds(static_cast<std::int64_t>(frame_size) * 1'000'000'000LL / sample_rate)},
++        expected_samples {static_cast<std::size_t>(frame_size) * channels_out},
++        next_tick {std::chrono::steady_clock::now() + frame_duration} {
++      wake_event.reset(CreateEventA(nullptr, TRUE, FALSE, nullptr));
++    }
++
++    capture_e sample(std::vector<float> &sample_out) override {
++      if (wake_event && WaitForSingleObjectEx(wake_event.get(), 0, FALSE) == WAIT_OBJECT_0) {
++        return capture_e::interrupted;
++      }
++
++      auto now = std::chrono::steady_clock::now();
++      if (now < next_tick) {
++        auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(next_tick - now + std::chrono::microseconds(999)).count();
++        if (remaining_ms > 0) {
++          if (wake_event) {
++            auto wait_status = WaitForSingleObjectEx(wake_event.get(), static_cast<DWORD>(remaining_ms), FALSE);
++            if (wait_status == WAIT_OBJECT_0) {
++              return capture_e::interrupted;
++            }
++          } else {
++            Sleep(static_cast<DWORD>(remaining_ms));
++          }
++        }
++      }
++
++      now = std::chrono::steady_clock::now();
++      next_tick += frame_duration;
++      if (next_tick + frame_duration * 4 < now) {
++        next_tick = now + frame_duration;
++      }
++
++      if (sample_out.size() != expected_samples) {
++        sample_out.resize(expected_samples);
++      }
++      std::fill(sample_out.begin(), sample_out.end(), 0.0f);
++      return capture_e::ok;
++    }
++
++    void interrupt_wait() override {
++      if (wake_event) {
++        SetEvent(wake_event.get());
++      }
++    }
++
++    void clear_interrupt() override {
++      if (wake_event) {
++        ResetEvent(wake_event.get());
++      }
++    }
++
++  private:
++    handle_t wake_event;
++    std::chrono::nanoseconds frame_duration;
++    std::size_t expected_samples;
++    std::chrono::steady_clock::time_point next_tick;
++  };
++
+   /**
+    * @brief WASAPI microphone capture stream and endpoint notification state.
+    */
+@@ -606,7 +711,7 @@ namespace platf::audio {
+      * @param capture_device Endpoint device to capture from; the default render device is used when empty.
+      * @return 0 on success; nonzero or negative platform status on failure.
+      */
+-    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device) {
++    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device, device_enum_t shared_device_enum = nullptr) {
+       audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
+       if (!audio_event) {
+         BOOST_LOG(error) << "Couldn't create Event handle"sv;
+@@ -614,20 +719,31 @@ namespace platf::audio {
+         return -1;
+       }
+ 
++      wake_event.reset(CreateEventA(nullptr, TRUE, FALSE, nullptr));
++      if (!wake_event) {
++        BOOST_LOG(error) << "Couldn't create wake Event handle"sv;
++
++        return -1;
++      }
++
+       HRESULT status;
+ 
+-      status = CoCreateInstance(
+-        CLSID_MMDeviceEnumerator,
+-        nullptr,
+-        CLSCTX_ALL,
+-        IID_IMMDeviceEnumerator,
+-        (void **) &device_enum
+-      );
++      if (shared_device_enum) {
++        device_enum = std::move(shared_device_enum);
++      } else {
++        status = CoCreateInstance(
++          CLSID_MMDeviceEnumerator,
++          nullptr,
++          CLSCTX_ALL,
++          IID_IMMDeviceEnumerator,
++          (void **) &device_enum
++        );
+ 
+-      if (FAILED(status)) {
+-        BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
++        if (FAILED(status)) {
++          BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
+ 
+-        return -1;
++          return -1;
++        }
+       }
+ 
+       status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
+@@ -696,13 +812,7 @@ namespace platf::audio {
+         return -1;
+       }
+ 
+-      {
+-        DWORD task_index = 0;
+-        mmcss_task_handle = AvSetMmThreadCharacteristics("Pro Audio", &task_index);
+-        if (!mmcss_task_handle) {
+-          BOOST_LOG(error) << "Couldn't associate audio capture thread with Pro Audio MMCSS task [0x" << util::hex(GetLastError()).to_string_view() << ']';
+-        }
+-      }
++      mmcss_guard.acquire();
+ 
+       status = audio_client->Start();
+       if (FAILED(status)) {
+@@ -728,6 +838,18 @@ namespace platf::audio {
+       }
+     }
+ 
++    void interrupt_wait() override {
++      if (wake_event) {
++        SetEvent(wake_event.get());
++      }
++    }
++
++    void clear_interrupt() override {
++      if (wake_event) {
++        ResetEvent(wake_event.get());
++      }
++    }
++
+     ~mic_wasapi_t() override {
+       if (device_enum) {
+         device_enum->UnregisterEndpointNotificationCallback(&endpt_notification);
+@@ -737,9 +859,7 @@ namespace platf::audio {
+         audio_client->Stop();
+       }
+ 
+-      if (mmcss_task_handle) {
+-        AvRevertMmThreadCharacteristics(mmcss_task_handle);
+-      }
++      mmcss_guard.release();
+     }
+ 
+   private:
+@@ -775,15 +895,31 @@ namespace platf::audio {
+         }
+       }
+ 
+-      status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
+-      switch (status) {
+-        case WAIT_OBJECT_0:
+-          break;
+-        case WAIT_TIMEOUT:
+-          return capture_e::timeout;
+-        default:
+-          BOOST_LOG(error) << "Couldn't wait for audio event: [0x"sv << util::hex(status).to_string_view() << ']';
+-          return capture_e::capture_error;
++      if (wake_event) {
++        HANDLE wait_handles[2] = {wake_event.get(), audio_event.get()};
++        status = WaitForMultipleObjectsEx(2, wait_handles, FALSE, default_latency_ms, FALSE);
++        switch (status) {
++          case WAIT_OBJECT_0:
++            return capture_e::interrupted;
++          case WAIT_OBJECT_0 + 1:
++            break;
++          case WAIT_TIMEOUT:
++            return capture_e::timeout;
++          default:
++            BOOST_LOG(error) << "Couldn't wait for audio event: [0x"sv << util::hex(status).to_string_view() << ']';
++            return capture_e::capture_error;
++        }
++      } else {
++        status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
++        switch (status) {
++          case WAIT_OBJECT_0:
++            break;
++          case WAIT_TIMEOUT:
++            return capture_e::timeout;
++          default:
++            BOOST_LOG(error) << "Couldn't wait for audio event: [0x"sv << util::hex(status).to_string_view() << ']';
++            return capture_e::capture_error;
++        }
+       }
+ 
+       std::uint32_t packet_size {};
+@@ -845,6 +981,7 @@ namespace platf::audio {
+ 
+   public:
+     handle_t audio_event;  ///< Event signaled by WASAPI when captured audio is available.
++    handle_t wake_event;  ///< Event signaled when a session-scoped live audio source command arrives.
+ 
+     device_enum_t device_enum;  ///< Device enum.
+     device_t device;  ///< WASAPI endpoint device selected for capture.
+@@ -862,7 +999,7 @@ namespace platf::audio {
+     bool continuous_audio;  ///< Whether audio packets continue during silence.
+     bool follows_default_device;  ///< Whether capture follows the default render device rather than an explicit sink.
+ 
+-    HANDLE mmcss_task_handle = nullptr;  ///< MMCSS task handle for the audio capture thread.
++    thread_mmcss_guard_t mmcss_guard;  ///< Thread-local refcounted Pro Audio MMCSS guard.
+   };
+ 
+   /**
+@@ -880,6 +1017,9 @@ namespace platf::audio {
+ 
+       if (config::audio.external_audio) {
+         if (config::audio.sink.empty()) {
++          if (config::audio.live_audio_source_switch) {
++            return sink;
++          }
+           BOOST_LOG(error) << "external_audio requires an explicit audio_sink";
+           return std::nullopt;
+         }
+@@ -891,6 +1031,9 @@ namespace platf::audio {
+       {
+         auto device = default_device(device_enum);
+         if (!device) {
++          if (config::audio.live_audio_source_switch) {
++            return sink;
++          }
+           return std::nullopt;
+         }
+ 
+@@ -1040,6 +1183,79 @@ namespace platf::audio {
+       return mic;
+     }
+ 
++    /**
++     * @brief Pre-open and start a live audio capture source without altering Windows default endpoints.
++     */
++    std::unique_ptr<mic_t> open_source(
++      const audio_source_request_t &request,
++      [[maybe_unused]] const std::uint8_t *mapping,
++      int channels,
++      std::uint32_t sample_rate,
++      std::uint32_t frame_size,
++      bool continuous
++    ) override {
++      if (channels <= 0 || sample_rate == 0 || frame_size == 0) {
++        BOOST_LOG(error) << "Invalid audio format for live source open"sv;
++        return nullptr;
++      }
++
++      if (request.mode == audio_source_mode_e::silence) {
++        BOOST_LOG(info) << "Switching live audio source to in-stream silence"sv;
++        return std::make_unique<mic_silence_t>(sample_rate, frame_size, static_cast<std::uint32_t>(channels));
++      }
++
++      if (!device_enum) {
++        BOOST_LOG(error) << "Audio device enumerator unavailable for live source open"sv;
++        return nullptr;
++      }
++
++      device_t capture_device;
++      if (request.mode == audio_source_mode_e::explicit_sink) {
++        if (request.sink.empty()) {
++          BOOST_LOG(error) << "explicit_sink mode requires a non-empty sink identifier"sv;
++          return nullptr;
++        }
++        if (extract_virtual_sink_info(request.sink)) {
++          BOOST_LOG(error) << "explicit_sink mode rejects internal virtual-sink descriptor ["sv << request.sink << ']';
++          return nullptr;
++        }
++        capture_device = get_sink_device(request.sink);
++        if (!capture_device) {
++          BOOST_LOG(error) << "Couldn't resolve explicit audio sink ["sv << request.sink << "] to an active endpoint"sv;
++          return nullptr;
++        }
++        BOOST_LOG(info) << "Pre-opening live explicit audio sink ["sv << request.sink << ']';
++      } else if (request.mode == audio_source_mode_e::physical_loopback) {
++        if (!request.sink.empty()) {
++          if (extract_virtual_sink_info(request.sink)) {
++            BOOST_LOG(error) << "physical_loopback mode rejects internal virtual-sink descriptor ["sv << request.sink << ']';
++            return nullptr;
++          }
++          capture_device = get_sink_device(request.sink);
++          if (!capture_device) {
++            BOOST_LOG(error) << "Couldn't resolve physical loopback sink ["sv << request.sink << "] to an active endpoint"sv;
++            return nullptr;
++          }
++          BOOST_LOG(info) << "Pre-opening live physical loopback sink ["sv << request.sink << ']';
++        } else {
++          BOOST_LOG(info) << "Pre-opening live default physical loopback sink"sv;
++        }
++      } else {
++        BOOST_LOG(error) << "Unsupported live audio source mode"sv;
++        return nullptr;
++      }
++
++      device_enum->AddRef();
++      device_enum_t shared_enum {device_enum.get()};
++
++      auto mic = std::make_unique<mic_wasapi_t>();
++      if (mic->init(sample_rate, frame_size, static_cast<std::uint32_t>(channels), continuous, std::move(capture_device), std::move(shared_enum))) {
++        return nullptr;
++      }
++
++      return mic;
++    }
++
+     /**
+      * If the requested sink is a virtual sink, meaning no speakers attached to
+      * the host, then we can seamlessly set the format to stereo and surround sound.
+@@ -1598,6 +1814,22 @@ namespace platf::audio {
+       std::vector<float> sample(1);
+       return mic.sample(sample);
+     }
++
++    /**
++     * @brief Construct a production Windows audio_control_t backed by injected COM test doubles.
++     */
++    std::unique_ptr<::platf::audio_control_t> make_test_audio_control(IMMDeviceEnumerator *device_enum, IPolicyConfig *policy) {
++      auto control = std::make_unique<audio_control_t>();
++      if (device_enum) {
++        device_enum->AddRef();
++        control->device_enum.reset(device_enum);
++      }
++      if (policy) {
++        policy->AddRef();
++        control->policy.reset(policy);
++      }
++      return control;
++    }
+   }  // namespace tests
+ #endif
+ }  // namespace platf::audio
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index c3e6b37..dbfc0ce 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -672,6 +672,68 @@ namespace rtsp_stream {
+       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+     }
+ 
++    /**
++     * @brief Return snapshots for all currently active (STARTING/RUNNING) sessions.
++     */
++    std::vector<active_session_info_t> active_sessions() {
++      std::vector<active_session_info_t> result;
++      auto lg = _session_slots.lock();
++      result.reserve(_session_slots->size());
++      for (const auto &slot : *_session_slots) {
++        if (!slot) {
++          continue;
++        }
++        const auto current_state = stream::session::state(*slot);
++        if (current_state != stream::session::state_e::RUNNING && current_state != stream::session::state_e::STARTING) {
++          continue;
++        }
++        result.push_back(active_session_info_t {
++          stream::session::launch_session_id(*slot),
++          stream::session::client_name(*slot),
++          stream::session::unique_id(*slot),
++          stream::session::peer_address(*slot),
++          stream::session::live_audio_switch_enabled(*slot),
++          current_state == stream::session::state_e::RUNNING
++        });
++      }
++      return result;
++    }
++
++    /**
++     * @brief Look up a specific active (STARTING/RUNNING) session by launch session ID.
++     */
++    std::optional<active_session_info_t> find_active_session(std::uint64_t session_id) {
++      if (session_id == 0) {
++        return std::nullopt;
++      }
++      auto lg = _session_slots.lock();
++      for (const auto &slot : *_session_slots) {
++        if (!slot || stream::session::launch_session_id(*slot) != session_id) {
++          continue;
++        }
++        const auto current_state = stream::session::state(*slot);
++        if (current_state != stream::session::state_e::RUNNING && current_state != stream::session::state_e::STARTING) {
++          return std::nullopt;
++        }
++        return active_session_info_t {
++          stream::session::launch_session_id(*slot),
++          stream::session::client_name(*slot),
++          stream::session::unique_id(*slot),
++          stream::session::peer_address(*slot),
++          stream::session::live_audio_switch_enabled(*slot),
++          current_state == stream::session::state_e::RUNNING
++        };
++      }
++      return std::nullopt;
++    }
++
++#ifdef SUNSHINE_TESTS
++    void clear_slots_without_join() {
++      auto lg = _session_slots.lock();
++      _session_slots->clear();
++    }
++#endif
++
+     /**
+      * @brief Runs an iteration of the RTSP server loop
+      */
+@@ -739,6 +801,53 @@ namespace rtsp_stream {
+     input::terminate_gamepads(cert);
+   }
+ 
++  void configure_session_audio(audio::config_t &audio_config, const launch_session_t &session) {
++    audio_config.session_id = session.id;
++    if (!config::audio.live_audio_source_switch || session.id == 0) {
++      return;
++    }
++
++    audio_config.flags[audio::config_t::LIVE_SOURCE_SWITCH] = true;
++    audio_config.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
++    if (!config::audio.sink.empty()) {
++      audio_config.initial_source = platf::audio_source_request_t {
++        platf::audio_source_mode_e::explicit_sink,
++        config::audio.sink
++      };
++    } else {
++      audio_config.initial_source = platf::audio_source_request_t {
++        platf::audio_source_mode_e::physical_loopback,
++        {}
++      };
++    }
++  }
++
++  std::vector<active_session_info_t> list_active_sessions() {
++    return server.active_sessions();
++  }
++
++  std::optional<active_session_info_t> find_active_session(std::uint64_t session_id) {
++    return server.find_active_session(session_id);
++  }
++
++#ifdef SUNSHINE_TESTS
++  void register_session_for_testing(const std::shared_ptr<stream::session_t> &session) {
++    if (session) {
++      server.insert(session);
++    }
++  }
++
++  void unregister_session_for_testing(const std::shared_ptr<stream::session_t> &session) {
++    if (session) {
++      server.remove(session);
++    }
++  }
++
++  void clear_sessions_for_testing() {
++    server.clear_slots_without_join();
++  }
++#endif
++
+   /**
+    * @brief Send the serialized response over the active socket.
+    *
+@@ -1215,6 +1324,7 @@ namespace rtsp_stream {
+       BOOST_LOG(info) << "Client requested continuous audio"sv;
+       config.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
+     }
++    configure_session_audio(config.audio, session);
+ 
+     // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
+     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
+diff --git a/src/rtsp.h b/src/rtsp.h
+index bfbd7be..df118ad 100644
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -9,12 +9,20 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
++#include <optional>
+ #include <string>
++#include <vector>
+ 
+ // local includes
++#include "audio.h"
+ #include "crypto.h"
+ #include "thread_safe.h"
+ 
++namespace stream {
++  struct session_t;
++}
++
+ namespace rtsp_stream {
+   /**
+    * @brief Describe the codecs advertised by a host, independently of client identity.
+@@ -140,6 +148,53 @@ namespace rtsp_stream {
+    */
+   void terminate_sessions_by_cert(std::string_view cert);
+ 
++  /**
++   * @brief Read-only metadata snapshot for an active streaming session.
++   */
++  struct active_session_info_t {
++    std::uint64_t session_id {0};  ///< RTSP launch session identifier.
++    std::string client_name;  ///< Friendly client name.
++    std::string unique_id;  ///< Client unique identifier.
++    std::string peer_address;  ///< Expected client peer address.
++    bool live_audio_switch_enabled {false};  ///< True when live in-stream audio source switching is enabled.
++    bool running {false};  ///< True when the session state is RUNNING (false while STARTING).
++  };
++
++  /**
++   * @brief Configure audio capture flags and session binding for a stream launch session.
++   *
++   * @param audio_config Audio configuration being constructed for the stream.
++   * @param session RTSP launch session providing the session identifier and client flags.
++   */
++  void configure_session_audio(audio::config_t &audio_config, const launch_session_t &session);
++
++  /**
++   * @brief Return snapshots for all currently active (STARTING/RUNNING) streaming sessions.
++   */
++  std::vector<active_session_info_t> list_active_sessions();
++
++  /**
++   * @brief Look up a specific active (STARTING/RUNNING) streaming session by session ID.
++   */
++  std::optional<active_session_info_t> find_active_session(std::uint64_t session_id);
++
++#ifdef SUNSHINE_TESTS
++  /**
++   * @brief Register an allocated stream session with the production RTSP server for deterministic unit tests.
++   */
++  void register_session_for_testing(const std::shared_ptr<stream::session_t> &session);
++
++  /**
++   * @brief Remove a stream session from the production RTSP server without invoking join() during unit tests.
++   */
++  void unregister_session_for_testing(const std::shared_ptr<stream::session_t> &session);
++
++  /**
++   * @brief Remove all test-registered stream sessions without invoking join().
++   */
++  void clear_sessions_for_testing();
++#endif
++
+   /**
+    * @brief Runs the RTSP server loop.
+    */
+diff --git a/src/stream.cpp b/src/stream.cpp
+index a222b40..9ba5c98 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -561,6 +561,8 @@ namespace stream {
+     } control;  ///< Runtime state for the encrypted GameStream control channel.
+ 
+     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
++    std::string client_name;  ///< Friendly client name from the launch session.
++    std::string unique_id;  ///< Moonlight client unique identifier from the launch session.
+     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
+     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
+ 
+@@ -2274,6 +2276,36 @@ namespace stream {
+       return session.client_cert;
+     }
+ 
++    std::uint32_t launch_session_id(const session_t &session) {
++      return session.launch_session_id;
++    }
++
++    const std::string &client_name(const session_t &session) {
++      return session.client_name;
++    }
++
++    const std::string &unique_id(const session_t &session) {
++      return session.unique_id;
++    }
++
++    const std::string &peer_address(const session_t &session) {
++      return session.control.expected_peer_address;
++    }
++
++    bool live_audio_switch_enabled(const session_t &session) {
++      return session.config.audio.flags[audio::config_t::LIVE_SOURCE_SWITCH];
++    }
++
++#ifdef SUNSHINE_TESTS
++    void set_state_for_testing(session_t &session, state_e state) {
++      session.state.store(state, std::memory_order_release);
++    }
++
++    void set_peer_address_for_testing(session_t &session, std::string peer_address) {
++      session.control.expected_peer_address = std::move(peer_address);
++    }
++#endif
++
+     /**
+      * @brief Stop the active streaming session and prevent new packets from being queued.
+      */
+@@ -2286,6 +2318,9 @@ namespace stream {
+       }
+ 
+       session.shutdown_event->raise(true);
++      if (session.config.audio.flags[audio::config_t::LIVE_SOURCE_SWITCH]) {
++        audio::notify_session_stopping(session.config.audio.session_id);
++      }
+     }
+ 
+     /**
+@@ -2394,6 +2429,8 @@ namespace stream {
+ 
+       session->shutdown_event = mail->event<bool>(mail::shutdown);
+       session->launch_session_id = launch_session.id;
++      session->client_name = launch_session.client_name;
++      session->unique_id = launch_session.unique_id;
+       session->client_cert = launch_session.client_cert;
+       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
+ 
+diff --git a/src/stream.h b/src/stream.h
+index c0b0f96..d083ced 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -94,5 +94,42 @@ namespace stream {
+      * @return PEM certificate associated with the session's client.
+      */
+     const std::string &client_cert(session_t &session);
++
++    /**
++     * @brief Return the RTSP launch session identifier bound to this stream session.
++     */
++    std::uint32_t launch_session_id(const session_t &session);
++
++    /**
++     * @brief Return the friendly client name associated with this stream session.
++     */
++    const std::string &client_name(const session_t &session);
++
++    /**
++     * @brief Return the client unique identifier associated with this stream session.
++     */
++    const std::string &unique_id(const session_t &session);
++
++    /**
++     * @brief Return the expected peer address associated with this stream session.
++     */
++    const std::string &peer_address(const session_t &session);
++
++    /**
++     * @brief Return true when live in-stream audio source switching is enabled for this session.
++     */
++    bool live_audio_switch_enabled(const session_t &session);
++
++#ifdef SUNSHINE_TESTS
++    /**
++     * @brief Override session lifecycle state for deterministic unit tests.
++     */
++    void set_state_for_testing(session_t &session, state_e state);
++
++    /**
++     * @brief Override expected peer address for deterministic unit tests.
++     */
++    void set_peer_address_for_testing(session_t &session, std::string peer_address);
++#endif
+   }  // namespace session
+ }  // namespace stream
+diff --git a/src_assets/common/assets/web/configs/config_tabs.json b/src_assets/common/assets/web/configs/config_tabs.json
+index 63b306e..a6a93ae 100644
+--- a/src_assets/common/assets/web/configs/config_tabs.json
++++ b/src_assets/common/assets/web/configs/config_tabs.json
+@@ -43,6 +43,7 @@
+       "stream_audio": "enabled",
+       "install_steam_audio_drivers": "enabled",
+       "external_audio": "disabled",
++      "live_audio_source_switch": "disabled",
+       "adapter_name": "",
+       "output_name": "",
+       "dd_configuration_option": "disabled",
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index b43f200..4cd3613 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -321,6 +321,8 @@
+     "lan_encryption_mode_1": "Enabled for supported clients",
+     "lan_encryption_mode_2": "Required for all clients",
+     "lan_encryption_mode_desc": "This determines when encryption will be used when streaming over your local network. Encryption can reduce streaming performance, particularly on less powerful hosts and clients.",
++    "live_audio_source_switch": "Live Audio Source Switching",
++    "live_audio_source_switch_desc": "Allow authenticated local-only per-session audio capture source switching (physical loopback, explicit active sink, or in-stream silence) without reconnecting or modifying system default audio devices.",
+     "locale": "Locale",
+     "locale_desc": "The locale used for Sunshine's user interface.",
+     "log_path": "Logfile Path",
+diff --git a/tests/unit/test_live_audio_integration.cpp b/tests/unit/test_live_audio_integration.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/test_live_audio_integration.cpp
+@@ -0,0 +1,1409 @@
++/**
++ * @file tests/unit/test_live_audio_integration.cpp
++ * @brief Focused integration tests for production stream-lifetime live audio source switching.
++ *
++ * Exercises real production translation units:
++ *   - src/config.cpp (opt-in live_audio_source_switch config, legacy default compatibility)
++ *   - src/rtsp.cpp (session audio configuration & active session lookup)
++ *   - src/stream.cpp (stream::session::alloc / stop lifecycle binding)
++ *   - src/confighttp.cpp (authenticated local-only GET/POST /api/session/audio-source over real HTTPS)
++ *   - src/audio.cpp & src/platform/windows/audio.cpp (single-encoder live swap, sink validation,
++ *     prior-audio preservation on failure, dead-sink reinit recovery, zero OS default mutation)
++ */
++
++// test includes
++#include "../tests_common.h"
++
++// standard includes
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <numbers>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++// lib includes
++#include <nlohmann/json.hpp>
++#include <opus/opus_multistream.h>
++#include <Simple-Web-Server/client_https.hpp>
++#include <Simple-Web-Server/crypto.hpp>
++#include <Simple-Web-Server/server_https.hpp>
++
++// local includes
++#include <src/audio.h>
++#include <src/config.h>
++#include <src/confighttp.h>
++#include <src/crypto.h>
++#include <src/globals.h>
++#include <src/httpcommon.h>
++#include <src/network.h>
++#include <src/platform/common.h>
++#include <src/rtsp.h>
++#include <src/stream.h>
++#include <src/utility.h>
++
++#ifdef _WIN32
++  #include <Audioclient.h>
++  #include <ksmedia.h>
++  #include <mmdeviceapi.h>
++  #include <mmreg.h>
++  #include <propsys.h>
++  #include <windows.h>
++
++  #include <src/platform/windows/PolicyConfig.h>
++
++namespace platf::audio::tests {
++  std::unique_ptr<::platf::audio_control_t> make_test_audio_control(IMMDeviceEnumerator *device_enum, IPolicyConfig *policy);
++}  // namespace platf::audio::tests
++#endif
++
++using namespace std::literals;
++
++namespace {
++  const std::string LIVE_TEST_PRIVATE_KEY = R"(-----BEGIN PRIVATE KEY-----
++MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDLePNlWN06FLlM
++ujWzIX8UICO7SWfH5DXlafVjpxwi/WCkdO6FxixqRNGu71wMvJXFbDlNR8fqX2xo
+++eq17J3uFKn+qdjmP3L38bkqxhoJ/nCrXkeGyCTQ+Daug63ZYSJeW2Mmf+LAR5/i
++/fWYfXpSlbcf5XJQPEWvENpLqWu+NOU50dJXIEVYpUXRx2+x4ZbwkH7tVJm94L+C
++OUyiJKQPyWgU2aFsyJGwHFfePfSUpfYHqbHZV/ILpY59VJairBwE99bx/mBvMI7a
++hBmJTSDuDffJcPDhFF5kZa0UkQPrPvhXcQaSRti7v0VonEQj8pTSnGYr9ktWKk92
++wxDyn9S3AgMBAAECggEAbEhQ14WELg2rUz7hpxPTaiV0fo4hEcrMN+u8sKzVF3Xa
++QYsNCNoe9urq3/r39LtDxU3D7PGfXYYszmz50Jk8ruAGW8WN7XKkv3i/fxjv8JOc
++6EYDMKJAnYkKqLLhCQddX/Oof2udg5BacVWPpvhX6a1NSEc2H6cDupfwZEWkVhMi
++bCC3JcNmjFa8N7ow1/5VQiYVTjpxfV7GY1GRe7vMvBucdQKH3tUG5PYXKXytXw/j
++KDLaECiYVT89KbApkI0zhy7I5g3LRq0Rs5fmYLCjVebbuAL1W5CJHFJeFOgMKvnO
++QSl7MfHkTnzTzUqwkwXjgNMGsTosV4UloL9gXVF6GQKBgQD5fI771WETkpaKjWBe
++6XUVSS98IOAPbTGpb8CIhSjzCuztNAJ+0ey1zklQHonMFbdmcWTkTJoF3ECqAos9
++vxB4ROg+TdqGDcRrXa7Twtmhv66QvYxttkaK3CqoLX8CCTnjgXBCijo6sCpo6H1T
+++y55bBDpxZjNFT5BV3+YPBfWQwKBgQDQyNt+saTqJqxGYV7zWQtOqKORRHAjaJpy
++m5035pky5wORsaxQY8HxbsTIQp9jBSw3SQHLHN/NAXDl2k7VAw/axMc+lj9eW+3z
++2Hv5LVgj37jnJYEpYwehvtR0B4jZnXLyLwShoBdRPkGlC5fs9+oWjQZoDwMLZfTg
++eZVOJm6SfQKBgQDfxYcB/kuKIKsCLvhHaSJpKzF6JoqRi6FFlkScrsMh66TCxSmP
++0n58O0Cqqhlyge/z5LVXyBVGOF2Pn6SAh4UgOr4MVAwyvNp2aprKuTQ2zhSnIjx4
++k0sGdZ+VJOmMS/YuRwUHya+cwDHp0s3Gq77tja5F38PD/s/OD8sUIqJGvQKBgBfI
++6ghy4GC0ayfRa+m5GSqq14dzDntaLU4lIDIAGS/NVYDBhunZk3yXq99Mh6/WJQVf
++Uc77yRsnsN7ekeB+as33YONmZm2vd1oyLV1jpwjfMcdTZHV8jKAGh1l4ikSQRUoF
++xTdMb5uXxg6xVWtvisFq63HrU+N2iAESmMnAYxRZAoGAVEFJRRjPrSIUTCCKRiTE
++br+cHqy6S5iYRxGl9riKySBKeU16fqUACIvUqmqlx4Secj3/Hn/VzYEzkxcSPwGi
++qMgdS0R+tacca7NopUYaaluneKYdS++DNlT/m+KVHqLynQr54z1qBlThg9KGrpmM
++LGZkXtQpx6sX7v3Kq56PkNk=
++-----END PRIVATE KEY-----)";
++
++  const std::string LIVE_TEST_PUBLIC_CERT = R"(-----BEGIN CERTIFICATE-----
++MIIC6zCCAdOgAwIBAgIBATANBgkqhkiG9w0BAQsFADA5MQswCQYDVQQGEwJJVDEW
++MBQGA1UECgwNR2FtZXNPbldoYWxlczESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTIy
++MDQwOTA5MTYwNVoXDTQyMDQwNDA5MTYwNVowOTELMAkGA1UEBhMCSVQxFjAUBgNV
++BAoMDUdhbWVzT25XaGFsZXMxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJKoZI
++hvcNAQEBBQADggEPADCCAQoCggEBAMt482VY3ToUuUy6NbMhfxQgI7tJZ8fkNeVp
++9WOnHCL9YKR07oXGLGpE0a7vXAy8lcVsOU1Hx+pfbGj56rXsne4Uqf6p2OY/cvfx
++uSrGGgn+cKteR4bIJND4Nq6DrdlhIl5bYyZ/4sBHn+L99Zh9elKVtx/lclA8Ra8Q
++2kupa7405TnR0lcgRVilRdHHb7HhlvCQfu1Umb3gv4I5TKIkpA/JaBTZoWzIkbAc
++V9499JSl9gepsdlX8guljn1UlqKsHAT31vH+YG8wjtqEGYlNIO4N98lw8OEUXmRl
++rRSRA+s++FdxBpJG2Lu/RWicRCPylNKcZiv2S1YqT3bDEPKf1LcCAwEAATANBgkq
++hkiG9w0BAQsFAAOCAQEAqPBqzvDjl89pZMll3Ge8RS7HeDuzgocrhOcT2jnk4ag7
++/TROZuISjDp6+SnL3gPEt7E2OcFAczTg3l/wbT5PFb6vM96saLm4EP0zmLfK1FnM
++JDRahKutP9rx6RO5OHqsUB+b4jA4W0L9UnXUoLKbjig501AUix0p52FBxu+HJ90r
++HlLs3Vo6nj4Z/PZXrzaz8dtQ/KJMpd/g/9xlo6BKAnRk5SI8KLhO4hW6zG0QA56j
++X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
++9SVDV76xJzM36Uq7Kg3QJYTlY04WmPIdJHkCtXWf9g==
++-----END CERTIFICATE-----)";
++
++  std::string make_basic_auth(const std::string &user, const std::string &pass) {
++    return "Basic " + SimpleWeb::Crypto::Base64::encode(user + ":" + pass);
++  }
++
++  std::shared_ptr<stream::session_t> make_test_stream_session(
++    std::uint32_t session_id,
++    bool live_switch,
++    const std::string &client_name,
++    const std::string &unique_id,
++    const std::string &peer_addr,
++    std::optional<platf::audio_source_request_t> initial_source = std::nullopt
++  ) {
++    rtsp_stream::launch_session_t launch {};
++    launch.id = session_id;
++    launch.client_name = client_name;
++    launch.unique_id = unique_id;
++    launch.client_cert = "-----BEGIN CERTIFICATE-----\nFAKE-SECRET-CERT-DO-NOT-EXPOSE\n-----END CERTIFICATE-----";
++    launch.host_audio = true;
++    launch.continuous_audio = live_switch;
++    launch.gcm_key.resize(16, 0x11);
++    launch.iv.resize(16, 0x22);
++
++    stream::config_t stream_cfg {};
++    stream_cfg.audio.packetDuration = 5;
++    stream_cfg.audio.channels = 2;
++    stream_cfg.audio.mask = 0x3;
++    stream_cfg.audio.session_id = session_id;
++    stream_cfg.audio.flags[audio::config_t::HOST_AUDIO] = true;
++    stream_cfg.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = live_switch;
++    stream_cfg.audio.flags[audio::config_t::LIVE_SOURCE_SWITCH] = live_switch;
++    if (live_switch) {
++      stream_cfg.audio.initial_source = initial_source.value_or(platf::audio_source_request_t {
++        platf::audio_source_mode_e::physical_loopback,
++        {}
++      });
++    }
++
++    auto session = stream::session::alloc(stream_cfg, launch);
++    stream::session::set_peer_address_for_testing(*session, peer_addr);
++    stream::session::set_state_for_testing(*session, stream::session::state_e::RUNNING);
++    return session;
++  }
++
++#ifdef _WIN32
++  class spy_policy_config_t final: public IPolicyConfig {
++  public:
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return 1;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      return 1;
++    }
++
++    HRESULT GetMixFormat(PCWSTR, WAVEFORMATEX **) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX **) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) override {
++      ++mutating_calls;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX *, WAVEFORMATEX *) override {
++      ++mutating_calls;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, struct DeviceShareMode *) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, struct DeviceShareMode *) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY &, PROPVARIANT *) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY &, PROPVARIANT *) override {
++      ++mutating_calls;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) override {
++      ++mutating_calls;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) override {
++      ++mutating_calls;
++      return S_OK;
++    }
++
++    std::atomic<int> mutating_calls {0};
++  };
++
++  struct endpoint_spec_t {
++    std::wstring id;
++    std::wstring friendly_name;
++    double tone_hz {440.0};
++    float amplitude {0.35f};
++    std::atomic<DWORD> state {DEVICE_STATE_ACTIVE};
++    std::atomic<HRESULT> init_hr {S_OK};
++    std::atomic<HRESULT> start_hr {S_OK};
++    std::atomic<bool> invalidated {false};
++    std::atomic<int> start_count {0};
++    std::atomic<int> stop_count {0};
++  };
++
++  class synthetic_capture_client_t final: public IAudioCaptureClient {
++  public:
++    explicit synthetic_capture_client_t(std::shared_ptr<endpoint_spec_t> spec):
++        spec {std::move(spec)} {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++ref_count;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --ref_count;
++      if (remaining == 0) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    void push_packet(std::vector<float> pcm, std::uint32_t frames) {
++      std::lock_guard lg {mutex};
++      if (queue.size() < 32) {
++        queue.push_back(packet_t {std::move(pcm), frames});
++      }
++    }
++
++    HRESULT STDMETHODCALLTYPE GetBuffer(
++      BYTE **ppData,
++      UINT32 *pNumFramesToRead,
++      DWORD *pdwFlags,
++      UINT64 *pu64DevicePosition,
++      UINT64 *pu64QPCPosition
++    ) override {
++      if (spec->invalidated.load(std::memory_order_acquire)) {
++        return AUDCLNT_E_DEVICE_INVALIDATED;
++      }
++      std::lock_guard lg {mutex};
++      if (queue.empty()) {
++        *ppData = nullptr;
++        *pNumFramesToRead = 0;
++        *pdwFlags = AUDCLNT_BUFFERFLAGS_SILENT;
++        return AUDCLNT_S_BUFFER_EMPTY;
++      }
++      current_packet = std::move(queue.front());
++      queue.pop_front();
++      *ppData = reinterpret_cast<BYTE *>(current_packet.pcm.data());
++      *pNumFramesToRead = current_packet.frames;
++      *pdwFlags = 0;
++      if (pu64DevicePosition) {
++        *pu64DevicePosition = device_pos;
++      }
++      if (pu64QPCPosition) {
++        *pu64QPCPosition = 0;
++      }
++      device_pos += current_packet.frames;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32) override {
++      std::lock_guard lg {mutex};
++      current_packet.pcm.clear();
++      current_packet.frames = 0;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetNextPacketSize(UINT32 *pNumFramesInNextPacket) override {
++      if (spec->invalidated.load(std::memory_order_acquire)) {
++        *pNumFramesInNextPacket = 0;
++        return AUDCLNT_E_DEVICE_INVALIDATED;
++      }
++      std::lock_guard lg {mutex};
++      *pNumFramesInNextPacket = queue.empty() ? 0 : queue.front().frames;
++      return S_OK;
++    }
++
++  private:
++    struct packet_t {
++      std::vector<float> pcm;
++      std::uint32_t frames {0};
++    };
++
++    std::atomic<ULONG> ref_count {1};
++    std::shared_ptr<endpoint_spec_t> spec;
++    std::mutex mutex;
++    std::deque<packet_t> queue;
++    packet_t current_packet;
++    UINT64 device_pos {0};
++  };
++
++  class synthetic_audio_client_t final: public IAudioClient {
++  public:
++    explicit synthetic_audio_client_t(std::shared_ptr<endpoint_spec_t> spec):
++        spec {std::move(spec)},
++        capture_client {new synthetic_capture_client_t(this->spec)} {
++    }
++
++    ~synthetic_audio_client_t() {
++      stop_feeder();
++      if (capture_client) {
++        capture_client->Release();
++      }
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++ref_count;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --ref_count;
++      if (remaining == 0) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    HRESULT STDMETHODCALLTYPE Initialize(
++      AUDCLNT_SHAREMODE ShareMode,
++      DWORD,
++      REFERENCE_TIME,
++      REFERENCE_TIME,
++      const WAVEFORMATEX *pFormat,
++      LPCGUID
++    ) override {
++      if (FAILED(spec->init_hr.load())) {
++        return spec->init_hr.load();
++      }
++      if (ShareMode != AUDCLNT_SHAREMODE_SHARED || !pFormat) {
++        return E_INVALIDARG;
++      }
++      sample_rate = pFormat->nSamplesPerSec;
++      channels = pFormat->nChannels;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetBufferSize(UINT32 *pNumBufferFrames) override {
++      *pNumBufferFrames = 480;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetStreamLatency(REFERENCE_TIME *phnsLatency) override {
++      *phnsLatency = 50000;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetCurrentPadding(UINT32 *pNumPaddingFrames) override {
++      *pNumPaddingFrames = 0;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE IsFormatSupported(AUDCLNT_SHAREMODE, const WAVEFORMATEX *, WAVEFORMATEX **) override {
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetMixFormat(WAVEFORMATEX **ppDeviceFormat) override {
++      auto *wf = static_cast<WAVEFORMATEXTENSIBLE *>(CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE)));
++      if (!wf) {
++        return E_OUTOFMEMORY;
++      }
++      std::memset(wf, 0, sizeof(*wf));
++      wf->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
++      wf->Format.nChannels = 2;
++      wf->Format.nSamplesPerSec = 48000;
++      wf->Format.wBitsPerSample = 32;
++      wf->Format.nBlockAlign = 8;
++      wf->Format.nAvgBytesPerSec = 48000 * 8;
++      wf->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
++      wf->Samples.wValidBitsPerSample = 32;
++      wf->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
++      wf->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++      *ppDeviceFormat = reinterpret_cast<WAVEFORMATEX *>(wf);
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetDevicePeriod(REFERENCE_TIME *phnsDefaultDevicePeriod, REFERENCE_TIME *phnsMinimumDevicePeriod) override {
++      if (phnsDefaultDevicePeriod) {
++        *phnsDefaultDevicePeriod = 50000;
++      }
++      if (phnsMinimumDevicePeriod) {
++        *phnsMinimumDevicePeriod = 50000;
++      }
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE Start() override {
++      if (FAILED(spec->start_hr.load())) {
++        return spec->start_hr.load();
++      }
++      if (running.exchange(true)) {
++        return S_OK;
++      }
++      ++spec->start_count;
++      feeder_thread = std::thread([this]() {
++        constexpr std::uint32_t frames_per_tick = 240;
++        std::uint64_t sample_index = 0;
++        auto next_tick = std::chrono::steady_clock::now();
++        while (running.load(std::memory_order_acquire)) {
++          next_tick += std::chrono::milliseconds(5);
++          std::vector<float> pcm(frames_per_tick * channels, 0.0f);
++          const double omega = 2.0 * std::numbers::pi * spec->tone_hz / static_cast<double>(sample_rate);
++          const float amp = spec->amplitude;
++          for (std::uint32_t f = 0; f < frames_per_tick; ++f) {
++            const float v = amp * static_cast<float>(std::sin(omega * static_cast<double>(sample_index + f)));
++            for (std::uint16_t c = 0; c < channels; ++c) {
++              pcm[f * channels + c] = v;
++            }
++          }
++          sample_index += frames_per_tick;
++          capture_client->push_packet(std::move(pcm), frames_per_tick);
++          if (event_handle) {
++            SetEvent(event_handle);
++          }
++          std::this_thread::sleep_until(next_tick);
++        }
++      });
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE Stop() override {
++      if (stop_feeder()) {
++        ++spec->stop_count;
++      }
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE Reset() override {
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetEventHandle(HANDLE eventHandle) override {
++      event_handle = eventHandle;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetService(REFIID riid, void **ppv) override {
++      if (riid == IID_IAudioCaptureClient) {
++        capture_client->AddRef();
++        *ppv = static_cast<IAudioCaptureClient *>(capture_client);
++        return S_OK;
++      }
++      *ppv = nullptr;
++      return E_NOINTERFACE;
++    }
++
++  private:
++    bool stop_feeder() {
++      if (!running.exchange(false)) {
++        return false;
++      }
++      if (feeder_thread.joinable()) {
++        feeder_thread.join();
++      }
++      return true;
++    }
++
++    std::atomic<ULONG> ref_count {1};
++    std::shared_ptr<endpoint_spec_t> spec;
++    synthetic_capture_client_t *capture_client {nullptr};
++    HANDLE event_handle {nullptr};
++    std::uint32_t sample_rate {48000};
++    std::uint16_t channels {2};
++    std::atomic<bool> running {false};
++    std::thread feeder_thread;
++  };
++
++  class synthetic_property_store_t final: public IPropertyStore {
++  public:
++    explicit synthetic_property_store_t(std::wstring friendly_name):
++        friendly_name {std::move(friendly_name)} {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++ref_count;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --ref_count;
++      if (remaining == 0) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetCount(DWORD *cProps) override {
++      *cProps = 1;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetAt(DWORD, PROPERTYKEY *) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetValue(REFPROPERTYKEY, PROPVARIANT *pv) override {
++      const auto bytes = (friendly_name.size() + 1) * sizeof(wchar_t);
++      pv->pwszVal = static_cast<wchar_t *>(CoTaskMemAlloc(bytes));
++      if (!pv->pwszVal) {
++        return E_OUTOFMEMORY;
++      }
++      std::memcpy(pv->pwszVal, friendly_name.c_str(), bytes);
++      pv->vt = VT_LPWSTR;
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE SetValue(REFPROPERTYKEY, REFPROPVARIANT) override {
++      return E_NOTIMPL;
++    }
++
++    HRESULT STDMETHODCALLTYPE Commit() override {
++      return E_NOTIMPL;
++    }
++
++  private:
++    std::atomic<ULONG> ref_count {1};
++    std::wstring friendly_name;
++  };
++
++  class synthetic_device_t final: public IMMDevice {
++  public:
++    explicit synthetic_device_t(std::shared_ptr<endpoint_spec_t> spec):
++        spec {std::move(spec)} {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++ref_count;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --ref_count;
++      if (remaining == 0) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    HRESULT STDMETHODCALLTYPE Activate(REFIID iid, DWORD, PROPVARIANT *, void **ppInterface) override {
++      if (iid == IID_IAudioClient) {
++        *ppInterface = static_cast<IAudioClient *>(new synthetic_audio_client_t(spec));
++        return S_OK;
++      }
++      *ppInterface = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    HRESULT STDMETHODCALLTYPE OpenPropertyStore(DWORD, IPropertyStore **ppProperties) override {
++      *ppProperties = new synthetic_property_store_t(spec->friendly_name);
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetId(LPWSTR *ppstrId) override {
++      const auto bytes = (spec->id.size() + 1) * sizeof(wchar_t);
++      *ppstrId = static_cast<wchar_t *>(CoTaskMemAlloc(bytes));
++      if (!*ppstrId) {
++        return E_OUTOFMEMORY;
++      }
++      std::memcpy(*ppstrId, spec->id.c_str(), bytes);
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetState(DWORD *pdwState) override {
++      *pdwState = spec->state.load();
++      return S_OK;
++    }
++
++  private:
++    std::atomic<ULONG> ref_count {1};
++    std::shared_ptr<endpoint_spec_t> spec;
++  };
++
++  class synthetic_device_collection_t final: public IMMDeviceCollection {
++  public:
++    explicit synthetic_device_collection_t(std::vector<std::shared_ptr<endpoint_spec_t>> specs):
++        specs {std::move(specs)} {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++ref_count;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --ref_count;
++      if (remaining == 0) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetCount(UINT *pcDevices) override {
++      *pcDevices = static_cast<UINT>(specs.size());
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE Item(UINT nDevice, IMMDevice **ppDevice) override {
++      if (nDevice >= specs.size()) {
++        return E_INVALIDARG;
++      }
++      *ppDevice = new synthetic_device_t(specs[nDevice]);
++      return S_OK;
++    }
++
++  private:
++    std::atomic<ULONG> ref_count {1};
++    std::vector<std::shared_ptr<endpoint_spec_t>> specs;
++  };
++
++  class synthetic_device_enumerator_t final: public IMMDeviceEnumerator {
++  public:
++    explicit synthetic_device_enumerator_t(std::vector<std::shared_ptr<endpoint_spec_t>> endpoints):
++        endpoints {std::move(endpoints)} {
++    }
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **obj) override {
++      *obj = nullptr;
++      return E_NOINTERFACE;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return 1;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      return 1;
++    }
++
++    HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(EDataFlow, DWORD dwStateMask, IMMDeviceCollection **ppDevices) override {
++      std::lock_guard lg {mutex};
++      std::vector<std::shared_ptr<endpoint_spec_t>> filtered;
++      for (const auto &ep : endpoints) {
++        if (ep->state.load() & dwStateMask) {
++          filtered.push_back(ep);
++        }
++      }
++      *ppDevices = new synthetic_device_collection_t(std::move(filtered));
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(EDataFlow, ERole, IMMDevice **ppEndpoint) override {
++      std::lock_guard lg {mutex};
++      if (default_index >= endpoints.size()) {
++        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++      }
++      *ppEndpoint = new synthetic_device_t(endpoints[default_index]);
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR pwstrId, IMMDevice **ppDevice) override {
++      std::lock_guard lg {mutex};
++      std::wstring target {pwstrId};
++      for (const auto &ep : endpoints) {
++        if (ep->id == target) {
++          *ppDevice = new synthetic_device_t(ep);
++          return S_OK;
++        }
++      }
++      return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++    }
++
++    HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient *pClient) override {
++      std::lock_guard lg {mutex};
++      if (pClient && std::ranges::find(clients, pClient) == clients.end()) {
++        clients.push_back(pClient);
++      }
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient *pClient) override {
++      std::lock_guard lg {mutex};
++      std::erase(clients, pClient);
++      return S_OK;
++    }
++
++  private:
++    std::mutex mutex;
++    std::vector<std::shared_ptr<endpoint_spec_t>> endpoints;
++    std::size_t default_index {0};
++    std::vector<IMMNotificationClient *> clients;
++  };
++
++  struct decoded_stats_t {
++    int packet_count {0};
++    int decode_errors {0};
++    double rms {0.0};
++    double est_hz {0.0};
++  };
++
++  decoded_stats_t measure_session_packets(
++    stream::session_t *target_session,
++    int wanted_packets,
++    std::chrono::milliseconds max_wait = 1500ms
++  ) {
++    decoded_stats_t stats {};
++    const std::array<unsigned char, 2> mapping {0, 1};
++    int opus_err = OPUS_OK;
++    OpusMSDecoder *dec = opus_multistream_decoder_create(48000, 2, 1, 1, mapping.data(), &opus_err);
++    if (!dec || opus_err != OPUS_OK) {
++      stats.decode_errors = 1;
++      return stats;
++    }
++    auto dec_guard = util::fail_guard([dec]() {
++      opus_multistream_decoder_destroy(dec);
++    });
++
++    auto queue = mail::man->queue<audio::packet_t>(mail::audio_packets);
++    std::vector<float> all_left;
++    all_left.reserve(static_cast<std::size_t>(wanted_packets) * 240U);
++    std::vector<float> pcm(480);
++
++    const auto deadline = std::chrono::steady_clock::now() + max_wait;
++    while (stats.packet_count < wanted_packets && std::chrono::steady_clock::now() < deadline) {
++      auto pkt = queue->pop(50ms);
++      if (!pkt) {
++        continue;
++      }
++      if (pkt->first != target_session) {
++        continue;
++      }
++      int decoded = opus_multistream_decode_float(
++        dec,
++        pkt->second.begin(),
++        static_cast<opus_int32>(pkt->second.size()),
++        pcm.data(),
++        240,
++        0
++      );
++      if (decoded != 240) {
++        ++stats.decode_errors;
++        continue;
++      }
++      ++stats.packet_count;
++      for (int i = 0; i < decoded; ++i) {
++        all_left.push_back(pcm[static_cast<std::size_t>(i) * 2U]);
++      }
++    }
++
++    if (all_left.size() > 240) {
++      // Skip first few frames to avoid Opus transition transient
++      const std::size_t start = all_left.size() / 3;
++      double sum_sq = 0.0;
++      std::size_t zero_crossings = 0;
++      for (std::size_t i = start; i < all_left.size(); ++i) {
++        sum_sq += static_cast<double>(all_left[i]) * static_cast<double>(all_left[i]);
++        if (i > start && all_left[i - 1] <= 0.0f && all_left[i] > 0.0f) {
++          ++zero_crossings;
++        }
++      }
++      const std::size_t n = all_left.size() - start;
++      stats.rms = std::sqrt(sum_sq / static_cast<double>(n));
++      stats.est_hz = static_cast<double>(zero_crossings) * 48000.0 / static_cast<double>(n);
++    }
++    return stats;
++  }
++#endif
++}  // namespace
++
++TEST(LiveAudioSessionConfigTest, PreservesLegacyBehaviorWhenDisabledByDefault) {
++  const auto saved_audio = config::audio;
++  const auto saved_file_apps = config::stream.file_apps;
++  const auto apps_file = std::filesystem::temp_directory_path() / "sunshine_live_audio_cfg_apps.json";
++  {
++    std::ofstream out(apps_file);
++    out << "{}";
++  }
++  auto restore = util::fail_guard([saved_audio, saved_file_apps, apps_file]() {
++    config::audio = saved_audio;
++    config::stream.file_apps = saved_file_apps;
++    std::error_code ec;
++    std::filesystem::remove(apps_file, ec);
++  });
++
++  config::stream.file_apps = apps_file.string();
++  config::audio.live_audio_source_switch = false;
++  config::audio.sink.clear();
++  config::apply_config_for_test("");
++  EXPECT_FALSE(config::audio.live_audio_source_switch);
++
++  rtsp_stream::launch_session_t launch {};
++  launch.id = 42;
++  launch.host_audio = false;
++  launch.continuous_audio = false;
++
++  audio::config_t audio_cfg {};
++  audio_cfg.packetDuration = 5;
++  audio_cfg.channels = 2;
++  audio_cfg.mask = 0x3;
++  audio_cfg.flags[audio::config_t::HOST_AUDIO] = launch.host_audio;
++
++  rtsp_stream::configure_session_audio(audio_cfg, launch);
++  EXPECT_EQ(audio_cfg.session_id, 42U);
++  EXPECT_FALSE(audio_cfg.flags[audio::config_t::LIVE_SOURCE_SWITCH]);
++  EXPECT_FALSE(audio_cfg.flags[audio::config_t::CONTINUOUS_AUDIO]);
++  EXPECT_FALSE(audio_cfg.initial_source.has_value());
++}
++
++TEST(LiveAudioSessionConfigTest, ConfiguresLiveSourceSwitchWhenOptedIn) {
++  const auto saved_audio = config::audio;
++  const auto saved_file_apps = config::stream.file_apps;
++  const auto apps_file = std::filesystem::temp_directory_path() / "sunshine_live_audio_cfg_apps_optin.json";
++  {
++    std::ofstream out(apps_file);
++    out << "{}";
++  }
++  auto restore = util::fail_guard([saved_audio, saved_file_apps, apps_file]() {
++    config::audio = saved_audio;
++    config::stream.file_apps = saved_file_apps;
++    std::error_code ec;
++    std::filesystem::remove(apps_file, ec);
++  });
++
++  config::stream.file_apps = apps_file.string();
++  config::audio.sink.clear();
++  config::apply_config_for_test("live_audio_source_switch = enabled\n");
++  EXPECT_TRUE(config::audio.live_audio_source_switch);
++
++  rtsp_stream::launch_session_t launch {};
++  launch.id = 77;
++  launch.host_audio = true;
++  launch.continuous_audio = false;
++
++  audio::config_t audio_cfg {};
++  rtsp_stream::configure_session_audio(audio_cfg, launch);
++  EXPECT_EQ(audio_cfg.session_id, 77U);
++  EXPECT_TRUE(audio_cfg.flags[audio::config_t::LIVE_SOURCE_SWITCH]);
++  EXPECT_TRUE(audio_cfg.flags[audio::config_t::CONTINUOUS_AUDIO]);
++  ASSERT_TRUE(audio_cfg.initial_source.has_value());
++  EXPECT_EQ(audio_cfg.initial_source->mode, platf::audio_source_mode_e::physical_loopback);
++  EXPECT_TRUE(audio_cfg.initial_source->sink.empty());
++
++  config::apply_config_for_test("live_audio_source_switch = enabled\naudio_sink = CABLE Input (VB-Audio Virtual Cable)\n");
++  audio::config_t explicit_cfg {};
++  rtsp_stream::configure_session_audio(explicit_cfg, launch);
++  ASSERT_TRUE(explicit_cfg.initial_source.has_value());
++  EXPECT_EQ(explicit_cfg.initial_source->mode, platf::audio_source_mode_e::explicit_sink);
++  EXPECT_EQ(explicit_cfg.initial_source->sink, "CABLE Input (VB-Audio Virtual Cable)");
++}
++
++class LiveAudioControlHttpTest: public BaseTest {
++protected:
++  std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTPS>> server;
++  std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>> client;
++  std::jthread server_thread;
++  unsigned short port = 0;
++
++  std::string saved_username;
++  std::string saved_password;
++  std::string saved_salt;
++  net::net_e saved_origin_allowed {net::PC};
++  std::vector<std::string> saved_csrf_origins;
++  config::audio_t saved_audio_cfg;
++  std::filesystem::path temp_dir;
++
++  void SetUp() override {
++    BaseTest::SetUp();
++    rtsp_stream::clear_sessions_for_testing();
++    confighttp::reset_remote_address_override_for_testing();
++
++    saved_username = config::sunshine.username;
++    saved_password = config::sunshine.password;
++    saved_salt = config::sunshine.salt;
++    saved_origin_allowed = http::origin_web_ui_allowed;
++    saved_csrf_origins = config::sunshine.csrf_allowed_origins;
++    saved_audio_cfg = config::audio;
++
++    config::sunshine.username = "tabletdisplay";
++    config::sunshine.salt = "liveaudiotest";
++    config::sunshine.password = util::hex(crypto::hash("secretpass" + config::sunshine.salt)).to_string();
++    http::origin_web_ui_allowed = net::PC;
++    config::sunshine.csrf_allowed_origins = {
++      "https://localhost",
++      "https://127.0.0.1",
++      "https://[::1]"
++    };
++
++    temp_dir = std::filesystem::temp_directory_path() / "sunshine_test_live_audio_http";
++    std::filesystem::create_directories(temp_dir);
++    const auto cert_file = temp_dir / "cert.pem";
++    const auto key_file = temp_dir / "key.pem";
++    {
++      std::ofstream out(cert_file);
++      out << LIVE_TEST_PUBLIC_CERT;
++    }
++    {
++      std::ofstream out(key_file);
++      out << LIVE_TEST_PRIVATE_KEY;
++    }
++
++    server = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTPS>>(cert_file.string(), key_file.string());
++    server->config.port = 0;
++    server->config.reuse_address = true;
++    server->config.timeout_request = 5;
++    server->config.timeout_content = 30;
++
++    server->resource["^/api/csrf-token$"]["GET"] = confighttp::getCSRFToken;
++    server->resource["^/api/session/audio-source$"]["GET"] = confighttp::getSessionAudioSource;
++    server->resource["^/api/session/audio-source$"]["POST"] = confighttp::setSessionAudioSource;
++
++    std::promise<unsigned short> port_promise;
++    auto port_future = port_promise.get_future();
++    server_thread = std::jthread([this, p = std::move(port_promise)]() mutable {
++      server->start([&p](unsigned short bound_port) {
++        p.set_value(bound_port);
++      });
++    });
++    port = port_future.get();
++    client = std::make_unique<SimpleWeb::Client<SimpleWeb::HTTPS>>("127.0.0.1:" + std::to_string(port), false);
++  }
++
++  void TearDown() override {
++    confighttp::reset_remote_address_override_for_testing();
++    audio::set_test_audio_control_factory({});
++    rtsp_stream::clear_sessions_for_testing();
++    if (server) {
++      server->stop();
++    }
++    if (server_thread.joinable()) {
++      server_thread.join();
++    }
++    config::sunshine.username = saved_username;
++    config::sunshine.password = saved_password;
++    config::sunshine.salt = saved_salt;
++    http::origin_web_ui_allowed = saved_origin_allowed;
++    config::sunshine.csrf_allowed_origins = saved_csrf_origins;
++    config::audio = saved_audio_cfg;
++    std::error_code ec;
++    std::filesystem::remove_all(temp_dir, ec);
++    BaseTest::TearDown();
++  }
++
++  SimpleWeb::CaseInsensitiveMultimap auth_headers(bool json = false) const {
++    SimpleWeb::CaseInsensitiveMultimap headers;
++    headers.emplace("Authorization", make_basic_auth("tabletdisplay", "secretpass"));
++    if (json) {
++      headers.emplace("Content-Type", "application/json");
++    }
++    return headers;
++  }
++};
++
++TEST_F(LiveAudioControlHttpTest, EnforcesLocalLoopbackEvenWhenWebUiAllowsWan) {
++  http::origin_web_ui_allowed = net::WAN;
++
++  const std::array<std::string, 4> non_loopback_ips = {
++    "192.168.1.50",
++    "10.0.0.5",
++    "203.0.113.10",
++    "::ffff:192.168.1.50",
++  };
++
++  for (const auto &ip : non_loopback_ips) {
++    SCOPED_TRACE(ip);
++    confighttp::set_remote_address_override_for_testing(ip);
++
++    auto get_resp = client->request("GET", "/api/session/audio-source", "", auth_headers());
++    ASSERT_NE(get_resp, nullptr);
++    EXPECT_TRUE(get_resp->status_code.starts_with("403")) << get_resp->status_code;
++    auto get_json = nlohmann::json::parse(get_resp->content.string());
++    EXPECT_FALSE(get_json["ok"].get<bool>());
++
++    auto post_resp = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"({"session_id":1,"mode":"host"})",
++      auth_headers(true)
++    );
++    ASSERT_NE(post_resp, nullptr);
++    EXPECT_TRUE(post_resp->status_code.starts_with("403")) << post_resp->status_code;
++    auto post_json = nlohmann::json::parse(post_resp->content.string());
++    EXPECT_FALSE(post_json["ok"].get<bool>());
++  }
++
++  confighttp::set_remote_address_override_for_testing("::1");
++  auto ok_resp = client->request("GET", "/api/session/audio-source", "", auth_headers());
++  ASSERT_NE(ok_resp, nullptr);
++  EXPECT_TRUE(ok_resp->status_code.starts_with("200")) << ok_resp->status_code;
++}
++
++TEST_F(LiveAudioControlHttpTest, EnforcesAuthCsrfAndStrictRequestValidation) {
++  // Missing credentials -> 401
++  {
++    auto resp = client->request("GET", "/api/session/audio-source");
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("401")) << resp->status_code;
++  }
++  {
++    SimpleWeb::CaseInsensitiveMultimap headers;
++    headers.emplace("Content-Type", "application/json");
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":1,"mode":"host"})", headers);
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("401")) << resp->status_code;
++  }
++  // Wrong password -> 401
++  {
++    SimpleWeb::CaseInsensitiveMultimap headers;
++    headers.emplace("Authorization", make_basic_auth("tabletdisplay", "wrongpass"));
++    auto resp = client->request("GET", "/api/session/audio-source", "", headers);
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("401")) << resp->status_code;
++  }
++  // Untrusted Origin without CSRF token -> 400
++  {
++    auto headers = auth_headers(true);
++    headers.emplace("Origin", "https://evil.example");
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":1,"mode":"host"})", headers);
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("400")) << resp->status_code;
++    EXPECT_NE(resp->content.string().find("CSRF"), std::string::npos);
++  }
++  // Wrong Content-Type -> 400
++  {
++    auto headers = auth_headers(false);
++    headers.emplace("Content-Type", "text/plain");
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":1,"mode":"host"})", headers);
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("400")) << resp->status_code;
++  }
++
++  // Invalid request bodies -> 400
++  const std::vector<std::string> bad_bodies = {
++    R"(not json)",
++    R"([])",
++    R"({"mode":"both"})",
++    R"({"session_id":0,"mode":"both"})",
++    R"({"session_id":-5,"mode":"both"})",
++    R"({"session_id":"1","mode":"both"})",
++    R"({"session_id":true,"mode":"both"})",
++    R"({"session_id":1,"mode":"invalid_mode"})",
++    R"({"session_id":1,"mode":"follow"})",
++    R"({"session_id":1,"mode":"follow","sink":""})",
++    R"({"session_id":1,"mode":"follow","sink":"   "})",
++    R"({"session_id":1,"mode":"follow","sink":"virtual-stereo{1234}"})",
++    R"({"session_id":1,"mode":"follow","sink":"bad\nsink"})",
++    R"({"session_id":1,"mode":"host","sink":"CABLE Input"})",
++    R"({"session_id":1,"mode":"both","sink":"virtual-stereo{1234}"})",
++  };
++  for (const auto &body : bad_bodies) {
++    SCOPED_TRACE(body);
++    auto resp = client->request("POST", "/api/session/audio-source", body, auth_headers(true));
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("400")) << "body=" << body << " status=" << resp->status_code;
++  }
++}
++
++TEST_F(LiveAudioControlHttpTest, BindsToActiveSessionAndRejectsUnknownLegacyAndStoppingSessions) {
++  auto legacy_session = make_test_stream_session(501, false, "LegacyClient", "uid-legacy", "192.168.137.10");
++  auto stopping_session = make_test_stream_session(502, true, "StoppingClient", "uid-stop", "192.168.137.11");
++  stream::session::set_state_for_testing(*stopping_session, stream::session::state_e::STOPPING);
++
++  rtsp_stream::register_session_for_testing(legacy_session);
++  rtsp_stream::register_session_for_testing(stopping_session);
++
++  // Unknown session -> 404
++  {
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":99999,"mode":"host"})", auth_headers(true));
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("404")) << resp->status_code;
++  }
++  // Stopping session -> excluded from active sessions -> 404
++  {
++    auto resp = client->request("GET", "/api/session/audio-source?session_id=502", "", auth_headers());
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("404")) << resp->status_code;
++  }
++  {
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":502,"mode":"host"})", auth_headers(true));
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("404")) << resp->status_code;
++  }
++  // Legacy session -> visible on GET with live_switch_enabled=false, never exposes client_cert, rejected on POST with 409
++  {
++    auto resp = client->request("GET", "/api/session/audio-source?session_id=501", "", auth_headers());
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("200")) << resp->status_code;
++    const auto text = resp->content.string();
++    EXPECT_EQ(text.find("FAKE-SECRET-CERT"), std::string::npos);
++    auto j = nlohmann::json::parse(text);
++    EXPECT_TRUE(j["ok"].get<bool>());
++    EXPECT_EQ(j["session_id"].get<std::uint64_t>(), 501U);
++    EXPECT_FALSE(j["live_switch_enabled"].get<bool>());
++  }
++  {
++    auto resp = client->request("POST", "/api/session/audio-source", R"({"session_id":501,"mode":"host"})", auth_headers(true));
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("409")) << resp->status_code;
++    auto j = nlohmann::json::parse(resp->content.string());
++    EXPECT_FALSE(j["ok"].get<bool>());
++  }
++}
++
++#ifdef _WIN32
++TEST_F(LiveAudioControlHttpTest, EndToEndLiveSwitchValidationRollbackReinitAndZeroDefaultMutation) {
++  auto phys = std::make_shared<endpoint_spec_t>();
++  phys->id = L"{0.0.0.00000000}.{phys-speakers}";
++  phys->friendly_name = L"Speakers (Realtek High Definition Audio)";
++  phys->tone_hz = 440.0;
++
++  auto vbcable = std::make_shared<endpoint_spec_t>();
++  vbcable->id = L"{0.0.0.00000000}.{vb-cable-input}";
++  vbcable->friendly_name = L"CABLE Input (VB-Audio Virtual Cable)";
++  vbcable->tone_hz = 1200.0;
++
++  auto unplugged = std::make_shared<endpoint_spec_t>();
++  unplugged->id = L"{0.0.0.00000000}.{unplugged-sink}";
++  unplugged->friendly_name = L"Unplugged Virtual Sink";
++  unplugged->state.store(DEVICE_STATE_UNPLUGGED);
++
++  auto init_fail = std::make_shared<endpoint_spec_t>();
++  init_fail->id = L"{0.0.0.00000000}.{init-fail-sink}";
++  init_fail->friendly_name = L"Init Fail Sink";
++  init_fail->init_hr.store(AUDCLNT_E_UNSUPPORTED_FORMAT);
++
++  auto start_fail = std::make_shared<endpoint_spec_t>();
++  start_fail->id = L"{0.0.0.00000000}.{start-fail-sink}";
++  start_fail->friendly_name = L"Start Fail Sink";
++  start_fail->start_hr.store(E_FAIL);
++
++  synthetic_device_enumerator_t enumerator({phys, vbcable, unplugged, init_fail, start_fail});
++  spy_policy_config_t spy_policy;
++
++  config::audio.stream = true;
++  config::audio.external_audio = false;
++  config::audio.live_audio_source_switch = true;
++  config::audio.sink.clear();
++
++  audio::set_test_audio_control_factory([&enumerator, &spy_policy]() {
++    return platf::audio::tests::make_test_audio_control(&enumerator, &spy_policy);
++  });
++
++  auto session1 = make_test_stream_session(101, true, "MatePad", "uid-matepad", "192.168.137.101");
++  auto session2 = make_test_stream_session(102, true, "GT6", "uid-gt6", "192.168.137.102");
++  rtsp_stream::register_session_for_testing(session1);
++  rtsp_stream::register_session_for_testing(session2);
++
++  auto mail1 = std::make_shared<safe::mail_raw_t>();
++  auto mail2 = std::make_shared<safe::mail_raw_t>();
++  audio::config_t cfg1 {};
++  cfg1.packetDuration = 5;
++  cfg1.channels = 2;
++  cfg1.mask = 0x3;
++  cfg1.session_id = 101;
++  cfg1.flags[audio::config_t::HOST_AUDIO] = true;
++  cfg1.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
++  cfg1.flags[audio::config_t::LIVE_SOURCE_SWITCH] = true;
++  cfg1.initial_source = platf::audio_source_request_t {platf::audio_source_mode_e::physical_loopback, {}};
++
++  audio::config_t cfg2 = cfg1;
++  cfg2.session_id = 102;
++
++  std::jthread cap1([&]() {
++    audio::capture(mail1, cfg1, session1.get());
++  });
++  std::jthread cap2([&]() {
++    audio::capture(mail2, cfg2, session2.get());
++  });
++
++  auto stop_captures = util::fail_guard([&]() {
++    mail1->event<bool>(mail::shutdown)->raise(true);
++    audio::notify_session_stopping(101);
++    mail2->event<bool>(mail::shutdown)->raise(true);
++    audio::notify_session_stopping(102);
++    if (cap1.joinable()) {
++      cap1.join();
++    }
++    if (cap2.joinable()) {
++      cap2.join();
++    }
++  });
++
++  // Wait until both sessions are active and encoding frames
++  const auto wait_active = [](std::uint64_t sid) {
++    const auto deadline = std::chrono::steady_clock::now() + 3s;
++    while (std::chrono::steady_clock::now() < deadline) {
++      auto st = audio::get_session_audio_status(sid);
++      if (st.active && st.encoder_instance_id > 0 && st.frames_encoded >= 5) {
++        return st;
++      }
++      std::this_thread::sleep_for(10ms);
++    }
++    return audio::get_session_audio_status(sid);
++  };
++
++  const auto st1_initial = wait_active(101);
++  const auto st2_initial = wait_active(102);
++  ASSERT_TRUE(st1_initial.active);
++  ASSERT_TRUE(st2_initial.active);
++  const auto enc1_id = st1_initial.encoder_instance_id;
++
++  // 1) GET active session list & verify initial 440 Hz tone on session 101
++  {
++    auto resp = client->request("GET", "/api/session/audio-source", "", auth_headers());
++    ASSERT_NE(resp, nullptr);
++    ASSERT_TRUE(resp->status_code.starts_with("200")) << resp->status_code;
++    auto j = nlohmann::json::parse(resp->content.string());
++    EXPECT_TRUE(j["ok"].get<bool>());
++    EXPECT_EQ(j["sessions"].size(), 2U);
++  }
++  {
++    auto stats = measure_session_packets(session1.get(), 24);
++    EXPECT_EQ(stats.decode_errors, 0);
++    EXPECT_GE(stats.packet_count, 20);
++    EXPECT_NEAR(stats.est_hz, 440.0, 45.0);
++  }
++
++  // 2) Switch session 101 to follow (VB-CABLE) -> 200 OK, 1200 Hz, session 102 stays on physical_loopback
++  {
++    auto resp = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"json({"session_id":101,"mode":"follow","sink":"CABLE Input (VB-Audio Virtual Cable)"})json",
++      auth_headers(true)
++    );
++    ASSERT_NE(resp, nullptr);
++    ASSERT_TRUE(resp->status_code.starts_with("200")) << resp->status_code << " " << resp->content.string();
++    auto j = nlohmann::json::parse(resp->content.string());
++    EXPECT_TRUE(j["ok"].get<bool>());
++    EXPECT_EQ(j["mode"], "follow");
++    EXPECT_EQ(j["active_mode"], "explicit_sink");
++    EXPECT_EQ(j["active_sink"], "CABLE Input (VB-Audio Virtual Cable)");
++    EXPECT_EQ(j["switch_generation"].get<std::uint64_t>(), 1U);
++
++    auto stats1 = measure_session_packets(session1.get(), 28);
++    EXPECT_EQ(stats1.decode_errors, 0);
++    EXPECT_NEAR(stats1.est_hz, 1200.0, 90.0);
++
++    // Session 102 remains untouched on physical_loopback (generation 0)
++    const auto st2_after = audio::get_session_audio_status(102);
++    EXPECT_EQ(st2_after.active_mode, platf::audio_source_mode_e::physical_loopback);
++    EXPECT_EQ(st2_after.switch_generation, 0U);
++  }
++
++  // 3) Failing sink switches MUST return 422 AND preserve active VB-CABLE untouched (stop_count unchanged)
++  const int vbcable_stops_before_fail = vbcable->stop_count.load();
++  const std::vector<std::string> bad_sinks = {
++    "Nonexistent Audio Device",
++    "Unplugged Virtual Sink",
++    "Init Fail Sink",
++    "Start Fail Sink",
++  };
++  for (const auto &bad_sink : bad_sinks) {
++    SCOPED_TRACE(bad_sink);
++    nlohmann::json req_json {
++      {"session_id", 101},
++      {"mode", "follow"},
++      {"sink", bad_sink},
++    };
++    auto resp = client->request("POST", "/api/session/audio-source", req_json.dump(), auth_headers(true));
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("422")) << resp->status_code << " " << resp->content.string();
++    auto j = nlohmann::json::parse(resp->content.string());
++    EXPECT_FALSE(j["ok"].get<bool>());
++    EXPECT_EQ(j["mode"], "follow");
++    EXPECT_EQ(j["active_mode"], "explicit_sink");
++    EXPECT_EQ(j["active_sink"], "CABLE Input (VB-Audio Virtual Cable)");
++    EXPECT_EQ(j["switch_generation"].get<std::uint64_t>(), 1U);
++  }
++  EXPECT_EQ(vbcable->stop_count.load(), vbcable_stops_before_fail);
++  {
++    auto stats1 = measure_session_packets(session1.get(), 24);
++    EXPECT_EQ(stats1.decode_errors, 0);
++    EXPECT_NEAR(stats1.est_hz, 1200.0, 90.0);
++  }
++
++  // 4) Switch session 101 to host (silence) -> 200 OK, RMS near 0
++  {
++    auto resp = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"({"session_id":101,"mode":"host"})",
++      auth_headers(true)
++    );
++    ASSERT_NE(resp, nullptr);
++    ASSERT_TRUE(resp->status_code.starts_with("200")) << resp->status_code;
++    auto j = nlohmann::json::parse(resp->content.string());
++    EXPECT_TRUE(j["ok"].get<bool>());
++    EXPECT_EQ(j["mode"], "host");
++    EXPECT_EQ(j["active_mode"], "silence");
++    EXPECT_EQ(j["active_sink"], "");
++    EXPECT_EQ(j["switch_generation"].get<std::uint64_t>(), 2U);
++
++    auto stats1 = measure_session_packets(session1.get(), 24);
++    EXPECT_EQ(stats1.decode_errors, 0);
++    EXPECT_LT(stats1.rms, 0.01);
++  }
++
++  // 5) Dead-sink reinit recovery: switch to VB-CABLE, unplug + invalidate it mid-stream, then recover to both
++  {
++    auto resp_follow = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"json({"session_id":101,"mode":"follow","sink":"CABLE Input (VB-Audio Virtual Cable)"})json",
++      auth_headers(true)
++    );
++    ASSERT_NE(resp_follow, nullptr);
++    ASSERT_TRUE(resp_follow->status_code.starts_with("200")) << resp_follow->status_code;
++
++    vbcable->state.store(DEVICE_STATE_UNPLUGGED);
++    vbcable->invalidated.store(true);
++    std::this_thread::sleep_for(40ms);
++
++    const auto t0 = std::chrono::steady_clock::now();
++    auto resp_recover = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"({"session_id":101,"mode":"both"})",
++      auth_headers(true)
++    );
++    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++    ASSERT_NE(resp_recover, nullptr);
++    ASSERT_TRUE(resp_recover->status_code.starts_with("200")) << resp_recover->status_code << " " << resp_recover->content.string();
++    EXPECT_LT(elapsed_ms, 1000);
++
++    auto stats1 = measure_session_packets(session1.get(), 28);
++    EXPECT_EQ(stats1.decode_errors, 0);
++    EXPECT_NEAR(stats1.est_hz, 440.0, 45.0);
++  }
++
++  // 6) Verify single OpusMSEncoder served the entire lifetime and ZERO OS default mutations occurred
++  const auto st1_final = audio::get_session_audio_status(101);
++  EXPECT_EQ(st1_final.encoder_instance_id, enc1_id);
++  EXPECT_EQ(st1_final.switch_generation, 4U);
++  EXPECT_EQ(spy_policy.mutating_calls.load(), 0);
++
++  // 7) Stopping session via production stream::session::stop immediately blocks further API switches
++  stream::session::stop(*session1);
++  {
++    auto resp = client->request(
++      "POST",
++      "/api/session/audio-source",
++      R"({"session_id":101,"mode":"host"})",
++      auth_headers(true)
++    );
++    ASSERT_NE(resp, nullptr);
++    EXPECT_TRUE(resp->status_code.starts_with("404")) << resp->status_code;
++  }
++}
++#endif

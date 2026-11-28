@@ -2,8 +2,9 @@
 <resources>
     <string name="display_audio_output">Play audio on this device too</string>
     <string name="display_audio_reconnect">Reconnect the display to apply the change.</string>
-    <string name="display_pairing_rejected_title">Saved pairing was rejected</string>
-    <string name="display_pairing_rejected_message">Check this device’s pairing on the computer. If it was removed, touch and hold the computer here and select Pair.</string>
+    <string name="display_pairing_rejected_title">副屏连接</string>
+    <string name="display_pairing_rejected_message">这台电脑需要重新配对。确认后，请把本机显示的配对码输入电脑控制台。</string>
+    <string name="display_reconnect_action">连接</string>
     <string-array name="display_audio_output_names">
         <item>Off</item>
         <item>On</item>

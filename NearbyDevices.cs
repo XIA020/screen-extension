@@ -106,6 +106,14 @@ internal sealed class NearbyDevices
                 description.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0);
     }
 
+    private static bool HasPendingUsbAdapter()
+    {
+        return NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
+            adapter.NetworkInterfaceType == NetworkInterfaceType.Ethernet &&
+            new[] { "USB", "RNDIS", "Remote NDIS", "CDC NCM" }.Any(name =>
+                adapter.Description.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0));
+    }
+
     private static IEnumerable<IPAddress> UsbAddresses()
     {
         return NetworkInterface.GetAllNetworkInterfaces().Where(IsUsbAdapter)
@@ -136,10 +144,15 @@ internal sealed class NearbyDevices
             {
                 IPAddress wifi = IPAddress.IsLoopback(localAddress) ? ActiveHotspotAddress() : localAddress;
                 if (wifi != null) return ScanNetwork(wifi);
+                throw new InvalidOperationException("未检测到可用局域网或移动热点。请先连接 Wi-Fi 或开启移动热点，或使用 USB 共享网络。");
             }
             var addresses = UsbAddresses().Distinct().ToArray();
             if (addresses.Length == 0)
-                throw new InvalidOperationException("未检测到 USB 网络。请用数据线连接，并在安卓设备开启「USB 共享网络」。");
+            {
+                if (HasPendingUsbAdapter())
+                    throw new InvalidOperationException("USB 网络正在连接或尚未就绪，请稍候再试。若重新插拔过数据线，请在安卓系统设置中重新开启「USB 共享网络」。");
+                throw new InvalidOperationException("未检测到 USB 网络设备。请用数据线连接电脑并在安卓系统开启「USB 共享网络」（如 GT6 已实测；若设备如 MatePad 无该入口，请改用无线热点）。若刚重新插拔数据线，请在安卓端重新开启该开关。");
+            }
             var devices = new Dictionary<string, Device>();
             foreach (var address in addresses)
                 foreach (var device in ScanNetwork(address)) devices[device.id] = device;
@@ -230,17 +243,49 @@ internal sealed class NearbyDevices
         return true;
     }
 
-    public int Connect(Guid id, Func<int, bool> occupied, Func<int, bool> viewerAttached, Func<int, Guid> prepare)
+    public int PreferredSlot(Guid id)
+    {
+        lock (sync)
+        {
+            int slot;
+            return preferredSlots.TryGetValue(id, out slot) ? slot : 0;
+        }
+    }
+
+    internal static Device FromControlSession(string id, IPEndPoint local, IPEndPoint remote)
+    {
+        Guid identity;
+        if (!Guid.TryParseExact(id, "D", out identity) || identity == Guid.Empty || local == null || remote == null ||
+            local.AddressFamily != AddressFamily.InterNetwork || remote.AddressFamily != AddressFamily.InterNetwork ||
+            local.Address.Equals(IPAddress.Any) || remote.Address.Equals(IPAddress.Any) ||
+            local.Address.Equals(remote.Address)) return null;
+        return new Device { id = identity.ToString("D"), LocalAddress = local.Address, Address = remote.Address };
+    }
+
+    public void ReleaseConnection(int slot, Guid id)
+    {
+        lock (sync)
+        {
+            Reservation pending;
+            if (reservations.TryGetValue(slot, out pending) && pending.Id == id) reservations.Remove(slot);
+        }
+    }
+
+    public int Connect(Guid id, Func<int, bool> occupied, Func<int, bool> viewerAttached, Func<int, Guid> prepare,
+        int requiredSlot = 0, Device liveTarget = null, Action<string> log = null)
     {
         Device device;
         int slot;
         lock (sync)
         {
-            if (!found.TryGetValue(id, out device))
+            device = liveTarget;
+            if (device != null && (requiredSlot == 0 || device.id != id.ToString("D")))
+                throw new InvalidOperationException("当前控制连接与请求的设备不一致。");
+            if (device == null && !found.TryGetValue(id, out device))
                 throw new InvalidOperationException("请重新扫描后再连接。");
             int preferred;
             preferredSlots.TryGetValue(id, out preferred);
-            var order = preferred == 2 ? new[] { 2, 1 } : new[] { 1, 2 };
+            var order = requiredSlot != 0 ? new[] { requiredSlot } : preferred == 2 ? new[] { 2, 1 } : new[] { 1, 2 };
             slot = order.FirstOrDefault(candidate => {
                 Reservation pending;
                 bool reusable = !occupied(candidate) || candidate == preferred && !viewerAttached(candidate);
@@ -259,20 +304,17 @@ internal sealed class NearbyDevices
                 System.Threading.Thread.Sleep(200);
             if (occupied(slot)) throw new InvalidOperationException("上一次连接仍在断开，请稍后重试。");
             Guid hostId = prepare(slot);
-            lock (discovery) SendInvitation(device, slot, hostId);
+            lock (discovery) SendInvitation(device, slot, hostId, liveTarget != null, log);
             return slot;
         }
         catch
         {
-            lock (sync) {
-                Reservation pending;
-                if (reservations.TryGetValue(slot,out pending) && pending.Id == id) reservations.Remove(slot);
-            }
+            ReleaseConnection(slot, id);
             throw;
         }
     }
 
-    private static byte[] SignedInvitation(string invitation, string challenge)
+    private static byte[] SignedInvitation(string invitation, string challenge, bool requireSignature)
     {
         try
         {
@@ -287,11 +329,44 @@ internal sealed class NearbyDevices
                 return Encoding.UTF8.GetBytes(payload + "\n" + Convert.ToBase64String(signature));
             }
         }
-        catch (CryptographicException) { return Encoding.UTF8.GetBytes(invitation); }
+        catch (CryptographicException)
+        {
+            if (requireSignature) throw new InvalidOperationException("无法签名重连邀请，请从设备列表使用原配对连接。");
+            return Encoding.UTF8.GetBytes(invitation);
+        }
     }
 
-    private static void SendInvitation(Device device, int slot, Guid hostId)
+    internal static void LogReconnect(string stage)
     {
+        try
+        {
+            lock (reconnectLogLock)
+            {
+                var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TabletDisplay");
+                Directory.CreateDirectory(directory);
+                var path = Path.Combine(directory, "reconnect.log");
+                if (File.Exists(path) && new FileInfo(path).Length >= 128 * 1024)
+                    File.WriteAllText(path, "");
+                File.AppendAllText(path, DateTime.UtcNow.ToString("o") + " " + stage + Environment.NewLine);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static readonly object reconnectLogLock = new object();
+
+    private static void SendInvitation(Device device, int slot, Guid hostId, bool requireSignature, Action<string> log)
+    {
+        if (requireSignature && log != null) log("capture host ready; probing Android homepage, slot=" + slot);
+        bool localAvailable = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
+            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
+            .Any(entry => entry.Address.Equals(device.LocalAddress));
+        if (!localAvailable)
+            throw new InvalidOperationException("设备的原连接网络已断开或 IP 已变化，请重新插拔或重新开启共享网络后重新扫描。");
+
         // The Android listener starts again after each stream, losing prior scan challenges.
         Guid nonce = Guid.NewGuid();
         string probe = Protocol + "\nscan\n" + nonce.ToString("D");
@@ -302,21 +377,56 @@ internal sealed class NearbyDevices
         {
             udp.Connect(device.Address, Port);
             udp.Client.ReceiveTimeout = 650;
-            for (int attempt = 0; attempt < 6; attempt++)
+            var listenerWait = Stopwatch.StartNew();
+            int attempt = 0;
+            while (listenerWait.ElapsedMilliseconds < (requireSignature ? 9000 : 6000))
             {
                 string challenge;
                 if (!ProbeInvitationTarget(udp, probe, nonce, device, true, out challenge))
                 {
-                    if (attempt < 2 || !ProbeInvitationTarget(udp, probe, nonce, device, false, out challenge)) continue;
+                    if (requireSignature || attempt++ < 2 || !ProbeInvitationTarget(udp, probe, nonce, device, false, out challenge)) continue;
                     // The listener may have become ready only in time to answer the legacy probe.
                     // Check for a signed invitation again before treating it as an old client.
                     ProbeInvitationTarget(udp, probe, nonce, device, true, out challenge);
                 }
-                byte[] packet = challenge == null ? Encoding.UTF8.GetBytes(invitation) : SignedInvitation(invitation, challenge);
+                if (requireSignature && log != null) log("Android homepage replied to signed probe; sending invitation");
+                byte[] packet = challenge == null ? Encoding.UTF8.GetBytes(invitation) : SignedInvitation(invitation, challenge, requireSignature);
+                // Android consumes the nonce on first acceptance. Resend the same
+                // invitation to tolerate datagram loss without starting a second stream.
                 udp.Send(packet, packet.Length);
+                for (int copy = 0; copy < 2; copy++)
+                {
+                    System.Threading.Thread.Sleep(100);
+                    try { udp.Send(packet, packet.Length); }
+                    catch (SocketException) { break; }
+                }
+                if (requireSignature)
+                {
+                    var timer = Stopwatch.StartNew();
+                    udp.Client.ReceiveTimeout = 350;
+                    bool accepted = false;
+                    try
+                    {
+                        while (timer.ElapsedMilliseconds < 350)
+                        {
+                            udp.Client.ReceiveTimeout = Math.Max(1, 350 - (int)timer.ElapsedMilliseconds);
+                            var peer = new IPEndPoint(IPAddress.Any, 0);
+                            var reply = Encoding.UTF8.GetString(udp.Receive(ref peer));
+                            if (reply != Protocol + "\naccepted\n" + nonce.ToString("D")) continue;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    catch (SocketException) { }
+                    if (log != null) log(accepted ? "Android acknowledged signed UDP invitation" :
+                        "No Android UDP acknowledgement (optional on older clients)");
+                }
                 return;
             }
         }
+        if (requireSignature && log != null) log("Android homepage probe timed out");
+        if (requireSignature)
+            throw new InvalidOperationException("设备未在原网络地址返回重连验证，请回到安卓首页后从设备列表连接。");
         throw new InvalidOperationException("设备暂时无法接收连接。请让它停在「屏幕扩展」首页后重试。");
     }
 
@@ -350,7 +460,7 @@ internal sealed class NearbyDevices
         }
     }
 
-    public void OnConnected(int slot, string deviceId)
+    public void OnConnected(int slot, string deviceId, bool rememberSlot)
     {
         lock (sync)
         {
@@ -359,6 +469,7 @@ internal sealed class NearbyDevices
             if (!Guid.TryParseExact(deviceId, "D", out id) ||
                 !reservations.TryGetValue(slot, out pending) || pending.Id != id) return;
             reservations.Remove(slot);
+            if (!rememberSlot) return;
             int previous;
             if (preferredSlots.TryGetValue(id, out previous) && previous == slot) return;
             preferredSlots[id] = slot;

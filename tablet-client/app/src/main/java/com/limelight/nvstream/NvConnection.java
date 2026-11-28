@@ -307,6 +307,11 @@ public class NvConnection {
             }
         }
         
+        if (context.serverAddress.port == 49989) {
+            int runningApp = h.getCurrentGame(serverInfo);
+            LimeLog.info("Display stream: " + (runningApp == 0 ? "launch Desktop" :
+                    runningApp == app.getAppId() ? "resume Desktop" : "replace previous app"));
+        }
         // If there's a game running, resume it
         if (h.getCurrentGame(serverInfo) != 0) {
             try {
@@ -388,6 +393,8 @@ public class NvConnection {
 
                 String appName = context.streamConfig.getApp().getAppName();
 
+                boolean dedicatedPort = context.serverAddress.port == 49989;
+                if (dedicatedPort) LimeLog.info("Display stream: validating session over TLS");
                 context.connListener.stageStarting(appName);
 
                 try {
@@ -397,12 +404,14 @@ public class NvConnection {
                     }
                     context.connListener.stageComplete(appName);
                 } catch (HostHttpResponseException e) {
-                    e.printStackTrace();
+                    if (dedicatedPort) LimeLog.warning("Display stream: HTTP status " + e.getErrorCode());
+                    else e.printStackTrace();
                     context.connListener.displayMessage(e.getMessage());
                     context.connListener.stageFailed(appName, 0, e.getErrorCode());
                     return;
                 } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
+                    if (dedicatedPort) LimeLog.warning("Display stream: " + e.getClass().getSimpleName());
+                    else e.printStackTrace();
                     context.connListener.displayMessage(e.getMessage());
                     context.connListener.stageFailed(appName, MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989, 0);
                     return;
@@ -424,6 +433,7 @@ public class NvConnection {
                 // Moonlight-core is not thread-safe with respect to connection start and stop, so
                 // we must not invoke that functionality in parallel.
                 synchronized (MoonBridge.class) {
+                    if (dedicatedPort) LimeLog.info("Display stream: starting native RTSP/media negotiation");
                     MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
                     int ret = MoonBridge.startConnection(context.serverAddress.address,
                             context.serverAppVersion, context.serverGfeVersion, context.rtspSessionUrl,
@@ -438,6 +448,7 @@ public class NvConnection {
                             context.videoCapabilities,
                             context.streamConfig.getColorSpace(),
                             context.streamConfig.getColorRange());
+                    if (dedicatedPort) LimeLog.info("Display stream: native startup result " + ret);
                     if (ret != 0) {
                         // LiStartConnection() failed, so the caller is not expected
                         // to stop the connection themselves. We need to release their

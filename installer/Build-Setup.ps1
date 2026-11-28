@@ -2,7 +2,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [string]$Destination
+    [string]$Destination,
+    [Parameter(Mandatory)]
+    [string]$LiveHostRuntime,
+    [string]$Cache
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -14,20 +17,26 @@ $null = New-Item -ItemType Directory -Path $workspace
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $iconArgument = '/win32icon:' + (Join-Path $root 'ScreenExtension.ico')
 try {
-    & (Join-Path $PSScriptRoot 'Stage-Dependencies.ps1') -Destination $payload
+    $stageArgs = @{ Destination = $payload; LiveHostRuntime = $LiveHostRuntime }
+    if ($Cache) { $stageArgs['Cache'] = $Cache }
+    & (Join-Path $PSScriptRoot 'Stage-Dependencies.ps1') @stageArgs
     $app = Join-Path $payload 'app'
-    $null = New-Item -ItemType Directory -Path $app
+    $null = New-Item -ItemType Directory -Path $app -Force
     foreach ($name in 'launch.ps1','launch.cmd','MonitorProbe.cs','ControlPanel.html','Start-SecondDisplay.ps1','DisplayPaths.cs','ScreenArrangement.cs') {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $app
     }
-    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
-    $panelSources = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs' |
+    $panelSources = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
+    $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
     $panelArgs = '/nologo','/target:winexe','/platform:x64',$iconArgument,"/out:$app\CameraPreview.exe",
         '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll'
     & $compiler @panelArgs @panelSources
     if ($LASTEXITCODE) { throw 'Control panel build failed（控制面板编译失败）。' }
+
+    & $compiler /nologo /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
+    if ($LASTEXITCODE) { throw 'Virtual adapter task helper build failed' }
 
     $cameraProject = Join-Path $root 'virtual-camera\Host\TabletCameraHost.csproj'
     & dotnet build $cameraProject --configuration Release --nologo

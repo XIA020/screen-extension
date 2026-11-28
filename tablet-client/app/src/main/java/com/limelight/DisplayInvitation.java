@@ -25,6 +25,8 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.spec.RSAPublicKeySpec;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 
 
@@ -44,6 +46,19 @@ final class DisplayInvitation {
     private AlertDialog dialog;
     private String lastInvitation;
 
+    private static final class Challenge {
+        final InetAddress host;
+        final int port;
+        final String proof;
+        final long created = SystemClock.elapsedRealtime();
+
+        Challenge(InetAddress host, int port, boolean signed) {
+            this.host = host;
+            this.port = port;
+            this.proof = signed ? UUID.randomUUID().toString() : null;
+        }
+    }
+
     DisplayInvitation(PcView activity,
                       BinderProvider binderSupplier) {
         this.activity = activity;
@@ -54,8 +69,10 @@ final class DisplayInvitation {
         try {
             DatagramSocket listener = new DatagramSocket(PORT);
             socket = listener;
+            LimeLog.info("Display invitation: listener ready");
             new Thread(() -> receive(listener), "display-invitations").start();
         } catch (IOException e) {
+            LimeLog.warning("Display invitation: listener bind failed");
             toast("无法监听副屏邀请");
         }
     }
@@ -72,11 +89,7 @@ final class DisplayInvitation {
 
     private void receive(DatagramSocket listener) {
         byte[] buffer = new byte[1200];
-        String seenNonce = null;
-        InetAddress seenHost = null;
-        int seenPort = 0;
-        String challenge = null;
-        long seenAt = 0;
+        Map<String, Challenge> challenges = new LinkedHashMap<>();
         while (!listener.isClosed()) {
             DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
             try {
@@ -92,32 +105,52 @@ final class DisplayInvitation {
             }
             else if ((message.length == 3 || message.length == 4 && "proof".equals(message[3]))
                     && DISCOVERY.equals(message[0]) && "scan".equals(message[1]) && validId(message[2])) {
-                seenNonce = message[2];
-                seenHost = packet.getAddress();
-                seenPort = packet.getPort();
-                seenAt = SystemClock.elapsedRealtime();
-                challenge = message.length == 4 ? UUID.randomUUID().toString() : null;
-                String reply = DISCOVERY + "\nfound\n" + seenNonce + "\n" +
-                        DisplayDeviceIdentity.id(activity) + "\n" + DisplayDeviceIdentity.name(activity) +
-                        (challenge == null ? "" : "\n" + challenge);
-                byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
-                try {
-                    listener.send(new DatagramPacket(bytes, bytes.length, seenHost, packet.getPort()));
-                } catch (IOException ignored) {
+                if (binderSupplier.get() == null) continue;
+                String nonce = message[2];
+                boolean signed = message.length == 4;
+                Challenge pending = challenges.get(nonce);
+                if (pending == null || !packet.getAddress().equals(pending.host) || packet.getPort() != pending.port ||
+                        SystemClock.elapsedRealtime() - pending.created > DISCOVERY_TTL_MS ||
+                        signed != (pending.proof != null)) {
+                    pending = new Challenge(packet.getAddress(), packet.getPort(), signed);
+                    if (challenges.size() >= 32) challenges.remove(challenges.keySet().iterator().next());
+                    challenges.put(nonce, pending);
                 }
+                String reply = DISCOVERY + "\nfound\n" + nonce + "\n" +
+                        DisplayDeviceIdentity.id(activity) + "\n" + DisplayDeviceIdentity.name(activity) +
+                        (pending.proof == null ? "" : "\n" + pending.proof);
+                sendReply(listener, pending, reply);
             }
-            else if ((message.length == 6 || message.length == 10) && DISCOVERY.equals(message[0]) && "connect".equals(message[1])
-                    && message[2].equals(seenNonce) && packet.getAddress().equals(seenHost) && packet.getPort() == seenPort
-                    && SystemClock.elapsedRealtime() - seenAt <= DISCOVERY_TTL_MS
-                    && message[3].equals(DisplayDeviceIdentity.id(activity)) && validId(message[4])) {
+            else if ((message.length == 6 || message.length == 10) && DISCOVERY.equals(message[0]) &&
+                    "connect".equals(message[1]) && message[3].equals(DisplayDeviceIdentity.id(activity)) &&
+                    validId(message[4])) {
+                Challenge pending = challenges.get(message[2]);
+                if (pending == null || !packet.getAddress().equals(pending.host) || packet.getPort() != pending.port ||
+                        SystemClock.elapsedRealtime() - pending.created > DISCOVERY_TTL_MS) continue;
                 if (!"47989".equals(message[5]) && !"49989".equals(message[5])) continue;
-                if (message.length == 10 && (!message[6].equals(challenge) || !verifyInvitation(message))) continue;
+                if (message.length == 10 &&
+                        (!message[6].equals(pending.proof) || !verifyInvitation(message))) {
+                    LimeLog.warning("Display invitation: signature or challenge rejected");
+                    continue;
+                }
                 String key = message.length == 10 ? message[7] + ":" + message[8] : null;
-                seenNonce = null;
+                challenges.remove(message[2]);
                 int hostPort = Integer.parseInt(message[5]);
-                InetAddress source = packet.getAddress();
+                LimeLog.info("Display invitation: accepted UDP packet, HTTP port " + hostPort +
+                        ", signed=" + (key != null));
+                if (key != null) sendReply(listener, pending, DISCOVERY + "\naccepted\n" + message[2]);
+                InetAddress source = pending.host;
                 main.post(() -> showDiscoveryConnection(listener, source, message[4], hostPort, message[2], key));
             }
+        }
+    }
+
+    private static void sendReply(DatagramSocket listener, Challenge challenge, String reply) {
+        byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
+        try {
+            listener.send(new DatagramPacket(bytes, bytes.length, challenge.host, challenge.port));
+        } catch (IOException ignored) {
+            LimeLog.warning("Display invitation: UDP reply failed");
         }
     }
 
@@ -164,15 +197,20 @@ final class DisplayInvitation {
     private void showDiscoveryConnection(DatagramSocket listener, InetAddress source, String hostId,
                                          int hostPort, String invitation, String key) {
         ComputerManagerService.ComputerManagerBinder binder = binderSupplier.get();
-        if (socket != listener || binder == null || dialog != null || invitation.equals(lastInvitation)) return;
+        if (socket != listener || binder == null || dialog != null || invitation.equals(lastInvitation)) {
+            LimeLog.info("Display invitation: UI unavailable or busy");
+            return;
+        }
         lastInvitation = invitation;
         ComputerDetails computer = binder.getComputer(hostId);
         String id = trustId(computer);
         if (key != null && id != null && key.equals(activity.getSharedPreferences("display_invitation", 0)
                 .getString(id, null))) {
-            activity.reconnectDiscoveredHost(computer, source.getHostAddress(), hostPort);
+            LimeLog.info("Display invitation: remembered signer, using saved pairing");
+            activity.reconnectDiscoveredHost(computer, source.getHostAddress(), hostPort, key);
             return;
         }
+        LimeLog.info("Display invitation: awaiting user confirmation, saved pairing=" + (id != null));
         dialog = new AlertDialog.Builder(activity)
                 .setTitle("副屏连接")
                 .setMessage("允许附近的电脑连接这台设备作为副屏？")

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Diagnostics;
@@ -22,7 +22,13 @@ internal sealed class ControlPanel : IDisposable
     private readonly HttpListener server = new HttpListener();
     private readonly CameraPreview owner;
     private readonly NearbyDevices nearby = new NearbyDevices();
-    private readonly string token = Guid.NewGuid().ToString("N");
+    private readonly string token = LoadPanelKey();
+    private readonly object panelPageLock = new object();
+    private readonly Stopwatch panelAge = Stopwatch.StartNew();
+    private string panelPage, panelNavigation;
+    private long panelPageUntil, panelLaunchUntil;
+    private bool panelOpenQueued;
+    private volatile string reconnectStage;
     private readonly NotifyIcon tray;
     private readonly Icon trayIcon;
     private string existingSunshineAuthorization;
@@ -35,12 +41,25 @@ internal sealed class ControlPanel : IDisposable
     private readonly object captureLock = new object();
     private readonly CaptureRecovery[] recoveries = { new CaptureRecovery(), new CaptureRecovery() };
     private readonly string primaryLog;
+    private readonly string primaryConfigPath;
+    private readonly int primaryBasePort = 47989;
     private string primaryTarget;
     private long lastPage;
+    private readonly AudioFollowDisplay audioFollow = new AudioFollowDisplay();
+    private readonly ILiveAudioHostClient liveAudioClient = new LiveAudioHostClient();
+    private readonly LiveSlotAudioState[] liveSlotStates = new LiveSlotAudioState[2];
+    private readonly object connectLifecycle = new object();
+    private readonly Dictionary<string, bool> pendingAudioRestore = new Dictionary<string, bool>();
+    private bool audioTransition;
+    private readonly Dictionary<string, int> ordinaryRecoverySlots = new Dictionary<string, int>();
+    private volatile bool closing;
+    private readonly string identityCancelName = @"Local\TabletDisplay-IdentityCancel-" + Guid.NewGuid().ToString("N");
+    private readonly EventWaitHandle identityCancellation;
     private const string Origin = "http://127.0.0.1:47998";
     private static readonly string SecondaryRuntimeDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TabletDisplay", "second-display");
+    private static readonly string AudioCaptureData = Path.Combine(SecondaryRuntimeDirectory, "audio-capture");
     private static readonly string DeviceNamesPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TabletDisplay", "device-names.json");
@@ -48,9 +67,21 @@ internal sealed class ControlPanel : IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TabletDisplay", "primary-target");
 
+    private readonly System.Windows.Forms.Timer audioWindowTimer;
+    private readonly WindowEventCallback windowEvent;
+    private readonly IntPtr moveHook, locationHook;
+    private delegate void WindowEventCallback(IntPtr hook, uint kind, IntPtr window, int objectId,
+        int childId, uint thread, uint time);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WindowEventCallback callback,
+        uint process, uint thread, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+
     public ControlPanel(CameraPreview owner)
     {
         this.owner = owner;
+        identityCancellation = new EventWaitHandle(false, EventResetMode.ManualReset, identityCancelName);
         if (IsManagedDisplay())
         {
             var profile = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(
@@ -59,9 +90,44 @@ internal sealed class ControlPanel : IDisposable
                 primaryTarget = File.ReadAllText(PrimaryTargetPath);
             string config;
             if (profile.TryGetValue("sunshineConfig", out config))
+            {
+                primaryConfigPath = config;
                 primaryLog = Path.Combine(Path.GetDirectoryName(config), "sunshine.log");
+            }
+            string explicitLog;
+            if (profile.TryGetValue("sunshineLog", out explicitLog) && !string.IsNullOrWhiteSpace(explicitLog))
+                primaryLog = explicitLog;
         }
-        else primaryLog = @"D:\APP\chuanliu\Sunshine2\config\sunshine.log";
+        else
+        {
+            primaryConfigPath = @"D:\APP\chuanliu\Sunshine2\config\sunshine.conf";
+            primaryLog = @"D:\APP\chuanliu\Sunshine2\config\sunshine.log";
+            string existingProfilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "existing-sunshine.json");
+            if (File.Exists(existingProfilePath))
+            {
+                try
+                {
+                    var existingProfile = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(
+                        File.ReadAllText(existingProfilePath));
+                    string cfg, explicitLog;
+                    if (existingProfile != null && existingProfile.TryGetValue("sunshineConfig", out cfg) &&
+                        !string.IsNullOrWhiteSpace(cfg))
+                    {
+                        primaryConfigPath = cfg;
+                        primaryLog = Path.Combine(Path.GetDirectoryName(cfg), "sunshine.log");
+                    }
+                    if (existingProfile != null && existingProfile.TryGetValue("sunshineLog", out explicitLog) &&
+                        !string.IsNullOrWhiteSpace(explicitLog))
+                    {
+                        primaryLog = explicitLog;
+                    }
+                }
+                catch (IOException) { }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+            }
+        }
+        primaryBasePort = ReadConfiguredBasePort(primaryConfigPath, 47989);
         server.Prefixes.Add(Origin + "/");
         server.Start();
         var menu = new ContextMenuStrip();
@@ -79,13 +145,142 @@ internal sealed class ControlPanel : IDisposable
                 owner.StopCameras();
         };
         lease.Start();
-        displayTimer = new System.Threading.Timer(CheckIdleDisplays, null, 2000, 2000);
+        displayTimer = new System.Threading.Timer(CheckIdleDisplays, null, 1000, 1000);
+        audioWindowTimer = new System.Windows.Forms.Timer { Interval = 180 };
+        audioWindowTimer.Tick += (sender, args) => {
+            audioWindowTimer.Stop();
+            if (!Monitor.TryEnter(displayLifecycle)) return;
+            try { if (!closing && audioFollow.Enabled) UpdateAudioFollow(ReadSecondaryDisplay()); }
+            finally { Monitor.Exit(displayLifecycle); }
+        };
+        windowEvent = (hook, kind, window, objectId, childId, thread, timestamp) => {
+            if (window != IntPtr.Zero && objectId == 0 && childId == 0 && !audioWindowTimer.Enabled)
+                audioWindowTimer.Start();
+        };
+        moveHook = SetWinEventHook(0x000b, 0x000b, IntPtr.Zero, windowEvent, 0, 0, 2);
+        locationHook = SetWinEventHook(0x800b, 0x800b, IntPtr.Zero, windowEvent, 0, 0, 2);
         new Thread(Listen) { IsBackground = true }.Start();
+        ThreadPool.QueueUserWorkItem(_ => MaintainCaptureIdentity("-RecoverPrimaryIdentity"));
+    }
+
+    private static string LoadPanelKey()
+    {
+        using (var process = Process.GetCurrentProcess())
+        {
+            string directory = Path.GetDirectoryName(PrimaryTargetPath);
+            string path = Path.Combine(directory, "panel-key-" + process.SessionId);
+            byte[] scope = Encoding.ASCII.GetBytes("TabletDisplay browser console");
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var saved = ProtectedData.Unprotect(File.ReadAllBytes(path), scope, DataProtectionScope.CurrentUser);
+                    if (saved.Length == 16) return new Guid(saved).ToString("N");
+                }
+            }
+            catch (CryptographicException) { }
+            catch (IOException) { }
+            var key = Guid.NewGuid();
+            Directory.CreateDirectory(directory);
+            File.WriteAllBytes(path, ProtectedData.Protect(key.ToByteArray(), scope, DataProtectionScope.CurrentUser));
+            return key.ToString("N");
+        }
     }
 
     internal void Open(string fragment = "")
     {
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(PageUrl + fragment) { UseShellExecute = true });
+        lock (panelPageLock)
+        {
+            if (fragment == "#devices" || fragment == "#paired-devices")
+                panelNavigation = fragment;
+            long now = panelAge.ElapsedMilliseconds;
+            if (panelPageUntil > now || panelLaunchUntil > now || panelOpenQueued) return;
+            panelOpenQueued = true;
+        }
+        ThreadPool.QueueUserWorkItem(_ => {
+            // Give an open page time to reconnect after the controller restarts.
+            int grace = (int)Math.Max(0, 4000 - panelAge.ElapsedMilliseconds);
+            if (grace > 0) Thread.Sleep(grace);
+            string destination;
+            lock (panelPageLock)
+            {
+                panelOpenQueued = false;
+                long now = panelAge.ElapsedMilliseconds;
+                if (closing || panelPageUntil > now || panelLaunchUntil > now) return;
+                panelLaunchUntil = now + 12000;
+                destination = PageUrl + panelNavigation;
+                panelNavigation = null;
+            }
+            try { Process.Start(new ProcessStartInfo(destination) { UseShellExecute = true }); }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                lock (panelPageLock) panelLaunchUntil = 0;
+            }
+        });
+    }
+
+    private void WatchPanelPage(string page, HttpListenerResponse response)
+    {
+        Guid pageId;
+        if (!Guid.TryParseExact(page, "D", out pageId))
+        {
+            response.StatusCode = 400;
+            return;
+        }
+        lock (panelPageLock)
+        {
+            if (panelPageUntil > panelAge.ElapsedMilliseconds)
+            {
+                // A duplicate page can take over after the current page closes.
+                response.SendChunked = true;
+                response.ContentType = "text/event-stream";
+                byte[] duplicate = Encoding.UTF8.GetBytes("retry: 2000\n: waiting\n\n");
+                response.OutputStream.Write(duplicate, 0, duplicate.Length);
+                return;
+            }
+            panelPage = page;
+            panelPageUntil = panelAge.ElapsedMilliseconds + 5000;
+            panelLaunchUntil = 0;
+        }
+        response.ContentType = "text/event-stream";
+        response.SendChunked = true;
+        try
+        {
+            while (!closing)
+            {
+                string navigation;
+                lock (panelPageLock)
+                {
+                    if (panelPage != page) return;
+                    navigation = panelNavigation;
+                    panelNavigation = null;
+                    panelPageUntil = panelAge.ElapsedMilliseconds + 5000;
+                }
+                try
+                {
+                    byte[] update = Encoding.UTF8.GetBytes("retry: 400\ndata: " + (navigation ?? "") + "\n\n");
+                    response.OutputStream.Write(update, 0, update.Length);
+                    response.OutputStream.Flush();
+                }
+                catch (HttpListenerException)
+                {
+                    lock (panelPageLock) if (panelNavigation == null) panelNavigation = navigation;
+                    return;
+                }
+                Thread.Sleep(500);
+            }
+        }
+        finally { ReleasePanelPage(page); }
+    }
+
+    private void ReleasePanelPage(string page)
+    {
+        lock (panelPageLock)
+        {
+            if (page == null || panelPage != page) return;
+            panelPage = null;
+            panelPageUntil = 0;
+        }
     }
 
     public string PageUrl { get { return Origin + "/?key=" + token; } }
@@ -101,9 +296,10 @@ internal sealed class ControlPanel : IDisposable
 
             string route = context.Request.Url.AbsolutePath;
             bool isPairingRequest = route == "/pair" || route == "/paired-devices";
-            if (isPairingRequest || context.Request.HttpMethod == "POST" &&
+            bool isPageWatch = route == "/panel-page" && context.Request.HttpMethod == "GET";
+            if (isPairingRequest || isPageWatch || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
-                 route == "/devices/scan" || route == "/devices/connect"))
+                 route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
                 ThreadPool.QueueUserWorkItem(ignored => Respond(context));
                 continue;
@@ -146,6 +342,9 @@ internal sealed class ControlPanel : IDisposable
                 case "/":
                     Reply(response, File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(typeof(ControlPanel).Assembly.Location), "ControlPanel.html")), "text/html; charset=utf-8");
                     return;
+                case "/panel-page":
+                    WatchPanelPage(request.QueryString["page"], response);
+                    return;
                 case "/state":
                     Interlocked.Exchange(ref lastPage, System.Diagnostics.Stopwatch.GetTimestamp());
                     string secondaryDisplay = ReadSecondaryDisplay();
@@ -155,14 +354,18 @@ internal sealed class ControlPanel : IDisposable
                     var second = ScreenArrangement.Read(display, out refreshRate);
                     var primaryDevice = owner.GetDeviceState(1);
                     var secondaryDevice = owner.GetDeviceState(2);
-                    if (primaryDevice.Available) nearby.OnConnected(1, primaryDevice.Id);
-                    if (secondaryDevice.Available) nearby.OnConnected(2, secondaryDevice.Id);
+                    if (primaryDevice.Available) nearby.OnConnected(1, primaryDevice.Id, true);
+                    if (secondaryDevice.Available) nearby.OnConnected(2, secondaryDevice.Id, ReadAudioBinding() == null);
                     var state = DeviceProperties(primaryDevice);
                     var state2 = DeviceProperties(secondaryDevice);
                     state["displayMode"] = ReadDisplayMode(1, primaryDevice, display, secondaryDisplay, main);
                     state2["displayMode"] = ReadDisplayMode(2, secondaryDevice, secondaryDisplay, secondaryDisplay, main);
                     state["secondary"] = state2;
                     state["address"] = owner.LocalAddress;
+                    state["startupPending"] = owner.StartupPending;
+                    state["startupFailed"] = owner.StartupFailed;
+                    state["startupMessage"] = owner.StartupMessage;
+                    state["reconnectStage"] = reconnectStage;
                     state["refreshRate"] = refreshRate;
                     state["main"] = Rect(main);
                     state["extended"] = Rect(second);
@@ -170,6 +373,17 @@ internal sealed class ControlPanel : IDisposable
                     state["canRepositionIdleDisplays"] = true;
                     state["layout"] = ReadDesktopLayout(display, secondaryDisplay, primaryDevice.Name, secondaryDevice.Name);
                     Reply(response, new JavaScriptSerializer().Serialize(state));
+                    return;
+                case "/audio-mode":
+                    // A preflight may hold the lock while an external process is starting.
+                    // Leave the existing UI state in place and keep /state polling responsive.
+                    if (!Monitor.TryEnter(displayLifecycle))
+                    {
+                        response.StatusCode = 503;
+                        return;
+                    }
+                    Monitor.Exit(displayLifecycle);
+                    Reply(response, new JavaScriptSerializer().Serialize(DescribeAudioMode()));
                     return;
                 case "/frame":
                     byte[] frame = owner.GetFrame(slot);
@@ -194,6 +408,10 @@ internal sealed class ControlPanel : IDisposable
         {
             switch (route)
             {
+                case "/panel-page":
+                    ReleasePanelPage(request.QueryString["page"]);
+                    response.StatusCode = 204;
+                    return;
                 case "/devices/scan":
                     ReplyDeviceAction(response, () => new { devices = nearby.Scan(IPAddress.Parse(owner.LocalAddress),
                         request.QueryString["transport"] == "usb") });
@@ -206,14 +424,36 @@ internal sealed class ControlPanel : IDisposable
                         return;
                     }
                     ReplyDeviceAction(response, () => new {
-                        slot = nearby.Connect(discoveredId, IsSlotOccupied, HasControlViewer, PrepareSlot)
+                        slot = ConnectDevice(discoveredId)
                     });
                     return;
+                case "/audio-mode":
+                    string mode = request.QueryString["mode"];
+                    string audioDevice = request.QueryString["id"];
+                    if (mode != "both" && mode != "host" && mode != "follow")
+                    {
+                        response.StatusCode = 400;
+                        return;
+                    }
+                    ReplyDeviceAction(response, () => ChangeAudioMode(slot, audioDevice, mode));
+                    return;
                 case "/invite":
-                    LaunchInvitation(response);
+                    lock (displayLifecycle)
+                    {
+                        if ((audioFollow.Enabled && !audioFollow.IsLiveSwitch) || ReadAudioBinding() != null)
+                            ReplyDeviceAction(response, () => { throw new InvalidOperationException(
+                                "请从设备列表连接。声音跟随一次只支持一台副屏。"); });
+                        else LaunchInvitation(response);
+                    }
                     return;
                 case "/second-display":
-                    RunDisplayScript(response, "Start-SecondDisplay.ps1", "");
+                    lock (displayLifecycle)
+                    {
+                        if ((audioFollow.Enabled && !audioFollow.IsLiveSwitch) || IsPrimaryTargetBorrowed())
+                            ReplyDeviceAction(response, () => { throw new InvalidOperationException(
+                                "请从设备列表连接，由控制台检查专用端点。"); });
+                        else RunDisplayScript(response, "Start-SecondDisplay.ps1", "");
+                    }
                     return;
                 case "/second-display/stop":
                     RunDisplayScript(response, "Start-SecondDisplay.ps1", "-Stop");
@@ -350,11 +590,25 @@ internal sealed class ControlPanel : IDisposable
     {
         public string target { get; set; }
         public int processId { get; set; }
+        public long started { get; set; }
+        public string audioEndpoint { get; set; }
+        public bool primaryIdentity { get; set; }
+        public string identityToken { get; set; }
+        public bool borrowedPrimaryTarget { get; set; }
         public string display { get; set; }
         public string displayId { get; set; }
     }
 
-    private static string ReadSecondaryDisplay()
+    private sealed class BorrowedDisplaySnapshot
+    {
+        public string Target;
+        public string Display;
+        public Rectangle Bounds;
+        public int RefreshRate;
+        public DisplayPaths.DesktopLayout Layout;
+    }
+
+    private static SecondaryRuntime ReadSecondaryRuntime()
     {
         try
         {
@@ -364,6 +618,26 @@ internal sealed class ControlPanel : IDisposable
             Guid captureId;
             if (runtime == null || runtime.processId <= 0 || string.IsNullOrWhiteSpace(runtime.display) ||
                 !Guid.TryParse(runtime.displayId, out captureId)) return null;
+            return runtime;
+        }
+        catch (IOException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    private static bool IsPrimaryTargetBorrowed()
+    {
+        var runtime = ReadSecondaryRuntime();
+        return runtime != null && runtime.borrowedPrimaryTarget;
+    }
+
+    private static string ReadSecondaryDisplay()
+    {
+        try
+        {
+            string path = Path.Combine(SecondaryRuntimeDirectory, "runtime.json");
+            var runtime = ReadSecondaryRuntime();
+            if (runtime == null) return null;
             if (!string.IsNullOrEmpty(runtime.target))
                 return TabletDisplay.DisplayPaths.ActiveVirtualDisplay(runtime.target);
             using (var process = Process.GetProcessById(runtime.processId))
@@ -385,7 +659,11 @@ internal sealed class ControlPanel : IDisposable
     private string ReadPrimaryDisplay(string secondaryDisplay)
     {
         if (primaryTarget != null)
-            return TabletDisplay.DisplayPaths.ActiveVirtualDisplay(primaryTarget);
+        {
+            string primary = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(primaryTarget);
+            return secondaryDisplay != null && string.Equals(primary, secondaryDisplay, StringComparison.OrdinalIgnoreCase)
+                ? null : primary;
+        }
         string display = ScreenArrangement.FindExtendedDisplay();
         if (secondaryDisplay == null || !string.Equals(display, secondaryDisplay, StringComparison.OrdinalIgnoreCase))
             return display;
@@ -406,7 +684,8 @@ internal sealed class ControlPanel : IDisposable
         if (now - captureChecked[index] < TimeSpan.FromSeconds(1)) return lastCapture[index];
         captureChecked[index] = now;
         lastCapture[index] = Rectangle.Empty;
-        string log = slot == 1 ? primaryLog : Path.Combine(SecondaryRuntimeDirectory, "sunshine.log");
+        string log = slot == 1 ? primaryLog : Path.Combine(
+            ReadAudioBinding() == null ? SecondaryRuntimeDirectory : AudioCaptureData, "sunshine.log");
         if (string.IsNullOrEmpty(log)) return Rectangle.Empty;
         try
         {
@@ -442,8 +721,10 @@ internal sealed class ControlPanel : IDisposable
         if (!extended)
         {
             bool mtt = slot == 2 || IsManagedDisplay();
-            string excluded = slot == 1 ? DisplayPaths.VirtualTarget(second, true) : primaryTarget;
-            if (DisplayPaths.HasClonedVirtualOutput(mtt, slot == 1 ? primaryTarget : null, excluded)) return "duplicate";
+            bool borrowedPrimary = slot == 2 && IsPrimaryTargetBorrowed();
+            string required = slot == 1 || borrowedPrimary ? primaryTarget : null;
+            string excluded = slot == 1 ? DisplayPaths.VirtualTarget(second, true) : borrowedPrimary ? null : primaryTarget;
+            if (DisplayPaths.HasClonedVirtualOutput(mtt, required, excluded)) return "duplicate";
         }
         if (!capture.IsEmpty && capture == main) return "primary";
         if (extended && (capture.IsEmpty || capture == independent)) return "extended";
@@ -501,10 +782,10 @@ internal sealed class ControlPanel : IDisposable
         catch (NetworkInformationException) { return true; }
     }
 
-    private static XmlElement ReadHostInfo(int slot)
+    private XmlElement ReadHostInfo(int slot)
     {
         var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" +
-            (slot == 1 ? "47989" : "49989") + "/serverinfo");
+            (slot == 1 ? primaryBasePort.ToString(CultureInfo.InvariantCulture) : "49989") + "/serverinfo");
         request.Proxy = null;
         request.Timeout = request.ReadWriteTimeout = 600;
         try
@@ -544,24 +825,430 @@ internal sealed class ControlPanel : IDisposable
         return File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "managed.json"));
     }
 
+    private static string ReadAudioBinding()
+    {
+        bool primaryIdentity, borrowedPrimary;
+        string boundTarget, identityToken;
+        return ReadAudioBinding(out primaryIdentity, out borrowedPrimary, out boundTarget, out identityToken);
+    }
+
+    private static string ReadAudioBinding(out bool primaryIdentity)
+    {
+        bool borrowedPrimary;
+        string boundTarget, identityToken;
+        return ReadAudioBinding(out primaryIdentity, out borrowedPrimary, out boundTarget, out identityToken);
+    }
+
+    private static string ReadAudioBinding(out bool primaryIdentity, out bool borrowedPrimary,
+        out string boundTarget, out string identityToken)
+    {
+        primaryIdentity = false;
+        borrowedPrimary = false;
+        boundTarget = null;
+        identityToken = null;
+        try
+        {
+            var runtime = ReadSecondaryRuntime();
+            if (runtime == null || !AudioFollowDisplay.ValidEndpoint(runtime.audioEndpoint)) return null;
+            using (var process = Process.GetProcessById(runtime.processId))
+            {
+                if (process.StartTime.ToUniversalTime().Ticks != runtime.started ||
+                    (!string.Equals(process.MainModule.FileName, AudioFollowDisplay.LiveHostPath, StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(process.MainModule.FileName, AudioFollowDisplay.LegacyHostPath, StringComparison.OrdinalIgnoreCase)))
+                    return null;
+                primaryIdentity = runtime.primaryIdentity;
+                borrowedPrimary = runtime.borrowedPrimaryTarget;
+                boundTarget = runtime.target;
+                identityToken = runtime.identityToken;
+                return runtime.audioEndpoint;
+            }
+        }
+        catch (IOException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
+    }
+
+    private bool AudioFollowActive(string bound, string display)
+    {
+        if (bound == null || display == null || !audioFollow.AppliesTo(owner.GetDeviceState(2).Id) || !owner.GetDeviceState(2).Available ||
+            !HasActiveStreamTransport(2) || IsSlotOccupied(1) || !AudioCaptureReady(bound))
+            return false;
+        var main = Screen.PrimaryScreen;
+        Rectangle bounds = ScreenArrangement.Read(display);
+        return main != null && !bounds.IsEmpty && !main.Bounds.IntersectsWith(bounds) &&
+            ScreenArrangement.MovableDisplays().Contains(display) &&
+            ReadStreamCapture(2) == bounds;
+    }
+
+    private static bool AudioCaptureReady(string endpoint)
+    {
+        try
+        {
+            using (var stream = new FileStream(Path.Combine(AudioCaptureData, "sunshine.log"),
+                FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                // The optional log is rotated before launch. Keep the full connection
+                // history to reject concurrent sessions, and fail closed on oversized logs.
+                if (stream.Length > 1024 * 1024) return false;
+                using (var reader = new StreamReader(stream))
+                {
+                    string log = reader.ReadToEnd();
+                    return log.Length <= 1024 * 1024 && AudioFollowDisplay.CaptureReady(log, endpoint);
+                }
+            }
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private sealed class LiveSlotAudioState
+    {
+        public string Engine;
+        public string DeviceId;
+        public object SessionRef;
+        public long SessionId;
+        public string Mode;
+        public string ActiveMode;
+        public string ActiveSink;
+        public long SwitchGeneration;
+        public bool HostVerified;
+        public bool AuthRequired;
+        public string Diagnostic;
+        public DateTime CheckedUtc;
+    }
+
+    private static int ReadConfiguredBasePort(string configPath, int fallbackPort)
+    {
+        if (string.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath)) return fallbackPort;
+        try
+        {
+            foreach (string line in File.ReadAllLines(configPath))
+            {
+                var match = Regex.Match(line, @"^\s*port\s*=\s*(\d+)\s*(?:#.*)?$");
+                int parsed;
+                if (match.Success && int.TryParse(match.Groups[1].Value, out parsed) && parsed >= 1024 && parsed <= 65534)
+                    return parsed;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return fallbackPort;
+    }
+
+    private LiveHostEndpoint ResolveLiveHostEndpoint(int slot)
+    {
+        string directory = AppDomain.CurrentDomain.BaseDirectory;
+        bool secondDisplay = slot == 2;
+        if (secondDisplay)
+        {
+            string secondary = SecondaryRuntimeDirectory;
+            if (!File.Exists(Path.Combine(secondary, "runtime.json"))) return null;
+            string certPath = Path.Combine(secondary, "certificate.pem");
+            string secretPath = Path.Combine(secondary, "pairing-secret");
+            string authorization = null;
+            try
+            {
+                if (File.Exists(secretPath))
+                {
+                    byte[] password = ProtectedData.Unprotect(
+                        Convert.FromBase64String(File.ReadAllText(secretPath)), null, DataProtectionScope.CurrentUser);
+                    authorization = BasicAuthorization("tabletdisplay:" + Encoding.UTF8.GetString(password));
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (CryptographicException) { }
+            catch (FormatException) { }
+            return new LiveHostEndpoint
+            {
+                Slot = 2,
+                BasePort = 49989,
+                CertificatePath = certPath,
+                Authorization = authorization
+            };
+        }
+
+        string managedPath = Path.Combine(directory, "managed.json");
+        bool managed = File.Exists(managedPath);
+        string settingsPath = managed ? managedPath : Path.Combine(directory, "existing-sunshine.json");
+        if (!File.Exists(settingsPath)) return null;
+
+        string certificatePath = null;
+        try
+        {
+            var settings = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(settingsPath));
+            if (settings != null) settings.TryGetValue("sunshineCertificate", out certificatePath);
+        }
+        catch (IOException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+
+        string auth = null;
+        try
+        {
+            if (managed)
+            {
+                string secretPath = Path.Combine(directory, "pairing-secret");
+                if (File.Exists(secretPath))
+                {
+                    byte[] password = ProtectedData.Unprotect(
+                        Convert.FromBase64String(File.ReadAllText(secretPath)), null, DataProtectionScope.CurrentUser);
+                    auth = BasicAuthorization("tabletdisplay:" + Encoding.UTF8.GetString(password));
+                }
+            }
+            else
+            {
+                auth = existingSunshineAuthorization;
+                if (auth == null)
+                {
+                    string savedAuth = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "TabletDisplay", "existing-pairing-access");
+                    if (File.Exists(savedAuth))
+                    {
+                        byte[] encrypted = Convert.FromBase64String(File.ReadAllText(savedAuth));
+                        byte[] credentials = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+                        auth = BasicAuthorization(Encoding.UTF8.GetString(credentials));
+                    }
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (CryptographicException) { }
+        catch (FormatException) { }
+
+        return new LiveHostEndpoint
+        {
+            Slot = 1,
+            BasePort = primaryBasePort,
+            CertificatePath = certificatePath,
+            Authorization = auth
+        };
+    }
+
+    private LiveSlotAudioState ProbeSlotLiveAudio(int slot, CameraPreview.DeviceState device, bool forceRefresh)
+    {
+        if (slot != 1 && slot != 2) return null;
+        int idx = slot - 1;
+        if (device == null || !device.Available || string.IsNullOrEmpty(device.Id))
+        {
+            liveSlotStates[idx] = null;
+            return null;
+        }
+        var cached = liveSlotStates[idx];
+        if (!forceRefresh && cached != null &&
+            ReferenceEquals(cached.SessionRef, device.Session) &&
+            string.Equals(cached.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase) &&
+            DateTime.UtcNow - cached.CheckedUtc < TimeSpan.FromSeconds(2))
+        {
+            return cached;
+        }
+
+        var endpoint = ResolveLiveHostEndpoint(slot);
+        if (endpoint == null)
+        {
+            var missing = new LiveSlotAudioState
+            {
+                Engine = "unknown-host",
+                DeviceId = device.Id,
+                SessionRef = device.Session,
+                HostVerified = false,
+                Diagnostic = "无法读取主串流控制配置，无法确认宿主能力；为防止误断连已拒绝回落传统通道。",
+                CheckedUtc = DateTime.UtcNow
+            };
+            liveSlotStates[idx] = missing;
+            return missing;
+        }
+
+        var query = liveAudioClient.QuerySessions(endpoint);
+        var state = new LiveSlotAudioState
+        {
+            DeviceId = device.Id,
+            SessionRef = device.Session,
+            HostVerified = query.Kind != LiveHostProbeKind.UnverifiedHost &&
+                query.Kind != LiveHostProbeKind.Unreachable &&
+                query.Kind != LiveHostProbeKind.ProtocolError,
+            AuthRequired = query.Kind == LiveHostProbeKind.AuthRequired,
+            Diagnostic = query.Error,
+            CheckedUtc = DateTime.UtcNow
+        };
+
+        switch (query.Kind)
+        {
+            case LiveHostProbeKind.LegacyHost:
+                state.Engine = "legacy-host";
+                break;
+            case LiveHostProbeKind.LegacyConfigDisabled:
+                state.Engine = "legacy-config";
+                state.Diagnostic = "主串流未开启 live_audio_source_switch（传统通道）。";
+                break;
+            case LiveHostProbeKind.AuthRequired:
+                state.Engine = "auth-required";
+                break;
+            case LiveHostProbeKind.UnverifiedHost:
+                state.Engine = "unverified-host";
+                break;
+            case LiveHostProbeKind.Forbidden:
+                state.Engine = "forbidden";
+                break;
+            case LiveHostProbeKind.Unreachable:
+                state.Engine = "unreachable";
+                break;
+            case LiveHostProbeKind.ProtocolError:
+                state.Engine = "protocol-error";
+                break;
+            case LiveHostProbeKind.Ok:
+                var bound = LiveAudioHostClient.BindSession(
+                    query.Sessions, device.Id, device.Name,
+                    device.ReconnectTarget != null ? device.ReconnectTarget.Address : null);
+                switch (bound.Outcome)
+                {
+                    case SessionBindOutcome.Bound:
+                        state.Engine = "live";
+                        state.SessionId = bound.Session.SessionId;
+                        state.Mode = string.IsNullOrEmpty(bound.Session.Mode) ? "both" : bound.Session.Mode;
+                        state.ActiveMode = bound.Session.ActiveMode;
+                        state.ActiveSink = bound.Session.ActiveSink;
+                        state.SwitchGeneration = bound.Session.SwitchGeneration;
+                        state.Diagnostic = null;
+                        break;
+                    case SessionBindOutcome.LegacySession:
+                        state.Engine = "legacy-session";
+                        state.SessionId = bound.Session.SessionId;
+                        state.Diagnostic = bound.Diagnostic;
+                        break;
+                    case SessionBindOutcome.Ambiguous:
+                        state.Engine = "session-ambiguous";
+                        state.Diagnostic = bound.Diagnostic;
+                        break;
+                    case SessionBindOutcome.AudioInactive:
+                        state.Engine = "audio-inactive";
+                        state.SessionId = bound.Session.SessionId;
+                        state.Diagnostic = bound.Diagnostic;
+                        break;
+                    default:
+                        state.Engine = "session-not-found";
+                        state.Diagnostic = bound.Diagnostic;
+                        break;
+                }
+                break;
+        }
+
+        liveSlotStates[idx] = state;
+        return state;
+    }
+
+    private string ReadDisplayForSlot(int slot, string secondaryDisplay)
+    {
+        return slot == 1 ? ReadPrimaryDisplay(secondaryDisplay) : secondaryDisplay;
+    }
+
+    private bool IsIndependentExtendedDisplay(int slot, string display)
+    {
+        if (string.IsNullOrEmpty(display)) return false;
+        var main = Screen.PrimaryScreen;
+        Rectangle bounds = ScreenArrangement.Read(display);
+        if (main == null || bounds.IsEmpty || main.Bounds.IntersectsWith(bounds) ||
+            !ScreenArrangement.MovableDisplays().Contains(display))
+            return false;
+        Rectangle capture = ReadStreamCapture(slot);
+        return capture.IsEmpty || capture == bounds;
+    }
+
+    private bool LiveAudioFollowActive(int slot, string display)
+    {
+        if (slot != 1 && slot != 2) return false;
+        var device = owner.GetDeviceState(slot);
+        if (!device.Available || !audioFollow.AppliesTo(device.Id) || device.Audio != true ||
+            !HasActiveStreamTransport(slot))
+            return false;
+        var live = liveSlotStates[slot - 1];
+        string expectedEndpoint = audioFollow.LiveFollowEndpoint;
+        if (live == null || live.Engine != "live" || !ReferenceEquals(live.SessionRef, device.Session) ||
+            !string.Equals(live.DeviceId, device.Id, StringComparison.OrdinalIgnoreCase) ||
+            live.Mode != "follow" || expectedEndpoint == null ||
+            !string.Equals(live.ActiveSink, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return IsIndependentExtendedDisplay(slot, display);
+    }
+
+    private void UpdateAudioFollow(string secondaryDisplay)
+    {
+        if (!audioFollow.NeedsUpdate) return;
+        if (audioFollow.IsLiveSwitch)
+        {
+            int slot = audioFollow.FollowSlot;
+            string display = ReadDisplayForSlot(slot, secondaryDisplay);
+            string endpoint = audioFollow.LiveFollowEndpoint;
+            audioFollow.Update(display, endpoint, LiveAudioFollowActive(slot, display));
+            return;
+        }
+        string bound = ReadAudioBinding();
+        audioFollow.Update(secondaryDisplay, bound, AudioFollowActive(bound, secondaryDisplay));
+    }
+
     private void CheckIdleDisplays(object ignored)
     {
         if (!Monitor.TryEnter(displayLifecycle)) return;
         try
         {
             string second = ReadSecondaryDisplay();
+            if (closing) return;
+            if (audioFollow.IsLiveSwitch)
+            {
+                int liveSlot = audioFollow.FollowSlot;
+                if (liveSlot == 1 || liveSlot == 2)
+                {
+                    var liveDevice = owner.GetDeviceState(liveSlot);
+                    if (!liveDevice.Available || !audioFollow.AppliesTo(liveDevice.Id))
+                    {
+                        liveSlotStates[liveSlot - 1] = null;
+                    }
+                    else
+                    {
+                        var currentLive = liveSlotStates[liveSlot - 1];
+                        if (currentLive == null || DateTime.UtcNow - currentLive.CheckedUtc >= TimeSpan.FromSeconds(3))
+                        {
+                            // Refresh asynchronously so displayLifecycle is never held across HTTPS I/O.
+                            var snapshot = liveDevice;
+                            ThreadPool.QueueUserWorkItem(_ => {
+                                if (!closing) ProbeSlotLiveAudio(liveSlot, snapshot, true);
+                            });
+                        }
+                    }
+                }
+            }
+            UpdateAudioFollow(second);
             bool managed = IsManagedDisplay();
             for (int slot = 1; slot <= 2; slot++)
             {
                 var device = owner.GetDeviceState(slot);
-                if (device.Available) nearby.OnConnected(slot, device.Id);
-                CheckCaptureRecovery(slot, device, slot == 1 ? ReadPrimaryDisplay(second) : second, managed);
+                if (device.Available)
+                {
+                    bool ordinary = slot != 2 || ReadAudioBinding() == null;
+                    nearby.OnConnected(slot, device.Id, ordinary);
+                    int recoverySlot;
+                    if (ordinary && ordinaryRecoverySlots.TryGetValue(device.Id, out recoverySlot) && recoverySlot == slot)
+                        ordinaryRecoverySlots.Remove(device.Id);
+                    if (!ordinary && !audioFollow.AppliesTo(device.Id) && ordinaryRecoverySlots.ContainsKey(device.Id))
+                        owner.Disconnect(slot, device.Id, device.Session);
+                    bool savedAudio;
+                    if (pendingAudioRestore.TryGetValue(device.Id, out savedAudio))
+                    {
+                        if (device.SavedAudio == savedAudio) pendingAudioRestore.Remove(device.Id);
+                        else owner.SetAudioMode(slot, savedAudio, device.Session);
+                    }
+                }
+                string slotDisplay = slot == 1 ? ReadPrimaryDisplay(second) : second;
+                CheckCaptureRecovery(slot, device, slotDisplay, managed);
                 bool exists = slot == 1
-                    ? ReadPrimaryDisplay(second) != null || !managed && TabletDisplay.DisplayPaths.AvailableVirtualCount(false) > 0
+                    ? slotDisplay != null || !managed && TabletDisplay.DisplayPaths.AvailableVirtualCount(false) > 0
                     : File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")) ||
                         !managed && TabletDisplay.DisplayPaths.AvailableMttCount() > 0;
                 int index = slot - 1;
-                if (!exists || nearby.HasPendingConnection(slot) || IsSlotOccupied(slot))
+                if (audioTransition || !exists || nearby.HasPendingConnection(slot) || IsSlotOccupied(slot))
                 {
                     idleSince[index] = DateTime.MinValue;
                     continue;
@@ -573,7 +1260,11 @@ internal sealed class ControlPanel : IDisposable
                 if (slot == 1)
                 {
                     FindPrimaryTarget();
-                    if (managed) TabletDisplay.DisplayPaths.DisableVirtual(ReadPrimaryDisplay(second), true);
+                    if (managed)
+                    {
+                        if (!IsPrimaryTargetBorrowed())
+                            TabletDisplay.DisplayPaths.DisableVirtual(ReadPrimaryDisplay(ReadSecondaryDisplay()), true);
+                    }
                     else
                     {
                         var result = ExecuteDisplayScript("launch.ps1", "-ReleaseDisplay");
@@ -659,19 +1350,899 @@ internal sealed class ControlPanel : IDisposable
         }
     }
 
-    private Guid PrepareSlot(int slot)
+    // Observe the specific peer without logging its address or HTTP contents.
+    private static int ObserveReconnectTcp(int slot, NearbyDevices.Device device)
+    {
+        int port = slot == 1 ? 47989 : 49989;
+        try
+        {
+            var peers = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+                .Where(connection => connection.RemoteEndPoint.Address.Equals(device.Address));
+            int stage = 0;
+            foreach (var connection in peers)
+            {
+                int localPort = connection.LocalEndPoint.Port;
+                if (localPort == port + 21) return 3;
+                if (localPort == port - 5) stage = 2;
+                if (localPort == port && stage == 0) stage = 1;
+            }
+            return stage;
+        }
+        catch (NetworkInformationException) { return 0; }
+    }
+
+    private object ChangeAudioMode(int slot, string id, string mode)
+    {
+        Guid deviceId;
+        if (!Guid.TryParseExact(id, "D", out deviceId))
+            throw new InvalidOperationException("设备身份无效，请刷新设备状态。");
+        lock (connectLifecycle)
+        {
+            bool reconnect, previousFollow, primaryIdentity, borrowedPrimary;
+            string boundTarget, boundToken;
+            int pairedSlot, ordinarySlot;
+            CameraPreview.DeviceState device;
+            bool legacyCaptureBound;
+            lock (displayLifecycle)
+            {
+                device = owner.GetDeviceState(slot);
+                if (!device.Available || device.Id != id || !device.SavedAudio.HasValue)
+                    throw new InvalidOperationException("设备连接已变化，请重试。");
+                bool previousAudio;
+                if (pendingAudioRestore.TryGetValue(id, out previousAudio) && device.SavedAudio != previousAudio)
+                    throw new InvalidOperationException("正在恢复设备之前的声音设置，请稍等。");
+                pendingAudioRestore.Remove(id);
+                legacyCaptureBound = slot == 2 && ReadAudioBinding() != null;
+            }
+
+            if (!legacyCaptureBound)
+            {
+                object liveResult;
+                if (TryChangeLiveAudioMode(slot, id, mode, device, out liveResult))
+                    return liveResult;
+            }
+
+            lock (displayLifecycle)
+            {
+                device = owner.GetDeviceState(slot);
+                if (!device.Available || device.Id != id || !device.SavedAudio.HasValue)
+                    throw new InvalidOperationException("设备连接已变化，请重试。");
+                string binding = ReadAudioBinding(out primaryIdentity, out borrowedPrimary, out boundTarget, out boundToken);
+                previousFollow = audioFollow.AppliesTo(id) && slot == 2 && binding != null;
+                ordinarySlot = slot == 2 && primaryIdentity ? 1 : slot;
+                bool follow = mode == "follow";
+                pairedSlot = follow ? 2 : ordinarySlot;
+                reconnect = follow ? slot != 2 || binding == null || device.Audio != true :
+                    mode == "both" && slot == 2 && binding != null;
+                int other = slot == 1 ? 2 : 1;
+                if (follow && (IsSlotOccupied(other) || nearby.HasPendingConnection(other) ||
+                    audioFollow.Enabled && !audioFollow.AppliesTo(id)))
+                    throw new InvalidOperationException("专用音频通道同一时间只支持一台副屏。");
+                if (reconnect && !device.CanDisconnect)
+                    throw new InvalidOperationException("当前安卓客户端不支持自动断开重连，请更新客户端。");
+                if (reconnect && device.ReconnectTarget == null)
+                    throw new InvalidOperationException("无法从当前控制连接确定重连地址，请从设备列表重新连接。");
+                if (reconnect && pairedSlot != slot && (IsSlotOccupied(pairedSlot) || nearby.HasPendingConnection(pairedSlot)))
+                    throw new InvalidOperationException("所需串流通道正在使用，请先释放该通道。");
+            }
+
+            string identity = null;
+            BorrowedDisplaySnapshot borrowed = null;
+            bool changedAudio = false, disconnectAttempted = false, disconnectSent = false, preparedCapture = false;
+            int connectedSlot = 0;
+            lock (displayLifecycle) audioTransition = reconnect;
+            try
+            {
+                if (reconnect) reconnectStage = "核验显示目标和串流服务";
+                if (reconnect && mode == "follow" && slot == 1)
+                {
+                    reconnectStage = "暂存并核验原配对身份";
+                    identity = PreparePrimaryAudioIdentity();
+                    reconnectStage = IsManagedDisplay() ? "核验原扩展屏目标和专用捕获条件" : "启动并核验专用捕获";
+                }
+                lock (displayLifecycle)
+                {
+                    var currentBeforePrepare = owner.GetDeviceState(slot);
+                    if (!ReferenceEquals(currentBeforePrepare.Session, device.Session) || currentBeforePrepare.Id != id)
+                        throw new InvalidOperationException("准备期间设备连接已变化，请重试。");
+                    if (reconnect && mode == "follow")
+                    {
+                        if (slot == 1 && IsManagedDisplay())
+                        {
+                            string endpoint = audioFollow.FollowEndpoint;
+                            if (endpoint == null)
+                                throw new InvalidOperationException("专用播放端点或仅捕获串流组件未就绪，请检查虚拟音频设备。");
+                            borrowed = CaptureBorrowedPrimarySnapshot(1, null);
+                            ValidateBorrowedPrimaryFollowPreflight(endpoint, identity, borrowed);
+                            preparedCapture = false;
+                        }
+                        else if (slot == 2 && borrowedPrimary)
+                        {
+                            string endpoint = audioFollow.FollowEndpoint;
+                            if (endpoint == null)
+                                throw new InvalidOperationException("专用播放端点或仅捕获串流组件未就绪，请检查虚拟音频设备。");
+                            borrowed = ValidateBorrowedPrimaryReuse(endpoint, boundTarget);
+                            preparedCapture = true;
+                        }
+                        else
+                        {
+                            preparedCapture = slot == 1 || previousFollow;
+                            PrepareFollowTransition(slot, identity);
+                        }
+                    }
+                    else if (reconnect && pairedSlot == 1)
+                    {
+                        if (slot == 2 && borrowedPrimary)
+                            borrowed = ValidateBorrowedPrimaryReturn(boundTarget);
+                        else
+                            PrepareSlot(1, null);
+                    }
+                    else if (reconnect)
+                        ValidateSecondaryTransition(null);
+                    var currentAfterPrepare = owner.GetDeviceState(slot);
+                    if (!ReferenceEquals(currentAfterPrepare.Session, device.Session) || currentAfterPrepare.Id != id)
+                        throw new InvalidOperationException("准备期间设备连接已变化，请重试。");
+                    audioFollow.Configure(id, mode == "follow", ordinarySlot == 1);
+                    changedAudio = device.SavedAudio != (mode != "host");
+                    if (changedAudio && !owner.SetAudioMode(slot, mode != "host", device.Session))
+                        throw new InvalidOperationException("设备未收到声音设置，请重试。");
+                    if (reconnect)
+                    {
+                        reconnectStage = "等待平板保存声音设置";
+                        var acknowledgement = Stopwatch.StartNew();
+                        while (acknowledgement.ElapsedMilliseconds < 2500)
+                        {
+                            var current = owner.GetDeviceState(slot);
+                            if (!ReferenceEquals(current.Session, device.Session))
+                                throw new InvalidOperationException("保存声音设置时设备已断开。");
+                            if (current.SavedAudio == (mode != "host")) break;
+                            Thread.Sleep(50);
+                        }
+                        if (owner.GetDeviceState(slot).SavedAudio != (mode != "host"))
+                            throw new InvalidOperationException("设备未确认声音设置，已取消重连。");
+                        reconnectStage = "等待原串流退出";
+                        disconnectAttempted = true;
+                        if (!owner.Disconnect(slot, id, device.Session))
+                            throw new InvalidOperationException("设备未收到断开指令，请重试。");
+                        disconnectSent = true;
+                        NearbyDevices.LogReconnect("old stream disconnect requested; mode=" + mode + ", slot=" + slot);
+                    }
+                }
+
+                if (reconnect)
+                {
+                    var wait = Stopwatch.StartNew();
+                    while (IsSlotOccupied(slot) && wait.ElapsedMilliseconds < 18000)
+                        Thread.Sleep(200);
+                    if (IsSlotOccupied(slot))
+                        throw new InvalidOperationException("原串流尚未断开。");
+                    if (pairedSlot == 1)
+                    {
+                        lock (displayLifecycle)
+                        {
+                            var stop = ExecuteDisplayScript("Start-SecondDisplay.ps1",
+                                borrowed != null ? BuildBorrowedStopArguments(borrowed.Target, boundToken) : "-StopCapture -IfIdle");
+                            if (!stop.status) Trace.TraceWarning(stop.error);
+                            if (IsSlotOccupied(2))
+                                throw new InvalidOperationException("专用串流仍有活动连接。");
+                            if (borrowed != null && IsPrimaryTargetBorrowed())
+                                throw new InvalidOperationException("专用捕获尚未释放原扩展屏目标。");
+                        }
+                    }
+                    if (borrowed != null)
+                    {
+                        lock (displayLifecycle) RestoreBorrowedPrimaryDisplay(borrowed);
+                    }
+                    reconnectStage = "准备目标串流并探测平板首页";
+                    NearbyDevices.LogReconnect("old stream released; preparing invited host");
+                    connectedSlot = ConnectDevice(deviceId, pairedSlot, device.ReconnectTarget, identity,
+                        preparedCapture, pairedSlot == slot && borrowed == null,
+                        mode == "follow" && borrowed != null ? borrowed.Target : null);
+                    reconnectStage = "平板已回应探测，邀请已发出，等待串流建立";
+                    wait.Restart();
+                    int tcpStage = 0;
+                    bool sawTransport = false, sawControl = false;
+                    string lastLoggedStage = reconnectStage;
+                    while (wait.ElapsedMilliseconds < 25000)
+                    {
+                        var connected = owner.GetDeviceState(connectedSlot);
+                        sawControl |= connected.Available && connected.Id == id;
+                        sawTransport |= HasActiveStreamTransport(connectedSlot);
+                        if (!sawTransport && !sawControl)
+                            tcpStage = Math.Max(tcpStage, ObserveReconnectTcp(connectedSlot, device.ReconnectTarget));
+                        if (sawControl) reconnectStage = "平板控制已连接，核验声音模式";
+                        else if (sawTransport) reconnectStage = "已观察到串流传输端口，等待平板控制连接";
+                        else if (tcpStage == 3) reconnectStage = "已观察到平板 RTSP 连接，等待串流传输";
+                        else if (tcpStage == 2) reconnectStage = "已观察到平板 HTTPS 连接，等待串流握手";
+                        else if (tcpStage == 1) reconnectStage = "已观察到平板 HTTP 连接，等待配对验证";
+                        if (lastLoggedStage != reconnectStage)
+                        {
+                            lastLoggedStage = reconnectStage;
+                            NearbyDevices.LogReconnect("observed tcp=" + tcpStage + ", transport=" + sawTransport + ", control=" + sawControl);
+                        }
+                        if (connected.Available && connected.Id == id && connected.Audio == true)
+                        {
+                            bool currentPrimary, currentBorrowed;
+                            string currentTarget, currentToken;
+                            string bound = ReadAudioBinding(out currentPrimary, out currentBorrowed, out currentTarget, out currentToken);
+                            bool targetOk = mode != "follow" || borrowed == null ||
+                                (currentBorrowed && string.Equals(currentTarget, borrowed.Target, StringComparison.OrdinalIgnoreCase));
+                            if (mode == "follow" ? bound != null && targetOk && AudioCaptureReady(bound) : connectedSlot != 2 || bound == null)
+                            {
+                                NearbyDevices.LogReconnect("requested stream and audio ready; mode=" + mode);
+                                lock (displayLifecycle) ordinaryRecoverySlots.Remove(id);
+                                return DescribeAudioMode();
+                            }
+                        }
+                        Thread.Sleep(200);
+                    }
+                    NearbyDevices.LogReconnect("stream/audio readiness timed out; slot=" + connectedSlot);
+                    throw new InvalidOperationException(reconnectStage + "超时。");
+                }
+                return DescribeAudioMode();
+            }
+            catch (Exception error)
+            {
+                string recovery = "";
+                string cleanup = "";
+                int recoverySlot = slot == 2 && primaryIdentity && !previousFollow ? 1 : slot;
+                try
+                {
+                    lock (displayLifecycle)
+                    {
+                        bool originalLive = ReferenceEquals(owner.GetDeviceState(slot).Session, device.Session);
+                        if (previousFollow && originalLive)
+                        {
+                            if (!audioFollow.AppliesTo(id)) audioFollow.Configure(id, true, primaryIdentity);
+                        }
+                        else audioFollow.CancelFollow(id);
+                        if (changedAudio)
+                        {
+                            pendingAudioRestore[id] = device.SavedAudio.Value;
+                            if (originalLive) owner.SetAudioMode(slot, device.SavedAudio.Value, device.Session);
+                        }
+                        if (disconnectAttempted)
+                        {
+                            nearby.ReleaseConnection(pairedSlot, deviceId);
+                            if (!originalLive) ordinaryRecoverySlots[id] = ordinarySlot;
+                            var replacement = owner.GetDeviceState(pairedSlot);
+                            if (replacement.Available && replacement.Id == id &&
+                                !ReferenceEquals(replacement.Session, device.Session))
+                                owner.Disconnect(pairedSlot, id, replacement.Session);
+                        }
+                    }
+                    var wait = Stopwatch.StartNew();
+                    while (((disconnectSent && IsSlotOccupied(slot)) ||
+                        (connectedSlot != 0 && IsSlotOccupied(connectedSlot))) && wait.ElapsedMilliseconds < 18000)
+                        Thread.Sleep(200);
+                    lock (displayLifecycle)
+                    {
+                        if ((!previousFollow && (preparedCapture || disconnectAttempted)) &&
+                            !IsSlotOccupied(2))
+                        {
+                            string stopArgs = borrowed != null
+                                ? BuildBorrowedStopArguments(borrowed.Target, identity ?? boundToken)
+                                : slot == 2 ? "-StopCapture -IfIdle -KeepDisplay" : "-StopCapture -IfIdle";
+                            var stop = ExecuteDisplayScript("Start-SecondDisplay.ps1", stopArgs);
+                            if (!stop.status)
+                                cleanup = "。专用捕获清理待重试：" + (stop.error ?? "请稍候");
+                        }
+                        if (disconnectAttempted && borrowed != null && !IsSlotOccupied(slot))
+                            TryRestoreBorrowedPrimaryDisplay(borrowed);
+                    }
+                    if (disconnectAttempted && !IsSlotOccupied(slot) && !IsSlotOccupied(recoverySlot))
+                    {
+                        lock (displayLifecycle) ordinaryRecoverySlots[id] = ordinarySlot;
+                        if (previousFollow)
+                            lock (displayLifecycle) audioFollow.Configure(id, true, primaryIdentity);
+                        reconnectStage = "恢复原配对连接";
+                        bool restored = false;
+                        try
+                        {
+                            string recoveryBorrowed = previousFollow && borrowed != null ? borrowed.Target : null;
+                            restored = ReconnectOriginalAudio(recoverySlot, deviceId, device, previousFollow, recoveryBorrowed);
+                            if (!restored) throw new InvalidOperationException("设备尚未确认恢复原配对连接。");
+                            recovery = "。已使用原配对恢复连接";
+                        }
+                        finally
+                        {
+                            if (!restored)
+                            {
+                                nearby.ReleaseConnection(recoverySlot, deviceId);
+                                if (previousFollow)
+                                    lock (displayLifecycle) audioFollow.CancelFollow(id);
+                                lock (displayLifecycle)
+                                {
+                                    if (previousFollow && borrowed != null && !IsSlotOccupied(2) && IsPrimaryTargetBorrowed())
+                                        ExecuteDisplayScript("Start-SecondDisplay.ps1", "-StopCapture -IfIdle");
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception rollback) { recovery = "。恢复原连接时出错：" + rollback.Message; }
+                if (disconnectAttempted && !owner.GetDeviceState(recoverySlot).Available)
+                    recovery += "。请在安卓首页扫描并使用原配对重新连接";
+                throw new InvalidOperationException(error.Message.TrimEnd('。') + cleanup + recovery + "。", error);
+            }
+            finally
+            {
+                reconnectStage = null;
+                lock (displayLifecycle) audioTransition = false;
+                DiscardPrimaryAudioIdentity(identity);
+            }
+        }
+    }
+
+    private bool ReconnectOriginalAudio(int slot, Guid id, CameraPreview.DeviceState original,
+        bool previousFollow, string borrowedTarget = null)
+    {
+        // The client applies its saved playback preference only when a stream starts.
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            bool reuseCapture = previousFollow && ReadAudioBinding() != null;
+            int recoveredSlot = ConnectDevice(id, slot, original.ReconnectTarget, null, reuseCapture,
+                slot == 2 && borrowedTarget == null, borrowedTarget);
+            var wait = Stopwatch.StartNew();
+            while (wait.ElapsedMilliseconds < 18000)
+            {
+                var recovered = owner.GetDeviceState(recoveredSlot);
+                if (recovered.Available && recovered.Id == id.ToString("D"))
+                {
+                    if (recovered.SavedAudio != original.SavedAudio)
+                        owner.SetAudioMode(recoveredSlot, original.SavedAudio.Value, recovered.Session);
+                    else if (recovered.Audio == original.SavedAudio)
+                        return true;
+                    else
+                    {
+                        if (attempt != 0 || !owner.Disconnect(recoveredSlot, recovered.Id, recovered.Session))
+                            return false;
+                        break;
+                    }
+                }
+                Thread.Sleep(200);
+            }
+            if (wait.ElapsedMilliseconds >= 18000) return false;
+            nearby.ReleaseConnection(recoveredSlot, id);
+            wait.Restart();
+            while (IsSlotOccupied(recoveredSlot) && wait.ElapsedMilliseconds < 18000)
+                Thread.Sleep(200);
+            if (IsSlotOccupied(recoveredSlot)) return false;
+        }
+        return false;
+    }
+
+    private static string EncodeDisplayTarget(string target)
+    {
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(target));
+    }
+
+    private static string BuildBorrowedStopArguments(string target, string identityToken)
+    {
+        if (!string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(identityToken))
+            return "-StopCapture -IfIdle -BorrowedPrimaryTargetBase64 " + EncodeDisplayTarget(target) +
+                " -IdentityToken " + identityToken;
+        return "-StopCapture -IfIdle";
+    }
+
+    private BorrowedDisplaySnapshot CaptureBorrowedPrimarySnapshot(int slot, string expectedTarget)
+    {
+        if (!IsManagedDisplay())
+            throw new InvalidOperationException("当前模式不支持借用主路虚拟屏目标。");
+        string target = FindPrimaryTarget();
+        if (string.IsNullOrEmpty(target) ||
+            (expectedTarget != null && !string.Equals(target, expectedTarget, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("无法确认活动的主路虚拟屏目标。");
+        string display = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(target);
+        if (string.IsNullOrEmpty(display) ||
+            !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(display, true), target, StringComparison.OrdinalIgnoreCase) ||
+            !ScreenArrangement.MovableDisplays().Contains(display) ||
+            TabletDisplay.DisplayPaths.HasClonedVirtualOutput(true, target, null))
+            throw new InvalidOperationException("原扩展屏当前不是独立扩展显示，无法保持目标切换。");
+        int refreshRate;
+        Rectangle bounds = ScreenArrangement.Read(display, out refreshRate);
+        Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
+        if (bounds.IsEmpty || refreshRate <= 0 || main.IsEmpty || bounds.IntersectsWith(main))
+            throw new InvalidOperationException("无法读取原扩展屏的分辨率、刷新率或位置。");
+        Rectangle capture = ReadStreamCapture(slot);
+        if (!capture.IsEmpty && capture != bounds)
+            throw new InvalidOperationException("当前副屏尚未处于独立扩展捕获状态，请切回扩展模式后重试。");
+        var layout = TabletDisplay.DisplayPaths.ReadDesktopLayout();
+        if (!layout.Sources.Any(source => !source.Primary &&
+            string.Equals(source.Name, display, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("原扩展屏不在当前桌面布局中，请重试。");
+        return new BorrowedDisplaySnapshot {
+            Target = target, Display = display, Bounds = bounds, RefreshRate = refreshRate, Layout = layout
+        };
+    }
+
+    private void ValidateBorrowedPrimaryFollowPreflight(string endpoint, string identity, BorrowedDisplaySnapshot snapshot)
+    {
+        if (string.IsNullOrEmpty(identity))
+            throw new InvalidOperationException("主串流配对身份尚未准备。");
+        if (!IsSlotOccupied(2) && !nearby.HasPendingConnection(2) &&
+            (ReadHostInfo(2) != null || ReadSecondaryRuntime() != null))
+        {
+            var stop = ExecuteDisplayScript("Start-SecondDisplay.ps1", "-Stop -IfIdle");
+            if (ReadHostInfo(2) != null || ReadSecondaryRuntime() != null)
+                throw new InvalidOperationException(stop.error ?? "上一串流组件尚未退出，请稍候再试。");
+        }
+        var result = ExecuteDisplayScript("Start-SecondDisplay.ps1",
+            "-AudioEndpoint " + endpoint + " -ReusePrimaryIdentity -IdentityToken " + identity +
+            " -BorrowedPrimaryTargetBase64 " + EncodeDisplayTarget(snapshot.Target) +
+            " -ValidateBorrowedPrimaryTarget");
+        if (!result.status)
+            throw new InvalidOperationException(result.error ?? "借用原扩展屏预检失败，请重试。");
+    }
+
+    private BorrowedDisplaySnapshot ValidateBorrowedPrimaryReuse(string endpoint, string boundTarget)
+    {
+        if (!string.Equals(ReadAudioBinding(), endpoint, StringComparison.OrdinalIgnoreCase) ||
+            ReadHostInfo(2) == null || !HasActiveStreamTransport(2))
+            throw new InvalidOperationException("已借用的专用捕获连接状态已变化，请重试。");
+        return CaptureBorrowedPrimarySnapshot(2, boundTarget);
+    }
+
+    private BorrowedDisplaySnapshot ValidateBorrowedPrimaryReturn(string expectedTarget)
+    {
+        var primaryInfo = ReadHostInfo(1);
+        var uuid = primaryInfo == null ? null : primaryInfo.SelectSingleNode("uniqueid");
+        Guid hostId;
+        if (uuid == null || !Guid.TryParse(uuid.InnerText, out hostId))
+            throw new InvalidOperationException("主串流服务未就绪，暂时无法切回常规声音通道。");
+        if (IsSlotOccupied(1))
+            throw new InvalidOperationException("主串流通道正在使用，请先释放该通道。");
+        return CaptureBorrowedPrimarySnapshot(2, expectedTarget);
+    }
+
+    private void RestoreBorrowedPrimaryDisplay(BorrowedDisplaySnapshot snapshot)
+    {
+        string current = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(snapshot.Target);
+        if (string.IsNullOrEmpty(current))
+            current = TabletDisplay.DisplayPaths.EnableVirtual(true, snapshot.Target, null);
+        if (string.IsNullOrEmpty(current) ||
+            !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(current, true), snapshot.Target, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("原扩展屏目标不可用，已取消切换。");
+        int rate;
+        Rectangle bounds = ScreenArrangement.Read(current, out rate);
+        bool sizeChanged = bounds.Width != snapshot.Bounds.Width || bounds.Height != snapshot.Bounds.Height;
+        if (sizeChanged || rate != snapshot.RefreshRate)
+        {
+            int modeResult = ScreenArrangement.SetResolution(current, snapshot.Bounds.Width, snapshot.Bounds.Height,
+                snapshot.RefreshRate > 0 ? (int?)snapshot.RefreshRate : null);
+            if (modeResult != 0)
+                throw new InvalidOperationException("无法恢复原扩展屏分辨率和刷新率，已取消切换。");
+            if (sizeChanged) Thread.Sleep(350);
+            bounds = ScreenArrangement.Read(current, out rate);
+        }
+        if ((bounds.X != snapshot.Bounds.X || bounds.Y != snapshot.Bounds.Y) && snapshot.Layout != null &&
+            !ScreenArrangement.PreservePositions(snapshot.Layout, current))
+            throw new InvalidOperationException("无法恢复原扩展屏桌面位置，已取消切换。");
+        current = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(snapshot.Target);
+        bounds = ScreenArrangement.Read(current, out rate);
+        Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
+        if (string.IsNullOrEmpty(current) ||
+            !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(current, true), snapshot.Target, StringComparison.OrdinalIgnoreCase) ||
+            bounds != snapshot.Bounds || rate != snapshot.RefreshRate || main.IsEmpty || bounds.IntersectsWith(main))
+            throw new InvalidOperationException("原扩展屏模式或位置与切换前不一致，已取消切换。");
+    }
+
+    private void TryRestoreBorrowedPrimaryDisplay(BorrowedDisplaySnapshot snapshot)
+    {
+        try { RestoreBorrowedPrimaryDisplay(snapshot); }
+        catch (Exception error) { Trace.TraceWarning(error.Message); }
+    }
+
+    private void PrepareFollowTransition(int slot, string identity)
+    {
+        string endpoint = audioFollow.FollowEndpoint;
+        if (endpoint == null)
+            throw new InvalidOperationException("专用播放端点或仅捕获串流组件未就绪，请检查虚拟音频设备。");
+        if (slot == 1)
+        {
+            PrepareSlot(2, endpoint, identity, true);
+            return;
+        }
+
+        ValidateSecondaryTransition(endpoint);
+    }
+
+    private void ValidateSecondaryTransition(string endpoint)
+    {
+        // The ordinary and capture-only secondary hosts share the same ports.
+        Rectangle capture = ReadStreamCapture(2);
+        if (!HasActiveStreamTransport(2) || capture.IsEmpty ||
+            capture != ScreenArrangement.Read(ReadSecondaryDisplay()))
+            throw new InvalidOperationException("当前副屏尚未确认独立捕获，请检查虚拟显示驱动后重试。");
+        var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", "-ValidateSecondaryTransition" +
+            (endpoint == null ? "" : " -AudioEndpoint " + endpoint));
+        if (!result.status) throw new InvalidOperationException(result.error);
+    }
+
+    private bool TryChangeLiveAudioMode(int slot, string id, string mode, CameraPreview.DeviceState device, out object result)
+    {
+        result = null;
+        var probe = ProbeSlotLiveAudio(slot, device, true);
+        if (probe != null && probe.Engine == "unreachable")
+        {
+            Thread.Sleep(150);
+            probe = ProbeSlotLiveAudio(slot, device, true);
+        }
+        if (probe == null)
+            throw new InvalidOperationException("无法核验主串流实时音源控制状态，为防止误断连已拒绝切换，请重试。");
+
+        // Only positively identified legacy hosts/configs/sessions may stay on the legacy channel.
+        if (probe.Engine == "legacy-host" || probe.Engine == "legacy-config" ||
+            probe.Engine == "legacy-session")
+            return false;
+
+        if (probe.Engine == "unverified-host")
+            throw new InvalidOperationException(probe.Diagnostic ?? "无法核验主串流 TLS 证书身份，已拒绝切换。");
+        if (probe.Engine == "auth-required")
+            throw new InvalidOperationException("主串流已支持同串流实时切换，请先在上方输入 Sunshine 账号密码解锁授权后重试。");
+        if (probe.Engine == "forbidden")
+            throw new InvalidOperationException("主串流拒绝了本地回环控制请求。");
+        if (probe.Engine == "unreachable")
+            throw new InvalidOperationException("主串流本地控制接口暂时不可达，为防止误断连已中止切换：" + (probe.Diagnostic ?? "请确认串流服务正常后重试。"));
+        if (probe.Engine == "protocol-error")
+            throw new InvalidOperationException("主串流本地控制接口返回异常响应，为防止误断连已中止切换：" + (probe.Diagnostic ?? "请重试。"));
+        if (probe.Engine == "unknown-host")
+            throw new InvalidOperationException(probe.Diagnostic ?? "无法确认主串流版本与证书配置，为防止误断连已拒绝回落传统通道。");
+        if (probe.Engine != "live")
+            throw new InvalidOperationException(probe.Diagnostic ?? "无法安全绑定当前设备的活跃串流会话，请重试。");
+
+        string targetSink = null;
+        string previousMode = string.IsNullOrEmpty(probe.Mode) ? "both" : probe.Mode;
+        string previousSink = probe.ActiveSink;
+        bool wasFollow;
+        bool needEnableClientAudio = false;
+
+        lock (displayLifecycle)
+        {
+            var current = owner.GetDeviceState(slot);
+            if (!ReferenceEquals(current.Session, device.Session) || current.Id != id)
+                throw new InvalidOperationException("设备连接已变化，请重试。");
+
+            wasFollow = audioFollow.AppliesTo(id);
+            if (mode == "follow")
+            {
+                if (audioFollow.Enabled && !audioFollow.AppliesTo(id))
+                    throw new InvalidOperationException("声音跟随同一时间只支持一台副屏，请先关闭另一台副屏的声音跟随。");
+                if (current.Audio != true)
+                {
+                    if (current.SavedAudio != true)
+                        owner.SetAudioMode(slot, true, current.Session);
+                    throw new InvalidOperationException("平板本次串流启动时处于静音状态，已自动恢复声音开关；请手动断开重连一次，之后即可免断连实时切换。");
+                }
+                targetSink = audioFollow.LiveFollowEndpoint;
+                if (string.IsNullOrEmpty(targetSink))
+                    throw new InvalidOperationException("专用虚拟音频端点未就绪，请检查 Windows 11 24H2 及 VB-CABLE 驱动。");
+                string activeDisplay = ReadDisplayForSlot(slot, ReadSecondaryDisplay());
+                if (!IsIndependentExtendedDisplay(slot, activeDisplay))
+                    throw new InvalidOperationException("当前副屏不是独立的扩展显示，无法开启声音跟随。");
+            }
+            else if (mode == "both" && current.Audio != true && current.SavedAudio != true)
+            {
+                needEnableClientAudio = true;
+            }
+        }
+
+        if (needEnableClientAudio)
+            owner.SetAudioMode(slot, true, device.Session);
+
+        var endpoint = ResolveLiveHostEndpoint(slot);
+        if (endpoint == null)
+            throw new InvalidOperationException("主串流本地控制配置缺失，无法执行实时切换。");
+
+        var sw = liveAudioClient.SwitchSource(endpoint, probe.SessionId, mode, targetSink);
+        if (!sw.Ok)
+        {
+            if (sw.ErrorKind == LiveHostProbeKind.AuthRequired)
+                liveSlotStates[slot - 1].AuthRequired = true;
+            throw new InvalidOperationException("同串流实时音源切换失败：" + (sw.Error ?? "请重试") + "（已保持原串流与原声音输出不变）。");
+        }
+
+        bool sessionChangedMidSwitch = false;
+        lock (displayLifecycle)
+        {
+            var after = owner.GetDeviceState(slot);
+            if (!ReferenceEquals(after.Session, device.Session) || after.Id != id)
+            {
+                sessionChangedMidSwitch = true;
+            }
+            else
+            {
+                try
+                {
+                    if (mode == "follow")
+                        audioFollow.ConfigureLive(id, slot, true);
+                    else if (wasFollow)
+                        audioFollow.ConfigureLive(id, slot, false);
+                    else
+                        audioFollow.Restore();
+                }
+                catch (Exception cfgError)
+                {
+                    liveAudioClient.SwitchSource(endpoint, probe.SessionId, previousMode,
+                        previousMode == "follow" ? previousSink : null);
+                    throw new InvalidOperationException("保存或应用声音跟随策略失败，已回滚主串流音源：" + cfgError.Message, cfgError);
+                }
+
+                liveSlotStates[slot - 1] = new LiveSlotAudioState
+                {
+                    Engine = "live",
+                    DeviceId = id,
+                    SessionRef = after.Session,
+                    SessionId = probe.SessionId,
+                    Mode = string.IsNullOrEmpty(sw.Mode) ? mode : sw.Mode,
+                    ActiveMode = sw.ActiveMode,
+                    ActiveSink = sw.ActiveSink,
+                    SwitchGeneration = sw.SwitchGeneration,
+                    HostVerified = true,
+                    AuthRequired = false,
+                    CheckedUtc = DateTime.UtcNow
+                };
+
+                UpdateAudioFollow(ReadSecondaryDisplay());
+            }
+        }
+
+        if (sessionChangedMidSwitch)
+        {
+            liveAudioClient.SwitchSource(endpoint, probe.SessionId, previousMode,
+                previousMode == "follow" ? previousSink : null);
+            throw new InvalidOperationException("切换期间设备连接已变化，已恢复原音源。");
+        }
+
+        result = DescribeAudioMode();
+        return true;
+    }
+
+    private object DescribeAudioMode()
+    {
+        var primaryDevice = owner.GetDeviceState(1);
+        var secondaryDevice = owner.GetDeviceState(2);
+        var slot1 = primaryDevice.Available ? ProbeSlotLiveAudio(1, primaryDevice, false) : null;
+        var slot2 = secondaryDevice.Available ? ProbeSlotLiveAudio(2, secondaryDevice, false) : null;
+
+        lock (displayLifecycle)
+        {
+            string second = ReadSecondaryDisplay();
+            string bound = ReadAudioBinding();
+            bool followActive = audioFollow.IsLiveSwitch
+                ? LiveAudioFollowActive(audioFollow.FollowSlot, ReadDisplayForSlot(audioFollow.FollowSlot, second))
+                : AudioFollowActive(bound, second);
+            bool legacyAvailable = audioFollow.FollowEndpoint != null;
+            bool liveAvailable = audioFollow.LiveFollowEndpoint != null;
+            string status = audioFollow.StorageFailed ? "声音跟随设置无法读取。" :
+                audioFollow.Recovering ? "等待已路由的应用恢复原输出。" :
+                audioFollow.IsLiveSwitch
+                    ? (followActive ? (audioFollow.RoutingStatus ?? "正在按应用窗口所在屏幕切换声音（同串流）。") : "正在等待同串流声音跟随通道就绪。")
+                : !legacyAvailable && !liveAvailable ? "声音跟随需要 Windows 11 24H2 或更新版本，以及可用的专用音频通道。" :
+                !audioFollow.Enabled ? (audioFollow.ActiveRouteCount != 0 ? "正在恢复应用原输出。" :
+                    bound == null ? null : "已恢复应用原输出。下次连接改用常规声音通道。") :
+                followActive ? audioFollow.RoutingStatus : "等待设备连接到专用音频通道。";
+
+            var slots = new Dictionary<string, object>();
+            if (slot1 != null) slots["1"] = FormatSlotAudio(slot1);
+            if (slot2 != null) slots["2"] = FormatSlotAudio(slot2);
+
+            return new
+            {
+                followDevice = audioFollow.FollowDeviceId,
+                available = legacyAvailable,
+                liveAvailable = liveAvailable,
+                liveSwitch = audioFollow.IsLiveSwitch,
+                captureBound = bound != null,
+                status = status,
+                slots = slots
+            };
+        }
+    }
+
+    private static object FormatSlotAudio(LiveSlotAudioState state)
+    {
+        return new
+        {
+            engine = state.Engine,
+            deviceId = state.DeviceId,
+            sessionId = state.SessionId,
+            mode = state.Mode,
+            activeMode = state.ActiveMode,
+            activeSink = state.ActiveSink,
+            switchGeneration = state.SwitchGeneration,
+            hostVerified = state.HostVerified,
+            authRequired = state.AuthRequired,
+            diagnostic = state.Diagnostic
+        };
+    }
+
+    private string PreparePrimaryAudioIdentity(string endpoint = null)
+    {
+        if (closing) throw new InvalidOperationException("控制台正在退出。");
+        if (endpoint == null)
+        {
+            lock (displayLifecycle) endpoint = audioFollow.FollowEndpoint;
+        }
+        if (endpoint == null) throw new InvalidOperationException("专用播放端点或仅捕获串流组件未就绪。");
+        var id = Guid.NewGuid().ToString("N");
+        DisplayScriptResult result;
+        using (var current = Process.GetCurrentProcess())
+        {
+            result = ExecuteDisplayScript("Start-SecondDisplay.ps1",
+                "-AudioEndpoint " + endpoint + " -PreparePrimaryIdentity -IdentityToken " + id +
+                " -IdentityOwnerPid " + current.Id + " -IdentityOwnerStarted " +
+                current.StartTime.ToUniversalTime().Ticks + " -IdentityCancelEvent " + identityCancelName);
+        }
+        if (!result.status)
+        {
+            DiscardPrimaryAudioIdentity(id);
+            throw new InvalidOperationException("准备主串流配对身份失败：" + result.error);
+        }
+        return id;
+    }
+
+    private static void DiscardPrimaryAudioIdentity(string identity)
+    {
+        if (identity == null) return;
+        try
+        {
+            var cleanup = ExecuteDisplayScript("Start-SecondDisplay.ps1", "-DiscardPrimaryIdentity -IdentityToken " + identity);
+            if (!cleanup.status) Trace.TraceWarning(cleanup.error);
+        }
+        catch (Exception error) { Trace.TraceWarning(error.Message); }
+    }
+
+    private int ConnectDevice(Guid device, int pairedSlot = 0, NearbyDevices.Device liveTarget = null,
+        string identity = null, bool preparedCapture = false, bool keepSecondaryDisplay = false,
+        string borrowedPrimaryTarget = null)
+    {
+        lock (connectLifecycle)
+        {
+            bool following;
+            string endpoint = null;
+            lock (displayLifecycle)
+            {
+                if (!audioFollow.AppliesTo(device.ToString("D")) &&
+                    (IsSlotOccupied(2) || nearby.HasPendingConnection(2)) && ReadAudioBinding() != null)
+                    throw new InvalidOperationException("当前副屏使用专用声音通道，请先结束其连接。");
+                if (audioFollow.IsLiveSwitch && audioFollow.AppliesTo(device.ToString("D")))
+                    audioFollow.CancelFollow(device.ToString("D"));
+                following = audioFollow.AppliesTo(device.ToString("D")) && !audioFollow.IsLiveSwitch;
+                if (following)
+                {
+                    endpoint = audioFollow.Endpoint;
+                    if (IsSlotOccupied(1) || IsSlotOccupied(2) || nearby.HasPendingConnection(1) ||
+                        nearby.HasPendingConnection(2))
+                        throw new InvalidOperationException("声音跟随限单台副屏，请结束当前连接后再连接。");
+                }
+            }
+            string ownedIdentity = null;
+            string id = device.ToString("D");
+            try
+            {
+                if (following && endpoint == null)
+                    throw new InvalidOperationException("专用播放端点或仅捕获串流组件未就绪。");
+                bool usesPrimary;
+                lock (displayLifecycle)
+                {
+                    usesPrimary = audioFollow.AppliesTo(id) && audioFollow.ReusesPrimary;
+                    if (endpoint == null && pairedSlot == 0)
+                        ordinaryRecoverySlots.TryGetValue(id, out pairedSlot);
+                    if (following && usesPrimary && borrowedPrimaryTarget == null && IsManagedDisplay())
+                        borrowedPrimaryTarget = FindPrimaryTarget();
+                }
+                if (usesPrimary && identity == null && !preparedCapture) ownedIdentity = PreparePrimaryAudioIdentity(endpoint);
+                return nearby.Connect(device, IsSlotOccupied, HasControlViewer,
+                    slot => PrepareSlot(slot, endpoint, identity ?? ownedIdentity, false, preparedCapture,
+                        keepSecondaryDisplay, slot == 2 ? borrowedPrimaryTarget : null),
+                    endpoint == null ? pairedSlot : 2, liveTarget, NearbyDevices.LogReconnect);
+            }
+            catch (Exception error)
+            {
+                if (liveTarget != null || !following) throw;
+                lock (displayLifecycle)
+                {
+                    if (audioFollow.ReusesPrimary) ordinaryRecoverySlots[id] = 1;
+                    else ordinaryRecoverySlots[id] = 2;
+                    try { audioFollow.CancelFollow(id); }
+                    catch (Exception rollback)
+                    {
+                        throw new InvalidOperationException(error.Message + "。恢复声音模式时出错：" + rollback.Message, error);
+                    }
+                }
+                throw new InvalidOperationException(error.Message.TrimEnd('。') +
+                    "。已退出声音跟随，重试可使用原配对连接。", error);
+            }
+            finally { DiscardPrimaryAudioIdentity(ownedIdentity); }
+        }
+    }
+
+    private Guid PrepareSlot(int slot, string audioEndpoint, string identity = null,
+        bool preflight = false, bool preparedCapture = false, bool keepSecondaryDisplay = false,
+        string borrowedPrimaryTarget = null)
     {
         lock (displayLifecycle)
         {
             var info = ReadHostInfo(slot);
+            if (closing) throw new InvalidOperationException("控制台正在退出。");
+            if (slot == 1 && IsPrimaryTargetBorrowed())
+            {
+                if (IsSlotOccupied(2) || nearby.HasPendingConnection(2))
+                    throw new InvalidOperationException("当前扩展屏正由专用声音通道使用，请先结束其连接。");
+                var stop = ExecuteDisplayScript("Start-SecondDisplay.ps1", "-StopCapture -IfIdle");
+                if (IsPrimaryTargetBorrowed())
+                    throw new InvalidOperationException(stop.error ?? "专用捕获尚未释放原扩展屏目标，请稍候再试。");
+            }
+            if (slot == 2)
+            {
+                if (audioEndpoint != null && ((!preflight && IsSlotOccupied(1)) || IsSlotOccupied(2) ||
+                    !string.Equals(audioEndpoint, preflight ? audioFollow.FollowEndpoint : audioFollow.Endpoint,
+                        StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("连接状态或专用端点已变化，请重试。");
+                if (borrowedPrimaryTarget != null && (!IsManagedDisplay() ||
+                    !string.Equals(borrowedPrimaryTarget, FindPrimaryTarget(), StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("无法确认借用的主路虚拟屏目标。");
+                if (preparedCapture)
+                {
+                    bool boundPrimary, boundBorrowed;
+                    string boundTarget, boundToken;
+                    string bound = ReadAudioBinding(out boundPrimary, out boundBorrowed, out boundTarget, out boundToken);
+                    if (info == null || ReadSecondaryDisplay() == null ||
+                        !string.Equals(audioEndpoint, bound, StringComparison.OrdinalIgnoreCase) ||
+                        (borrowedPrimaryTarget != null && (!boundBorrowed ||
+                            !string.Equals(boundTarget, borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase))))
+                        throw new InvalidOperationException("已核验的专用捕获已退出或发生变化，请重试。");
+                }
+                if (!preparedCapture && info != null && (preflight || audioEndpoint != null && audioFollow.ReusesPrimary ||
+                    borrowedPrimaryTarget != null ||
+                    !string.Equals(audioEndpoint, ReadAudioBinding(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    var stop = ExecuteDisplayScript("Start-SecondDisplay.ps1",
+                        keepSecondaryDisplay ? "-Stop -IfIdle -KeepDisplay" : "-Stop -IfIdle");
+                    if (ReadHostInfo(2) != null)
+                        throw new InvalidOperationException(stop.error ?? "上一串流组件尚未退出，请稍候再连接。");
+                    info = null;
+                }
+            }
             if (slot == 2 && (info == null || ReadSecondaryDisplay() == null))
             {
-                string target = FindPrimaryTarget();
-                var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", target == null ? "" :
-                    "-FirstTargetBase64 " + Convert.ToBase64String(Encoding.UTF8.GetBytes(target)));
+                string arguments;
+                if (borrowedPrimaryTarget != null)
+                {
+                    if (audioEndpoint == null || identity == null)
+                        throw new InvalidOperationException("主串流配对身份尚未准备。");
+                    string activeBorrowed = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(borrowedPrimaryTarget);
+                    if (string.IsNullOrEmpty(activeBorrowed))
+                        activeBorrowed = TabletDisplay.DisplayPaths.EnableVirtual(true, borrowedPrimaryTarget, null);
+                    if (string.IsNullOrEmpty(activeBorrowed) ||
+                        !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(activeBorrowed, true),
+                            borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("电脑未能启用原扩展屏。请检查虚拟屏驱动。");
+                    arguments = "-AudioEndpoint " + audioEndpoint + " -ReusePrimaryIdentity -IdentityToken " + identity +
+                        " -BorrowedPrimaryTargetBase64 " + EncodeDisplayTarget(borrowedPrimaryTarget);
+                }
+                else
+                {
+                    string target = FindPrimaryTarget();
+                    arguments = target == null ? "" :
+                        "-FirstTargetBase64 " + EncodeDisplayTarget(target);
+                    if (audioEndpoint != null)
+                    {
+                        arguments += " -AudioEndpoint " + audioEndpoint;
+                        if (preflight || audioFollow.ReusesPrimary)
+                        {
+                            if (identity == null) throw new InvalidOperationException("主串流配对身份尚未准备。");
+                            arguments += " -ReusePrimaryIdentity -IdentityToken " + identity;
+                        }
+                    }
+                }
+                var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", arguments);
                 if (!result.status) throw new InvalidOperationException(result.error ?? "暂时无法准备扩展屏。");
                 info = ReadHostInfo(slot);
             }
+            if (preflight && !string.Equals(audioEndpoint, ReadAudioBinding(), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("专用捕获进程未通过端点核验。");
             string currentSecond = ReadSecondaryDisplay();
             string first = ReadPrimaryDisplay(currentSecond);
             if (slot == 1 && (first == null || !ScreenArrangement.MovableDisplays().Contains(first)))
@@ -694,6 +2265,8 @@ internal sealed class ControlPanel : IDisposable
             Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
             if (bounds.IsEmpty || main.IsEmpty || bounds.IntersectsWith(main) ||
                 !ScreenArrangement.MovableDisplays().Contains(targetDisplay) ||
+                (slot == 2 && borrowedPrimaryTarget != null &&
+                    !string.Equals(DisplayPaths.VirtualTarget(targetDisplay, true), borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase)) ||
                 !DisplayPaths.ReadDesktopLayout().Sources.Any(source => !source.Primary &&
                     string.Equals(source.Name, targetDisplay, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidOperationException("电脑未能建立独立扩展屏。请重试连接。");
@@ -939,13 +2512,26 @@ internal sealed class ControlPanel : IDisposable
         using (var launcher = Process.Start(new ProcessStartInfo(powershell,
             "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + arguments) {
             WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true
+            RedirectStandardOutput = true, RedirectStandardError = true
         }))
         {
-            string output = launcher.StandardOutput.ReadToEnd();
-            launcher.WaitForExit();
+            var output = launcher.StandardOutput.ReadToEndAsync();
+            var diagnostics = launcher.StandardError.ReadToEndAsync();
+            if (!launcher.WaitForExit(150000))
+            {
+                try { launcher.Kill(); }
+                catch (InvalidOperationException) { }
+                return new DisplayScriptResult { status = false, error = "Display script timed out（显示脚本执行超时）" };
+            }
+
+            // A descendant may still hold a pipe. The launcher exit code is authoritative.
+            System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { output, diagnostics }, 1000);
             string error = launcher.ExitCode == 0 ? null :
-                (Array.FindLast(output.Split('\n'), line => !string.IsNullOrWhiteSpace(line)) ?? "").Trim();
+                (Array.FindLast((output.IsCompleted ? output.Result : "").Split('\n'),
+                    line => !string.IsNullOrWhiteSpace(line)) ??
+                (diagnostics.IsCompleted ? diagnostics.Result.Trim() : "")).Trim();
+            if (launcher.ExitCode != 0 && string.IsNullOrEmpty(error))
+                error = "显示脚本执行失败（退出码 " + launcher.ExitCode + "）。";
             return new DisplayScriptResult { status = launcher.ExitCode == 0, error = error };
         }
     }
@@ -958,7 +2544,17 @@ internal sealed class ControlPanel : IDisposable
         bool managed = File.Exists(settings);
         if (!managed) settings = Path.Combine(directory, "existing-sunshine.json");
         string secondary = SecondaryRuntimeDirectory;
-        if (secondDisplay ? !File.Exists(Path.Combine(secondary, "runtime.json")) : !File.Exists(settings))
+        if (secondDisplay && ReadAudioBinding() != null)
+        {
+            var runtime = new JavaScriptSerializer().Deserialize<SecondaryRuntime>(
+                File.ReadAllText(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")));
+            if (runtime.primaryIdentity)
+            {
+                response.StatusCode = 409;
+                return;
+            }
+        }
+        if (secondDisplay ? !File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")) : !File.Exists(settings))
         {
             response.StatusCode = 404;
             return;
@@ -995,7 +2591,7 @@ internal sealed class ControlPanel : IDisposable
                 .Replace("-----BEGIN CERTIFICATE-----", "").Replace("-----END CERTIFICATE-----", "");
             using (var expected = new X509Certificate2(Convert.FromBase64String(certificate)))
             {
-                string port = secondDisplay ? "49990" : "47990";
+                string port = secondDisplay ? "49990" : (primaryBasePort + 1).ToString(CultureInfo.InvariantCulture);
                 var request = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:" + port + upstreamPath);
                 request.Proxy = null;
                 request.AllowAutoRedirect = false;
@@ -1004,7 +2600,9 @@ internal sealed class ControlPanel : IDisposable
                 // Sunshine waits up to 10 seconds by default for the client's pairing handshake.
                 request.Timeout = request.ReadWriteTimeout = body != null && upstreamPath == "/api/pin" ? 15000 : 4000;
                 request.ServerCertificateValidationCallback = (sender, actual, chain, errors) =>
-                    actual != null && expected.GetCertHashString() == actual.GetCertHashString();
+                    actual != null && LiveAudioHostClient.FixedTimeEquals(
+                        LiveAudioHostClient.ComputeCertSha256(expected),
+                        LiveAudioHostClient.ComputeCertSha256(actual));
                 request.Headers[HttpRequestHeader.Authorization] = authorization;
                 if (body != null)
                 {
@@ -1018,7 +2616,10 @@ internal sealed class ControlPanel : IDisposable
                 using (var reader = new StreamReader(reply.GetResponseStream(), Encoding.UTF8))
                 {
                     if (!managed && suppliedAuthorization != null)
+                    {
                         existingSunshineAuthorization = suppliedAuthorization;
+                        liveSlotStates[0] = null;
+                    }
                     Reply(response, reader.ReadToEnd());
                 }
             }
@@ -1064,9 +2665,35 @@ internal sealed class ControlPanel : IDisposable
         response.OutputStream.Write(bytes, 0, bytes.Length);
     }
 
+    private static void MaintainCaptureIdentity(string operation)
+    {
+        try
+        {
+            var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", operation);
+            if (!result.status) Trace.TraceWarning(result.error);
+        }
+        catch (Exception error) { Trace.TraceWarning(error.Message); }
+    }
+
     public void Dispose()
     {
-        displayTimer.Dispose();
+        closing = true;
+        identityCancellation.Set();
+        lock (connectLifecycle)
+        using (var current = Process.GetCurrentProcess())
+        {
+            MaintainCaptureIdentity("-StopCaptureOnExit -IdentityOwnerPid " + current.Id +
+                " -IdentityOwnerStarted " + current.StartTime.ToUniversalTime().Ticks);
+        }
+        identityCancellation.Dispose();
+        lock (displayLifecycle)
+        {
+            displayTimer.Dispose();
+            audioFollow.Restore();
+        }
+        if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
+        if (locationHook != IntPtr.Zero) UnhookWinEvent(locationHook);
+        audioWindowTimer.Dispose();
         lease.Dispose();
         tray.Visible = false;
         tray.ContextMenuStrip.Dispose();

@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([switch] $Check, [switch] $Desktop, [switch] $Invite, [switch] $PrepareDisplay, [switch] $ReleaseDisplay)
+param([switch] $Check, [switch] $Desktop, [switch] $Invite, [switch] $PrepareDisplay, [switch] $ReleaseDisplay, [switch] $PanelReady)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -8,6 +8,17 @@ $sunshineConfig = 'D:\APP\chuanliu\Sunshine2\config\sunshine.conf'
 $managedPath = Join-Path $PSScriptRoot 'managed.json'
 $managed = if (Test-Path -LiteralPath $managedPath) { Get-Content -LiteralPath $managedPath -Raw | ConvertFrom-Json }
 if ($managed) { $sunshineConfig = $managed.sunshineConfig }
+else {
+    $existingPath = Join-Path $PSScriptRoot 'existing-sunshine.json'
+    if (Test-Path -LiteralPath $existingPath) {
+        try {
+            $existingProfile = Get-Content -LiteralPath $existingPath -Raw | ConvertFrom-Json
+            if ($existingProfile -and $existingProfile.PSObject.Properties['sunshineConfig'] -and ![string]::IsNullOrWhiteSpace([string]$existingProfile.sunshineConfig)) {
+                $sunshineConfig = [string]$existingProfile.sunshineConfig
+            }
+        } catch { }
+    }
+}
 
 function Wait-Ready {
     param([scriptblock] $Probe, [int] $Seconds, [string] $Failure)
@@ -309,7 +320,7 @@ try {
     } elseif ($hotspotReady) {
         Write-Host "电脑端已就绪。请在手机或平板上打开「屏幕扩展」。手动添加主机时使用 $address。"
     }
-    if (($Invite -or $Desktop) -and -not $Check) {
+    if (($Invite -or $Desktop) -and -not $Check -and !$PanelReady) {
         $step = '启动控制面板'
         $preview = Join-Path $PSScriptRoot 'CameraPreview.exe'
         if ((Test-Path -LiteralPath $preview) -and -not (Get-Process -Name CameraPreview -ErrorAction SilentlyContinue)) {
@@ -332,7 +343,7 @@ try {
             throw 'Hotspot unavailable（请开启电脑移动热点后再发送邀请）'
         }
     }
-    if ($Desktop) { Start-Sleep -Seconds 6 }
+    if ($Desktop -and !$PanelReady) { Start-Sleep -Seconds 6 }
     exit 0
 } catch {
     Write-Host ""
