@@ -1451,7 +1451,50 @@ function Assert-ReleaseUpdateIdle([string]$Target) {
     }
 }
 
-function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$RegisterUninstall) {
+function Update-OwnedLegacyShortcut([string]$Target, [string]$DesktopPath) {
+    if (!$DesktopPath) { return }
+    $shortcutPath = Join-Path $DesktopPath '屏幕扩展控制台.lnk'
+    if (!(Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { return }
+    $legacyTarget = Join-Path $Target 'launch.cmd'
+    $panelTarget = Join-Path $Target 'CameraPreview.exe'
+    try {
+        foreach ($path in $shortcutPath,$legacyTarget,$panelTarget) {
+            for ($parent = [IO.Path]::GetFullPath($path); $parent; $parent = [IO.Path]::GetDirectoryName($parent)) {
+                Assert-RegularPath $parent
+            }
+        }
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcutPath)
+        if (![string]::Equals($link.TargetPath, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+    } catch { return }
+
+    $temporaryLink = Join-Path $DesktopPath ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
+    try {
+        $originalHash = (Get-FileHash -LiteralPath $shortcutPath).Hash
+        [IO.File]::Copy($shortcutPath, $temporaryLink)
+        $link = $shell.CreateShortcut($temporaryLink)
+        if (![string]::Equals($link.TargetPath, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+        $link.TargetPath = $panelTarget
+        $link.Arguments = '--launch'
+        $link.WorkingDirectory = $Target
+        $link.IconLocation = "$panelTarget,0"
+        $link.Save()
+        Assert-RegularPath $shortcutPath
+        if ((Get-FileHash -LiteralPath $shortcutPath).Hash -ne $originalHash) { return }
+        [IO.File]::Replace($temporaryLink, $shortcutPath, [NullString]::Value)
+    } finally {
+        if ([IO.File]::Exists($temporaryLink)) { [IO.File]::Delete($temporaryLink) }
+    }
+}
+
+function ConvertTo-ReleasePanelVersion([string]$Text) {
+    $parsed = $null
+    if ($Text -match '\A[0-9]+\.[0-9]+\.[0-9]+\z' -and [version]::TryParse($Text, [ref]$parsed)) {
+        return $parsed
+    }
+}
+
+function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$RegisterUninstall, [switch]$MigrateDesktopShortcut) {
     $required = 'CameraPreview.exe','ControlPanel.html','launch.ps1'
     $files = $required + @(
         'Start-SecondDisplay.ps1',
@@ -1522,10 +1565,13 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
             throw 'Existing uninstall registration belongs to another installation（检测到另一份安装，无法安全更新）。'
         }
         $installedVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Target 'CameraPreview.exe')).ProductVersion
-        if ($installedVersion -notmatch '^\d+\.\d+\.\d+$') { $installedVersion = $previousUninstallReg.DisplayVersion }
-        $payloadVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($sources['CameraPreview.exe']).ProductVersion
-        if ($payloadVersion -notmatch '^\d+\.\d+\.\d+$' -or
-            ($installedVersion -match '^\d+\.\d+\.\d+$' -and [version]$payloadVersion -le [version]$installedVersion)) {
+        $installedVersion = ConvertTo-ReleasePanelVersion $installedVersion
+        if (!$installedVersion) { $installedVersion = ConvertTo-ReleasePanelVersion $previousUninstallReg.DisplayVersion }
+        if (!$installedVersion) {
+            throw 'Installed version cannot be verified（无法确认已安装版本，请手工运行 Setup.exe 覆盖升级）。'
+        }
+        $payloadVersion = ConvertTo-ReleasePanelVersion ([Diagnostics.FileVersionInfo]::GetVersionInfo($sources['CameraPreview.exe']).ProductVersion)
+        if (!$payloadVersion -or $payloadVersion -le $installedVersion) {
             throw 'Update version is not newer（安装包版本无效或低于、等于已安装版本）。'
         }
     }
@@ -1588,6 +1634,7 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
             Set-AppUninstallRegistration $Target
         }
         Assert-UpgradeStep 'PanelUpdatePost'
+        if ($MigrateDesktopShortcut) { Update-OwnedLegacyShortcut $Target $desktop }
     } catch {
         $failure = $_
         if ($uninstallRegModified) {
@@ -1741,7 +1788,7 @@ $hasManagedMarker = Test-Path -LiteralPath (Join-Path $app 'managed.json') -Path
 $hasPairingSecret = Test-Path -LiteralPath (Join-Path $app 'pairing-secret') -PathType Leaf
 if (!$PrepareSecondDisplay -and $service -and !$existing -and $hasManagedMarker -and $hasPairingSecret) {
     Write-Host "Upgrade target: $app; branch: managed; service: $serviceExe"
-    Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall
+    Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall -MigrateDesktopShortcut
     if ($ReleaseUpdate) { exit 11 }
     $managedSunshineExe = Join-Path $sunshine 'sunshine.exe'
     if (Test-Path -LiteralPath $managedSunshineExe -PathType Leaf) {

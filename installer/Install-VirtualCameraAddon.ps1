@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$AddonArchive,
     [Parameter(Mandatory, ParameterSetName = 'Install')][string]$ExpectedSha256,
     [Parameter(ParameterSetName = 'Install')][switch]$FromOfficialRelease,
+    [Parameter(ParameterSetName = 'Install')][ValidateNotNullOrEmpty()][string]$PanelVersion,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -24,7 +25,7 @@ try {
         $register = { param($dll) Invoke-CameraCom $dll }
         $runtime = { param($stage) Install-CameraDesktopRuntime $stage }
         $source = if ($FromOfficialRelease) { 'https://api.github.com/repos/XIA020/screen-extension/releases' } else { 'local-archive' }
-        Install-CameraAddon $target $AddonArchive $ExpectedSha256 $register $unregister $runtime $source
+        Install-CameraAddon $target $AddonArchive $ExpectedSha256 $register $unregister $runtime $source -PanelVersion $PanelVersion
     }
     exit 0
 } catch {

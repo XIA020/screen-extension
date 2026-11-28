@@ -274,7 +274,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
             int.TryParse(registeredBuild as string, out build) && build >= 22000;
     }
 
-    private static bool TryStableVersion(string tag, out Version version)
+    internal static bool TryStableVersion(string tag, out Version version)
     {
         version = null;
         if (tag == null || !Regex.IsMatch(tag, @"^v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z"))

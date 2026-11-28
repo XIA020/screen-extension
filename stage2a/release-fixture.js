@@ -13,10 +13,11 @@ const server = http.createServer((req, res) => {
     const checksum = { name: 'SHA256SUMS.txt', browser_download_url: base + '/sums' };
     if (mode === 'hits') return res.end(JSON.stringify(hits));
     if (file === 'releases') {
-        const stable = { draft: false, prerelease: false, assets: [pack, checksum] };
-        const draft = { draft: true, prerelease: false, assets: [pack, checksum] };
-        const preview = { draft: false, prerelease: true, assets: [pack, checksum] };
+        const stable = { tag_name: "v0.3.0", draft: false, prerelease: false, assets: [pack, checksum] };
+        const draft = { tag_name: "v0.3.2", draft: true, prerelease: false, assets: [pack, checksum] };
+        const preview = { tag_name: "v0.3.1", draft: false, prerelease: true, assets: [pack, checksum] };
         if (mode === 'http-error') { res.writeHead(503); return res.end(); }
+        if (mode === 'preview-tag') return res.end(JSON.stringify(['v0.3.1-rc.1', 'v0.3.1-beta', undefined].map(tag_name => ({ ...stable, tag_name }))));
         if (mode === 'missing-asset') stable.assets = [pack];
         if (mode === 'foreign') pack.browser_download_url = 'http://127.0.0.1:1/archive';
         return res.end(JSON.stringify(mode === 'no-release' ? [draft, preview, {draft:false,prerelease:false,assets:[]}] : [stable]));

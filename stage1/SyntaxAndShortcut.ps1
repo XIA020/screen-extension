@@ -65,3 +65,35 @@ if (!(Test-Path -LiteralPath $shortcut) -or $shell.CreateShortcut($shortcut).Tar
     throw 'Foreign shortcut was replaced or removed'
 }
 'PASS creation and cleanup preserve foreign shortcut'
+
+foreach ($name in 'Assert-RegularPath','Update-OwnedLegacyShortcut') {
+    $definition = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$migrationPath = Join-Path $desktop '屏幕扩展控制台.lnk'
+$externalDirectory = Join-Path $artifact 'fixture-external'
+$null = New-Item -ItemType Directory -Path $externalDirectory -Force
+$externalTarget = Join-Path $externalDirectory 'launch.cmd'
+'rem fixture' | Set-Content -LiteralPath $externalTarget -Encoding ASCII
+$link = $shell.CreateShortcut($migrationPath)
+$link.TargetPath = $externalTarget
+$link.Save()
+$hash = (Get-FileHash -LiteralPath $migrationPath).Hash
+Update-OwnedLegacyShortcut $app $desktop
+if ((Get-FileHash -LiteralPath $migrationPath).Hash -ne $hash) { throw 'Foreign launch.cmd shortcut was modified' }
+'PASS migration preserves external launch.cmd shortcut byte for byte'
+
+$redirectedDesktop = Join-Path $artifact ('fixture-desktop-link-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Junction -Path $redirectedDesktop -Target $desktop
+try {
+    $link = $shell.CreateShortcut($migrationPath)
+    $link.TargetPath = Join-Path $app 'launch.cmd'
+    $link.Save()
+    $hash = (Get-FileHash -LiteralPath $migrationPath).Hash
+    Update-OwnedLegacyShortcut $app $redirectedDesktop
+    if ((Get-FileHash -LiteralPath $migrationPath).Hash -ne $hash) { throw 'Shortcut under reparse desktop was modified' }
+    'PASS migration skips shortcut under reparse desktop'
+} finally { [IO.Directory]::Delete($redirectedDesktop) }

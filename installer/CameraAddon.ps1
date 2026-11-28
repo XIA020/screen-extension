@@ -1,5 +1,4 @@
 ﻿. (Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1')
-$cameraPanelVersion = [version]'0.2.0'
 $cameraComPath = 'virtual-camera\Source\VCamNetSampleSource.comhost.dll'
 $cameraHostPath = 'virtual-camera\Host\bin\Release\net8.0-windows\TabletCameraHost.exe'
 $cameraComKey = 'HKLM:\SOFTWARE\Classes\CLSID\{ccdbb60f-f432-4c95-854f-2f3925d0d832}\InprocServer32'
@@ -43,7 +42,7 @@ function Install-CameraDesktopRuntime([string]$Staging) {
     if ($process.ExitCode -ne 0) { throw "Desktop Runtime setup failed（桌面运行时安装失败） $($process.ExitCode)" }
 }
 
-function Expand-VerifiedCameraArchive([string]$Archive, [string]$Sha256, [string]$Stage) {
+function Expand-VerifiedCameraArchive([string]$Archive, [string]$Sha256, [string]$Stage, [version]$PanelVersion) {
     Assert-CameraRegularPath $Archive
     if ($Sha256 -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid archive checksum（摄像头压缩包校验值无效）。' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -70,8 +69,14 @@ function Expand-VerifiedCameraArchive([string]$Archive, [string]$Sha256, [string
             if (!$manifestEntry -or $manifestEntry.Length -gt 64KB) { throw 'Manifest missing（摄像头组件清单缺失或超出大小限制）。' }
             $reader = [IO.StreamReader]::new($manifestEntry.Open())
             try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            if ($manifest.schemaVersion -ne 1 -or $manifest.architecture -cne 'win-x64' -or
-                $cameraPanelVersion -lt [version]$manifest.minPanelVersion -or $cameraPanelVersion -gt [version]$manifest.maxPanelVersion) {
+            $lower = [version]$manifest.minPanelVersion
+            $upper = [version]$manifest.maxPanelVersion
+            $legacyContract = [version]'0.2.0'
+            $compatible = $lower -and $upper -and (
+                ($lower -le $PanelVersion -and $PanelVersion -le $upper) -or
+                ($PanelVersion.Major -eq 0 -and $PanelVersion.Minor -eq 3 -and
+                    $lower -le $legacyContract -and $legacyContract -le $upper))
+            if ($manifest.schemaVersion -ne 1 -or $manifest.architecture -cne 'win-x64' -or !$compatible) {
                 throw 'Incompatible camera add-on（摄像头组件与控制台版本或架构不兼容）。'
             }
             $version = [version]$manifest.version
@@ -110,7 +115,20 @@ function Open-CameraAddonLock([string]$Target) {
         [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
 }
 
-function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256, [scriptblock]$Register, [scriptblock]$Unregister, [scriptblock]$Runtime, [string]$Source) {
+function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256, [scriptblock]$Register, [scriptblock]$Unregister, [scriptblock]$Runtime, [string]$Source, [string]$PanelVersion) {
+    Assert-CameraRegularPath $Target
+    if (!$PanelVersion) {
+        $panel = Join-Path $Target 'CameraPreview.exe'
+        Assert-CameraRegularPath $panel
+        if (Test-Path -LiteralPath $panel -PathType Leaf) {
+            $PanelVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($panel).ProductVersion
+        }
+    }
+    $parsedVersion = $null
+    if ($PanelVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+        ![version]::TryParse($PanelVersion, [ref]$parsedVersion)) {
+        throw 'Invalid panel version（无法确认控制台版本，已拒绝安装摄像头组件）。'
+    }
     $lock = Open-CameraAddonLock $Target
     $directory = Join-Path $Target 'virtual-camera'
     $receipt = Join-Path $Target 'virtual-camera-addon.json'
@@ -123,7 +141,7 @@ function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256,
             throw 'Existing camera files detected（已检测到摄像头文件，请先检查现有安装）。'
         }
         $null = New-Item -ItemType Directory -Path $stage
-        $version = Expand-VerifiedCameraArchive $Archive $Sha256 $stage
+        $version = Expand-VerifiedCameraArchive $Archive $Sha256 $stage $parsedVersion
         & $Runtime $stage
         $stagedReceipt = Join-Path $stage 'virtual-camera-addon.json'
         @{

@@ -90,6 +90,9 @@ internal static class CameraAddonChecks
     private static void InstallWithStandin(string archive, string hash)
     {
         Interlocked.Increment(ref installCalls);
+        var target = Path.Combine(lab, @"redirect\ProgramFiles\TabletDisplay");
+        Directory.CreateDirectory(target);
+        File.Copy(Path.Combine(lab, "CameraPreview.exe"), Path.Combine(target, "CameraPreview.exe"));
         var start = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + script +
             "\" -IsolatedRoot \"" + Path.Combine(lab, "redirect") +
             "\" -InstallVirtualCameraAddon -AddonArchive \"" + archive + "\" -ExpectedSha256 " + hash);
@@ -146,6 +149,7 @@ internal static class CameraAddonChecks
             script = args[1];
             fixtureBase = "http://127.0.0.1:" + args[2];
             CheckLocalApi(Manager("redirect", InstallWithStandin), args[3]);
+            VerifyFailure("preview-tag", "unavailable", "暂无兼容");
             VerifyFailure("no-release", "unavailable", "暂无兼容");
             VerifyFailure("http-error", "unavailable", "暂时无法访问");
             VerifyFailure("tampered", "error", "SHA-256 不匹配");
@@ -155,6 +159,8 @@ internal static class CameraAddonChecks
             var hits = (object[])Read(new Uri(fixtureBase + "/hits"), "GET", HttpStatusCode.OK);
             Check(Array.IndexOf(hits, "/no-release/archive") < 0 && Array.IndexOf(hits, "/no-release/sums") < 0,
                 "draft and prerelease assets never requested");
+            Check(Array.IndexOf(hits, "/preview-tag/archive") < 0 && Array.IndexOf(hits, "/preview-tag/sums") < 0,
+                "RC, beta and missing release tags never request assets");
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var offlineUri = new Uri("http://" + listener.LocalEndpoint + "/releases");

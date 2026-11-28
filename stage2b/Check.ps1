@@ -148,6 +148,29 @@ foreach ($branch in 'managed','prototype','migrated') {
         registry=@{ $regKey=@{ InstallLocation=$app; DisplayVersion='0.2.0' } }
     }
     $oldState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standin -Encoding UTF8
+    if ($branch -eq 'managed') {
+        $panelPath = Join-Path $app 'CameraPreview.exe'
+        'unversioned console fixture' | Set-Content -LiteralPath $panelPath
+        $unknownHash = (Get-FileHash -LiteralPath $panelPath).Hash
+        $oldState.activeStream = $false
+        $oldState.registry[$regKey].DisplayVersion = '999999999999.0.0'
+        $oldState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standin -Encoding UTF8
+        Run-Upgrade $box 1
+        Confirm ((Get-FileHash -LiteralPath $panelPath).Hash -eq $unknownHash -and
+            (Get-Content -LiteralPath (Join-Path $box 'install-output.txt') -Raw) -match 'Installed version cannot be verified') 'online update rejects unversioned console and unparseable registry before replacement'
+        $oldState.registry[$regKey].DisplayVersion = '0.2.0'
+        $oldState.activeStream = $true
+        $oldState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standin -Encoding UTF8
+
+        Copy-Item -LiteralPath (Join-Path $payload 'app\launch.cmd') -Destination $app
+        $fixtureDesktop = Join-Path $box 'Desktop'
+        $null = New-Item -ItemType Directory -Path $fixtureDesktop
+        $desktopLink = Join-Path $fixtureDesktop '屏幕扩展控制台.lnk'
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($desktopLink)
+        $link.TargetPath = Join-Path $app 'launch.cmd'
+        $link.Save()
+    }
     $oldHash = (Get-FileHash -LiteralPath (Join-Path $app 'CameraPreview.exe')).Hash
     Run-Upgrade $box 1
     $blocked = Get-Content -LiteralPath $standin -Raw | ConvertFrom-Json
@@ -158,6 +181,11 @@ foreach ($branch in 'managed','prototype','migrated') {
     $oldState.activeStream = $false
     $oldState | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standin -Encoding UTF8
     Run-Upgrade $box 11
+    if ($branch -eq 'managed') {
+        $link = $shell.CreateShortcut($desktopLink)
+        Confirm ($link.TargetPath -eq $panelPath -and $link.Arguments -eq '--launch' -and
+            $link.WorkingDirectory -eq $app -and $link.IconLocation -eq "$panelPath,0") 'owned desktop shortcut migrates during managed update using registry version fallback'
+    }
     $after = Get-Content -LiteralPath $standin -Raw | ConvertFrom-Json
     $changed = @($before | Where-Object { (Get-FileHash -LiteralPath $_.Path).Hash -ne $_.Hash })
     Confirm ($changed.Count -eq 0) "$branch preserves $($before.Count) pairing/configuration/user/camera/journal files byte for byte"

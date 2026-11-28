@@ -3,12 +3,15 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
     [version]$ComponentVersion = '0.2.0',
-    [version]$MinimumPanelVersion = '0.2.0',
-    [version]$MaximumPanelVersion = '0.2.0'
+    [version]$MinimumPanelVersion = '0.2.0'
 )
 $ErrorActionPreference = 'Stop'
-if ($MinimumPanelVersion -gt $MaximumPanelVersion) { throw 'Invalid panel version range（控制台兼容版本范围无效）。' }
 $root = Split-Path $PSScriptRoot
+$versionSource = Get-Content -LiteralPath (Join-Path $root 'AppVersion.cs') -Raw
+$match = [regex]::Match($versionSource, 'internal const string Number = "([0-9]+\.[0-9]+\.[0-9]+)";')
+if (!$match.Success) { throw 'Invalid AppVersion（无法读取控制台版本）。' }
+$maximumPanelVersion = [version]$match.Groups[1].Value
+if ($MinimumPanelVersion -gt $maximumPanelVersion) { throw 'Invalid panel version range（控制台兼容版本范围无效）。' }
 $output = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination))
 if (Test-Path -LiteralPath $output) { throw 'Output exists（请选择新的组件输出目录）。' }
 
@@ -42,7 +45,7 @@ try {
         schemaVersion = 1
         version = $ComponentVersion.ToString()
         minPanelVersion = $MinimumPanelVersion.ToString()
-        maxPanelVersion = $MaximumPanelVersion.ToString()
+        maxPanelVersion = $maximumPanelVersion.ToString()
         architecture = 'win-x64'
         files = $files
     }

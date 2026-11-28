@@ -104,7 +104,9 @@ internal sealed class CameraAddonManager
                 if (records == null) throw new InvalidDataException("正式发布渠道返回的版本清单无效。");
                 foreach (var release in records)
                 {
-                    if (release == null || release.draft != false || release.prerelease != false || release.assets == null) continue;
+                    Version releaseVersion;
+                    if (release == null || release.draft != false || release.prerelease != false || release.assets == null ||
+                        !ReleaseUpdateManager.TryStableVersion(release.tag_name, out releaseVersion)) continue;
                     var archive = FindAsset(release, ArchiveName);
                     if (archive == null) continue;
                     var sums = FindAsset(release, "SHA256SUMS.txt");
@@ -288,7 +290,7 @@ internal sealed class CameraAddonManager
         {
             FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script +
-                "\" -AddonArchive \"" + archive + "\" -ExpectedSha256 " + sha256 + " -FromOfficialRelease",
+                "\" -AddonArchive \"" + archive + "\" -ExpectedSha256 " + sha256 + " -PanelVersion " + AppVersion.Number + " -FromOfficialRelease",
             UseShellExecute = true,
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden
@@ -303,6 +305,7 @@ internal sealed class CameraAddonManager
 
     private sealed class Release
     {
+        public string tag_name { get; set; }
         public bool? draft { get; set; }
         public bool? prerelease { get; set; }
         public Asset[] assets { get; set; }

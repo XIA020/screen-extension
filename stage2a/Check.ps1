@@ -41,7 +41,7 @@ function Hashes([string]$Directory) {
 }
 
 $sha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-Check ((Get-Content -LiteralPath $sums) -eq "$sha  TabletDisplay-VirtualCamera-win-x64.zip") 'real ZIP checksum matches SHA256SUMS'
+Check (@(Get-Content -LiteralPath $sums | Where-Object { $_ -eq "$sha  TabletDisplay-VirtualCamera-win-x64.zip" }).Count -eq 1) 'real ZIP checksum matches SHA256SUMS'
 Check (!(Test-Path -LiteralPath (Join-Path $Payload 'app\virtual-camera')) -and
     !(Test-Path -LiteralPath (Join-Path $Payload 'windowsdesktop-runtime-win-x64.exe')) -and
     (Test-Path -LiteralPath (Join-Path $Payload 'app\CameraPreview.exe'))) 'extracted main setup contains console and omits camera and runtime'
@@ -180,6 +180,7 @@ Check (!(Test-Path -LiteralPath (Join-Path $freshApp 'virtual-camera')) -and !(T
 $rollbackApp = Join-Path $lab 'rollback-app'
 $null = New-Item -ItemType Directory -Path $rollbackApp
 $registrationMarker = Join-Path $rollbackApp 'fixture-registration'
+$panelProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion
 try {
     Install-CameraAddon $rollbackApp $archive $sha {
         param($dll)
@@ -188,7 +189,7 @@ try {
         throw 'Injected registration failure'
     } {
         Remove-Item -LiteralPath $registrationMarker
-    } {} 'rollback-fixture'
+    } {} 'rollback-fixture' -PanelVersion $panelProductVersion
     throw 'Expected installation failure'
 } catch {
     Check ($_.Exception.Message -eq 'Injected registration failure') 'registration failure propagated'
@@ -203,6 +204,9 @@ try {
     $entry = $zip.GetEntry('virtual-camera-addon-manifest.json')
     $reader = [IO.StreamReader]::new($entry.Open())
     try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    Check ($manifest.minPanelVersion -eq '0.2.0' -and
+        $manifest.maxPanelVersion -eq $panelProductVersion) 'component manifest spans 0.2.0 through the deployed panel version'
+    $originalManifestHash = $manifest.files[0].sha256
     $manifest.files[0].sha256 = '0' * 64
     $entry.Delete()
     $writer = [IO.StreamWriter]::new($zip.CreateEntry('virtual-camera-addon-manifest.json').Open())
@@ -210,12 +214,35 @@ try {
 } finally { $zip.Dispose() }
 $manifestSha = (Get-FileHash -LiteralPath $tamperedManifestArchive).Hash
 try {
-    Install-CameraAddon $rollbackApp $tamperedManifestArchive $manifestSha { throw 'Unexpected registration' } {} { throw 'Unexpected runtime installation' } 'manifest-fixture'
+    Install-CameraAddon $rollbackApp $tamperedManifestArchive $manifestSha { throw 'Unexpected registration' } {} { throw 'Unexpected runtime installation' } 'manifest-fixture' -PanelVersion $panelProductVersion
     throw 'Expected manifest rejection'
 } catch {
     Check ($_.Exception.Message -match 'Component checksum mismatch') 'inner file checksum enforced independently of valid ZIP SHA-256'
 }
 Check (!(Get-ChildItem -LiteralPath $rollbackApp -Force)) 'manifest rejection leaves no partial files'
+
+foreach ($invalid in $null,'0.3.0-rc.1') {
+    try {
+        Install-CameraAddon $rollbackApp $archive $sha { throw 'Unexpected registration' } {} { throw 'Unexpected runtime installation' } 'version-fixture' -PanelVersion $invalid
+        throw 'Expected version rejection'
+    } catch {
+        Check ($_.Exception.Message -match '^Invalid panel version') 'missing or invalid panel version fails closed'
+    }
+}
+Check (!(Get-ChildItem -LiteralPath $rollbackApp -Force)) 'unknown panel version leaves no partial files'
+
+$zip = [IO.Compression.ZipFile]::Open($tamperedManifestArchive, 'Update')
+try {
+    $manifest.maxPanelVersion = '0.2.0'
+    $manifest.files[0].sha256 = $originalManifestHash
+    $zip.GetEntry('virtual-camera-addon-manifest.json').Delete()
+    $writer = [IO.StreamWriter]::new($zip.CreateEntry('virtual-camera-addon-manifest.json').Open())
+    try { $writer.Write(($manifest | ConvertTo-Json -Depth 5)) } finally { $writer.Dispose() }
+} finally { $zip.Dispose() }
+$legacySha = (Get-FileHash -LiteralPath $tamperedManifestArchive).Hash
+$legacyStage = Join-Path $lab 'legacy-stage'
+$null = New-Item -ItemType Directory -Path $legacyStage
+Check ((Expand-VerifiedCameraArchive $tamperedManifestArchive $legacySha $legacyStage ([version]$panelProductVersion)) -eq '0.2.0') 'current panel accepts legacy 0.2.0-only camera archive'
 
 $redirectedApp = Join-Path $lab 'linked-app'
 $null = New-Item -ItemType Junction -Path $redirectedApp -Target $rollbackApp
