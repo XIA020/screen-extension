@@ -69,3 +69,19 @@
 - Win11 24H2+ 完整，21H2–23H2 基础。Win10 1903+ x64 默认拦截，`--allow-experimental-win10` 对应安装脚本 `-AllowExperimentalWin10`，仅基础模式，关闭 VB-CABLE 自动部署和声音跟随，体检报告 IddCx 和热点限制。
 - VMware Win11 客机未运行，`vmrun listSnapshots` 返回 `Before_StatusBarTimer_v1.1.1_2026-11-15` 与 `AudioFollow-BeforeLegacyValidation`。虚拟机为 EFI、硬件版本 21、4 vCPU、6144 MB、NAT。两个快照的纯净程度、客机授权、VMware Tools/自动化登录尚未确认。断网测试需后续在授权的隔离快照中断开网卡，宿主生产环境继续保持原状态。
 - 完整 Windows 构建复用 `stage1/artifacts/p0-reference/app/live-audio-host` 与 `p0-cache`，目标 `stage1/artifacts/TabletDisplay-P1-final.exe`。阶段 2 验证入口 `stage1/Check-P1.ps1 -Setup <安装包>`，历史回归入口见 P0 小节。既有声音跟随时序用例使用独立模拟路由日志，消除复跑时旧状态干扰，连续三次完整通过。
+
+## 2026-12-02 屏幕扩展 0.4 阶段 2C（实机缺陷闭环与 VMware Win11 断网全绿复验）
+
+- 分支 `XIA020/screen-ext-v04-opt`，修复提交 `9c7edc5ec127`（未 push），工单 `task_4b585c34e0ab`、`ctx_25a131383b7a`。
+- 闭环修复阶段 2B 实机定位的全部缺陷，并补充无声卡主机虚拟声卡检测容错：
+  1. `TextFiles.ps1` 的 `Read-TabletText` 改用 `FileStream(..., FileMode.Open, FileAccess.Read, FileShare.ReadWrite -bor FileShare.Delete)` 复制至 `MemoryStream` 读取并释放句柄，彻底解决运行中 `sunshine.log` 文件共享锁冲突导致安装 100% 回滚的 P0 缺陷；`installer/ProductHost.ps1` 轮询 `Find-DisplayId` 增加瞬态 `IOException` 捕获重试。
+  2. `installer/Install.ps1` 的 `Remove-CapturePayload` 按通配符彻底清理 `sunshine.log`、`sunshine.log.*` 及 `service.log*`，同时完整保留 `credentials/*`、`sunshine_state.json`、`apps.json`。
+  3. `installer/Install.ps1` 增加首次安装（安装前无 `managed.json` 且无旧安装目录）在写入卸载注册表前失败回滚的孤儿目录安全清理。
+  4. `installer/VBCableOneClick.ps1` 的 `Get-CableDevices` 对无声卡主机 `Get-PnpDevice -Class Media -PresentOnly` 抛出的 `ObjectNotFound` 容错返回空集合，使其按设计返回 `12`（核心就绪、跳过 VB-CABLE）而非误报 `21`（事务未完成）。
+  5. `stage1/Check-P1.ps1` 新增 4 项回归测试覆盖写锁读日志、轮转日志清理及首次安装回滚清理孤儿目录。
+- 重编整包 `stage1/artifacts/TabletDisplay-P1-final.exe`：`51,821,056` 字节，SHA-256 `795AB50EE195A8E9C161E9FA96D163D41B2FE78CD97E70BC916546930B599F4D`，全部 C# 目标 `/warnaserror` 0 错误 0 警告；全量 5 套自动化回归 200 / 200 PASS（`Check-P1` 30、`Check-P0` 23、`SyntaxAndShortcut` 11、`stage1/Check` 46、`stage2b/Check` 90）。
+- VMware Win11 24H2（`en-US`，`ACP 1252`，无声卡，严格断网）基于快照 `Before_StatusBarTimer_v1.1.1_2026-11-15` 清零旧原型及 MttVDD 后完成用例 A / B / C 全绿复验：
+  - 用例 A：核心安装无回滚（无声卡按设计返回 `12`），`TabletDisplayHostService` 保持 `Running`，`sunshine.exe` 运行于 `C:\Program Files\TabletDisplay\live-audio-host` 并监听隔离端口 `48984/48989/48990/49010`，`sunshine.conf` UTF-8 无 BOM 且写入真实 `output_name`，`managed.json`/5 条防火墙规则/2 条计划任务/卸载注册表/桌面中文快捷方式「屏幕扩展控制台.lnk」（Unicode `IShellLinkW` 核验目标/参数/图标完整）全部落盘；控制台隔离端口 `48998` 返回 HTTP 200 UTF-8 中文页及完整脱敏诊断 JSON。
+  - 用例 B：外部 `SunshineService` + 外部 `sunshine.conf` + `TCP 47989` 并存下完整重装，产品服务以 `isolationMode=coexist` 持续运行于 `48989` 组，外部服务、配置（SHA-256 不变）与 `47989` 监听 100% 完好。
+  - 用例 C：经卸载注册表 `QuietUninstallString` 完成暂存自复制卸载（退出码 `0`），服务、防火墙、计划任务、桌面快捷方式、卸载注册表及全部 `sunshine.log*` / `service.log*` 彻底清零，可恢复配对资产与外部 Sunshine 100% 保留。
+- 复验完整报告与回收证据位于 `D:\Temp\vm-win11-p1-reverify\report.md`。测完已强制关机并字节级还原至原始快照 `Before_StatusBarTimer_v1.1.1_2026-11-15`（`vmrun list` 0 台运行，2 个原始快照完整无损，`Windows11.vmx` SHA-256 与测前完全一致）。
