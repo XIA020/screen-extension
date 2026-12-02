@@ -262,11 +262,20 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
             } else {
                 $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
                 $primaryTarget = [TabletDisplay.DisplayPaths]::VirtualTarget($display, $true)
+                $lastLogError = $null
                 for ($attempt = 0; $attempt -lt 35 -and !$displayId; $attempt++) {
-                    $displayId = Find-DisplayId (Join-Path $configDir 'sunshine.log') $display
+                    try {
+                        $displayId = Find-DisplayId (Join-Path $configDir 'sunshine.log') $display
+                        $lastLogError = $null
+                    } catch [IO.IOException] {
+                        $lastLogError = $_.Exception.Message
+                    }
                     if (!$displayId) { Start-Sleep -Seconds 1 }
                 }
-                if (!$displayId -or !$primaryTarget) { throw '串流宿主未识别到虚拟副屏。' }
+                if (!$displayId -or !$primaryTarget) {
+                    if ($lastLogError) { throw "读取串流宿主日志超时：$lastLogError" }
+                    throw '串流宿主未识别到虚拟副屏。'
+                }
                 Set-ProductServiceState Stop
                 [IO.File]::AppendAllText($configFile, 'output_name = ' + $displayId + [Environment]::NewLine, $script:TabletUtf8)
                 Set-ProductServiceState Start

@@ -87,10 +87,49 @@ $null = Run-Installer $clean 0 @('-AllowExperimentalWin10')
 $state = Read-State $clean
 Confirm ($state.productService.State -eq 'Running' -and $state.service.Status -eq 'Running' -and
     @($state.history -match '^Create:TabletDisplayHostService$').Count -eq 1) 'reinstall restarts product service without recreating it or touching third-party service'
+$cleanConfig = Join-Path $clean 'ProgramFiles\TabletDisplay\live-audio-host\config'
+$null = New-Item -ItemType Directory -Path (Join-Path $cleanConfig 'credentials') -Force
+foreach ($logName in 'sunshine.log','sunshine.log.1','sunshine.log.2','sunshine.log.3','service.log','service.log.1') {
+    Write-TabletText (Join-Path $cleanConfig $logName) "rotated-$logName"
+}
+foreach ($assetName in 'sunshine_state.json','apps.json','credentials\cacert.pem','credentials\cakey.pem') {
+    Write-TabletText (Join-Path $cleanConfig $assetName) "preserved-$assetName"
+}
 $null = Run-Installer $clean 0 @('-Uninstall')
 $state = Read-State $clean
 Confirm (!$state.productService -and $state.service.PathName -eq $foreign.PathName -and
     $state.service.Status -eq 'Running' -and $state.firewallRules.Count -eq 1 -and $state.firewallRules[0].Name -eq $foreignRule.Name) 'owned uninstall preserves foreign Sunshine service and firewall'
+$remainingLogs = @('sunshine.log','sunshine.log.1','sunshine.log.2','sunshine.log.3','service.log','service.log.1' |
+    Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
+$preservedAssets = @('sunshine_state.json','apps.json','credentials\cacert.pem','credentials\cakey.pem' |
+    Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
+Confirm ($remainingLogs.Count -eq 0 -and $preservedAssets.Count -eq 4) 'uninstall removes rotated sunshine and service logs while preserving pairing assets'
+
+$lockedLog = Join-Path $box 'locked-sunshine.log'
+$expectedDisplayId = '{3387ee28-65b6-5e03-9eab-7b64e67637f1}'
+$logPayload = [Text.Encoding]::UTF8.GetBytes('{"device_id": "' + $expectedDisplayId + '", "display_name": "\\\\.\\DISPLAY5"}' + [Environment]::NewLine)
+$installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$null)
+$findDisplayDef = $installerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Find-DisplayId' }, $true)
+if (!$findDisplayDef) { throw 'Find-DisplayId definition not found' }
+Invoke-Expression $findDisplayDef.Extent.Text
+foreach ($writerShare in [IO.FileShare]::ReadWrite, [IO.FileShare]::Read) {
+    $writer = [IO.FileStream]::new($lockedLog, [IO.FileMode]::Create, [IO.FileAccess]::Write, $writerShare)
+    try {
+        $writer.Write($logPayload, 0, $logPayload.Length)
+        $writer.Flush()
+        $lockedRead = Read-TabletText $lockedLog
+        $extractedId = Find-DisplayId $lockedLog '\\.\DISPLAY5'
+        Confirm ($lockedRead.Text.Contains($expectedDisplayId) -and $extractedId -eq $expectedDisplayId) "Read-TabletText and Find-DisplayId succeed under active write lock ($writerShare)"
+    } finally {
+        $writer.Dispose()
+    }
+}
+
+$freshFail = (New-Item -ItemType Directory -Path (Join-Path $box 'fresh-fail')).FullName
+Write-State $freshFail @{osBuild=26100; faultInjection=@{ProductStartFail=$true}; history=@(); firewallRules=@()}
+$null = Run-Installer $freshFail 1 @()
+$freshState = Read-State $freshFail
+Confirm (!$freshState.productService -and !(Test-Path -LiteralPath (Join-Path $freshFail 'ProgramFiles\TabletDisplay'))) 'fresh install rollback cleans orphan product directory'
 
 foreach ($fail in $false,$true) {
     $target = Join-Path $box "legacy-$fail"

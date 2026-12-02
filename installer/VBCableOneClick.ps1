@@ -5,7 +5,13 @@ function Get-CableDevices {
         if ($state.vbcableDevices) { $state.vbcableDevices | Where-Object { 'VBAudioVACWDM' -in $_.HardwareIds } }
         return
     }
-    Get-PnpDevice -Class Media -PresentOnly -ErrorAction Stop | Where-Object {
+    try {
+        $media = @(Get-PnpDevice -Class Media -PresentOnly -ErrorAction Stop)
+    } catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return }
+        throw
+    }
+    $media | Where-Object {
         $hardware = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
         'VBAudioVACWDM' -in $hardware.Data
     }

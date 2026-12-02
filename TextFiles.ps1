@@ -2,7 +2,15 @@
 $script:TabletUtf8 = [Text.UTF8Encoding]::new($false, $true)
 
 function Read-TabletText([string]$Path, [int]$LegacyCodePage = [Text.Encoding]::Default.CodePage) {
-    $bytes = [IO.File]::ReadAllBytes($Path)
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    try {
+        $buffer = [IO.MemoryStream]::new()
+        try {
+            $stream.CopyTo($buffer)
+            $bytes = $buffer.ToArray()
+        } finally { $buffer.Dispose() }
+    } finally { $stream.Dispose() }
     $encoding = $script:TabletUtf8
     $offset = 0
     $kind = 'utf8'

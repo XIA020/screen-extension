@@ -621,14 +621,13 @@ function New-DesktopShortcut([string]$Target, [string]$DesktopPath) {
     }
 }
 
-function Invoke-AppUninstall {
-    # 1. 验证 app 路径合法性（拒绝误删外部或不明归属路径）
-    if ([string]::IsNullOrWhiteSpace($app)) {
+function Assert-SafeAppDirectory([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
         throw 'Invalid application path for uninstall（卸载路径为空，拒绝执行）。'
     }
-    $fullApp = [IO.Path]::GetFullPath($app).TrimEnd('\') + '\'
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
     $forbiddenPaths = @(
-        [IO.Path]::GetPathRoot($app),
+        [IO.Path]::GetPathRoot($Path),
         $env:SystemRoot,
         (Join-Path $env:SystemRoot 'System32'),
         $env:ProgramFiles,
@@ -636,11 +635,36 @@ function Invoke-AppUninstall {
         $env:UserProfile
     ) | Where-Object { ![string]::IsNullOrWhiteSpace($_) } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') + '\' }
 
-    if ($forbiddenPaths -contains $fullApp) {
-        throw "Refusing to uninstall from protected system path（禁止在受保护路径卸载：$app）。"
+    if ($forbiddenPaths -contains $full) {
+        throw "Refusing to uninstall from protected system path（禁止在受保护路径卸载：$Path）。"
     }
 
-    Assert-RegularPath $app
+    Assert-RegularPath $Path
+    return $full
+}
+
+function Remove-FreshInstallDirectory([string]$Path, [string]$LogsPath, [bool]$LogsCreated) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    try {
+        $null = Assert-SafeAppDirectory $Path
+        Stop-ProcessesAtPaths -ProcessName 'CameraPreview.exe' -ExactPaths @((Join-Path $Path 'CameraPreview.exe'))
+        Stop-ProcessesAtPaths -ProcessName 'sunshine.exe' -ExactPaths @(
+            (Join-Path $Path 'live-audio-host\sunshine.exe'),
+            (Join-Path $Path 'audio-capture-host\sunshine.exe')
+        )
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+        if ($LogsCreated -and $LogsPath -and (Test-Path -LiteralPath $LogsPath -PathType Container)) {
+            Assert-RegularPath $LogsPath
+            if (!(Get-ChildItem -LiteralPath $LogsPath -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+                Remove-Item -LiteralPath $LogsPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+function Invoke-AppUninstall {
+    # 1. 验证 app 路径合法性（拒绝误删外部或不明归属路径）
+    $fullApp = Assert-SafeAppDirectory $app
 
     # 2. 终止应用归属的运行进程（若已执行宿主迁移，先可逆回滚至原 SunshineService）
     if ((Get-ProductService) -and (Get-ServiceExecutablePath (Get-ProductService).PathName) -eq $productServiceExe) {
@@ -968,10 +992,19 @@ function Remove-CapturePayload([string]$Target, [string]$Source) {
     }
     $stagedConfigDir = Join-Path $hostRoot 'config'
     if (Test-Path -LiteralPath $stagedConfigDir -PathType Container) {
-        foreach ($generated in 'sunshine.conf','sunshine.log','sunshine.log.1') {
-            $genPath = Join-Path $stagedConfigDir $generated
-            if (Test-Path -LiteralPath $genPath -PathType Leaf) {
+        Assert-RegularPath $stagedConfigDir
+        $genPath = Join-Path $stagedConfigDir 'sunshine.conf'
+        if (Test-Path -LiteralPath $genPath -PathType Leaf) {
+            $genItem = Get-Item -LiteralPath $genPath -Force
+            if (!($genItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 try { [IO.File]::Delete($genPath) } catch {}
+            }
+        }
+        foreach ($pattern in 'sunshine.log','sunshine.log.*','service.log*') {
+            Get-ChildItem -LiteralPath $stagedConfigDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                if (!($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    try { [IO.File]::Delete($_.FullName) } catch {}
+                }
             }
         }
         if (!(Get-ChildItem -LiteralPath $stagedConfigDir -Force | Select-Object -First 1)) {
@@ -2012,34 +2045,75 @@ if (!$LegacyFixture) {
     if ($report.Problems.Count) { throw ($report.Problems -join [Environment]::NewLine) }
     if ($PrepareSecondDisplay -or $MigrateIndependentSunshine) { throw '独立安装支持与其他 Sunshine 共存，请使用普通安装入口。' }
     if ($ReleaseUpdate -and !$knownProduct -and !$ownedLegacy) { throw '找不到可原地更新的受管安装。' }
+    $freshInstall = !$knownProduct -and !$ownedLegacy -and !(Test-Path -LiteralPath $profileFile) -and
+        !(Test-Path -LiteralPath $app) -and !(Test-Path -LiteralPath $sunshine)
+    $freshLogsCreated = $freshInstall -and !(Test-Path -LiteralPath $logs)
+    $freshAppCreated = $false
+    $tasksCreated = $false
+    $shortcutCreated = $false
+    $uninstallRegistered = $false
     $resumeProduct = $knownProduct -and $product.State -eq 'Running'
-    if ($knownProduct -or $ownedLegacy) {
-        Assert-ReleaseUpdateIdle $app -Force
-        if ($resumeProduct) { Set-ProductServiceState Stop }
-        try { Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall -MigrateDesktopShortcut }
-        catch {
-            if ($resumeProduct) { Set-ProductServiceState Start }
-            throw
-        }
-    } else {
-        if (!$isolatedBase) { Initialize-ProductDisplay }
-        [void]@(Get-CapturePayload (Join-Path $PSScriptRoot 'app'))
-        $null = New-Item -ItemType Directory -Path $app,$logs -Force
-        Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app') -Force | Copy-Item -Destination $app -Recurse -Force
-        if ($InstallerSource -and (Test-Path -LiteralPath $InstallerSource)) {
-            Copy-Item -LiteralPath $InstallerSource -Destination (Join-Path $app 'TabletDisplay-Setup.exe') -Force
-        }
-    }
-    $report.Ports | Add-Member Isolation $report.Isolation -Force
     try {
+        if ($knownProduct -or $ownedLegacy) {
+            Assert-ReleaseUpdateIdle $app -Force
+            if ($resumeProduct) { Set-ProductServiceState Stop }
+            try { Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall -MigrateDesktopShortcut }
+            catch {
+                if ($resumeProduct) { Set-ProductServiceState Start }
+                throw
+            }
+        } else {
+            if (!$isolatedBase) { Initialize-ProductDisplay }
+            [void]@(Get-CapturePayload (Join-Path $PSScriptRoot 'app'))
+            $null = New-Item -ItemType Directory -Path $app,$logs -Force
+            if ($freshInstall) { $freshAppCreated = $true }
+            Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app') -Force | Copy-Item -Destination $app -Recurse -Force
+            if ($InstallerSource -and (Test-Path -LiteralPath $InstallerSource)) {
+                Copy-Item -LiteralPath $InstallerSource -Destination (Join-Path $app 'TabletDisplay-Setup.exe') -Force
+            }
+        }
+        $report.Ports | Add-Member Isolation $report.Isolation -Force
         Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) $(if ($knownProduct -or $ownedLegacy) { $profile })
+        if (!$isolatedBase -and !$knownProduct) {
+            Install-SecondDisplayTasks
+            $tasksCreated = $true
+        }
+        New-DesktopShortcut $app $desktop
+        $shortcutCreated = $true
+        Set-AppUninstallRegistration $app
+        $uninstallRegistered = $true
     } catch {
-        if ($resumeProduct -and (Get-ProductService).State -ne 'Running') { Set-ProductServiceState Start }
+        $currentProduct = Get-ProductService
+        if ($resumeProduct -and $currentProduct -and $currentProduct.State -ne 'Running') {
+            try { Set-ProductServiceState Start } catch {}
+        }
+        if ($freshAppCreated -and !$uninstallRegistered) {
+            try {
+                if ($currentProduct -and (Get-ServiceExecutablePath $currentProduct.PathName) -eq $productServiceExe) {
+                    Set-ProductServiceState Stop
+                    Set-ProductServiceState Delete
+                    Set-ProductFirewallRules $report.Ports -Remove
+                }
+            } catch {}
+            if ($tasksCreated) {
+                $tool = Join-Path $app 'VirtualAdapterTask.exe'
+                foreach ($taskName in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
+                    try {
+                        $tasks = @(Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue)
+                        if ($tasks.Count -eq 1 -and @($tasks[0].Actions).Count -eq 1 -and
+                            ([string]$tasks[0].Actions[0].Execute).Trim('"') -eq $tool) {
+                            $tasks[0] | Unregister-ScheduledTask -Confirm:$false
+                        }
+                    } catch {}
+                }
+            }
+            if ($shortcutCreated) {
+                try { Remove-OwnedDesktopShortcut $desktop ([IO.Path]::GetFullPath($app).TrimEnd('\') + '\') } catch {}
+            }
+            Remove-FreshInstallDirectory $app $logs $freshLogsCreated
+        }
         throw
     }
-    if (!$isolatedBase -and !$knownProduct) { Install-SecondDisplayTasks }
-    New-DesktopShortcut $app $desktop
-    Set-AppUninstallRegistration $app
     if ($ReleaseUpdate) { exit 11 }
     if ($report.Support -eq 'full') {
         $cableResult = Invoke-CableInstall $app
