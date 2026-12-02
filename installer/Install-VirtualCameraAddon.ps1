@@ -14,7 +14,7 @@ try {
     $target = [IO.Path]::GetFullPath($PSScriptRoot)
     if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or
         [Environment]::OSVersion.Version.Build -lt 22000 -or
-        $target -notin (Join-Path $env:ProgramFiles 'TabletDisplay'),'D:\Projects\TabletDisplayLauncher') {
+        $target -notin (Join-Path $env:ProgramFiles 'TabletDisplay')) {
         throw 'Unsupported installation location or platform（虚拟摄像头要求 Windows 11 x64 和受支持的控制台安装目录）。'
     }
     . (Join-Path $PSScriptRoot 'CameraAddon.ps1')

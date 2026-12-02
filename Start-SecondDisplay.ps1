@@ -44,11 +44,12 @@ if (($IdentityToken -or $ReusePrimaryIdentity -or $PreparePrimaryIdentity -or $D
 $root = $PSScriptRoot
 $profilePath = Join-Path $root 'managed.json'
 $managed = Test-Path -LiteralPath $profilePath
-$normalSunshine = if ($managed) {
-    Join-Path $env:ProgramFiles 'TabletDisplaySunshine\sunshine.exe'
-} else {
-    'D:\APP\chuanliu\Sunshine2\sunshine.exe'
-}
+if (!$managed) { $profilePath = Join-Path $root 'existing-sunshine.json' }
+$profile = if (Test-Path -LiteralPath $profilePath -PathType Leaf) { Get-TabletText $profilePath | ConvertFrom-Json }
+$normalSunshine = if ($profile.sunshineConfig -and !$profile.serviceName) {
+    $candidate = Join-Path (Split-Path (Split-Path $profile.sunshineConfig)) 'sunshine.exe'
+    if (Test-Path -LiteralPath $candidate) { $candidate } else { Join-Path $root 'live-audio-host\sunshine.exe' }
+} else { Join-Path $root 'live-audio-host\sunshine.exe' }
 $sunshine = $normalSunshine
 $liveHost = Join-Path $root 'live-audio-host\sunshine.exe'
 $legacyCaptureHost = Join-Path $root 'audio-capture-host\sunshine.exe'
@@ -66,7 +67,8 @@ if ($AudioEndpoint) {
     }
     $sunshine = $captureHost
 }
-$basePort = 49989
+$basePort = if ([int]$profile.secondaryPort -in 49089,51089,53089) { [int]$profile.secondaryPort } else { 49989 }
+$tcpStreamPorts = @(($basePort - 5), $basePort, ($basePort + 21))
 $sharedData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'TabletDisplay\second-display'
 $captureData = Join-Path $sharedData 'audio-capture'
 $data = if ($AudioEndpoint) { $captureData } else { $sharedData }
@@ -215,10 +217,17 @@ function Read-PrimaryAssetsFromConfig {
 
 function Get-InstalledIdentityConfig {
     param([bool]$Managed)
-    if ($Managed) {
-        return Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TabletDisplaySunshine\config\sunshine.conf'
-    }
-    return 'D:\APP\chuanliu\Sunshine2\config\sunshine.conf'
+    if (!$Managed) { throw '只能提权读取产品受管串流身份。' }
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    $product = Join-Path $programFiles 'TabletDisplay'
+    $metadata = Join-Path $product 'managed.json'
+    Assert-PlainIdentityPath $metadata
+    $managedProfile = [IO.File]::ReadAllText($metadata,[Text.Encoding]::UTF8) | ConvertFrom-Json
+    $expected = if ($managedProfile.serviceName -eq 'TabletDisplayHostService') {
+        Join-Path $product 'live-audio-host\config\sunshine.conf'
+    } else { Join-Path $programFiles 'TabletDisplaySunshine\config\sunshine.conf' }
+    if ($managedProfile.sunshineConfig -ne $expected) { throw '无法核验受管串流配置位置。' }
+    return $expected
 }
 
 function Initialize-IdentityPipeClient {
@@ -868,7 +877,7 @@ try {
         Assert-IdentityRequestActive
         $primaryConfig = if ($managed) {
             (Get-TabletText $profilePath | ConvertFrom-Json).sunshineConfig
-        } else { Join-Path (Split-Path -LiteralPath $normalSunshine) 'config\sunshine.conf' }
+        } else { $profile.sunshineConfig }
         $null = New-Item -ItemType Directory -Path $captureData -Force
         Copy-PrimaryAudioIdentity $primaryConfig $identity
         try { Assert-IdentityRequestActive }
@@ -932,7 +941,7 @@ try {
             $null = Read-PreparedIdentityId $identity
             if ($saved -or (Read-Server) -or
                 ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
-                    Where-Object Port -in 49984,49989,50010)) {
+                    Where-Object Port -in $tcpStreamPorts)) {
                 throw 'Second streaming slot is not free（第二串流槽位尚未释放）'
             }
             exit 0
@@ -958,7 +967,7 @@ try {
         }
         if ($IfIdle) {
             $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners()
-            if ($listeners | Where-Object { $_.Port -in 49998,49999,50000 }) { exit 0 }
+            if ($listeners | Where-Object { $_.Port -in (($basePort + 9)..($basePort + 11)) }) { exit 0 }
         }
         if (!$saved) {
             if (!$managed) { $null = Set-SecondAdapter $false }
@@ -975,7 +984,7 @@ try {
             } finally { $owned.Dispose() }
         }
         $streamPorts = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        if ($streamPorts | Where-Object Port -in 49984,49989,50010) {
+        if ($streamPorts | Where-Object Port -in $tcpStreamPorts) {
             throw 'Second streaming port still in use（第二路串流端口仍在使用，已保留运行记录及身份副本）'
         }
         if ($running -and !$ours -and (!$started -or !$saved.started -or $started -eq [long]$saved.started)) {
@@ -1057,7 +1066,7 @@ try {
 
     if ($borrowedTarget -and
         ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
-            Where-Object Port -in 49984,49989,50010)) {
+            Where-Object Port -in $tcpStreamPorts)) {
         throw 'Second streaming slot is not free（第二串流槽位尚未释放）'
     }
     if ($ReusePrimaryIdentity) {

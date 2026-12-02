@@ -70,6 +70,28 @@ namespace TabletDisplay
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DisplayName;
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+        private struct AdapterName
+        {
+            public Header Header;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+        private static extern int GetAdapterName(ref AdapterName name);
+
+        public static string AdapterPciModel(long adapter)
+        {
+            var value = new AdapterName { Header = new Header {
+                Type = 4, Size = (uint)Marshal.SizeOf(typeof(AdapterName)), Adapter = adapter
+            }};
+            if (GetAdapterName(ref value) != 0 || value.DevicePath == null) return null;
+            var match = System.Text.RegularExpressions.Regex.Match(value.DevicePath,
+                @"VEN_([0-9a-f]{4})&DEV_([0-9a-f]{4})(?:&|#|$)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return match.Success ? (match.Groups[1].Value + ":" + match.Groups[2].Value).ToUpperInvariant() : null;
+        }
+
         [DllImport("user32.dll")]
         private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
 
@@ -95,6 +117,7 @@ namespace TabletDisplay
         {
             public string Name;
             public string Identity;
+            public long AdapterLuid;
             public int X, Y, Width, Height;
             public bool Primary { get { return X == 0 && Y == 0; } }
         }
@@ -127,6 +150,7 @@ namespace TabletDisplay
                         path.Target.Adapter + ":" + path.Target.Id).OrderBy(value => value, StringComparer.Ordinal));
                     sources.Add(new DesktopSource {
                         Name = name, Identity = mode.Adapter + ":" + mode.Id + ":" + identity,
+                        AdapterLuid = mode.Adapter,
                         X = mode.X, Y = mode.Y, Width = mode.Width, Height = mode.Height
                     });
                 }

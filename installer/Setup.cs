@@ -20,6 +20,7 @@ internal static class Setup
             }
 
             bool preflightOnly = false;
+            bool experimentalWin10 = false;
             bool releaseUpdate = false;
             bool secondary = false;
             bool uninstall = false;
@@ -32,7 +33,8 @@ internal static class Setup
             for (int i = 0; i < arguments.Length; i++)
             {
                 string arg = arguments[i];
-                if (arg == "--preflight-only") preflightOnly = true;
+                if (arg == "--allow-experimental-win10") experimentalWin10 = true;
+                else if (arg == "--preflight-only") preflightOnly = true;
                 else if (string.Equals(arg, "--release-update", StringComparison.OrdinalIgnoreCase))
                 {
                     releaseUpdate = true;
@@ -107,6 +109,7 @@ internal static class Setup
 
             string scriptArgs = "& " + PowerShellProcess.Quote(Path.Combine(temporary, "Install.ps1"));
             if (preflightOnly) scriptArgs += " -PreflightOnly";
+            if (experimentalWin10) scriptArgs += " -AllowExperimentalWin10";
             if (!silent && !uninstall && !rollbackIndependent && !rollbackManaged)
                 scriptArgs += " -ShowPreflightWindow";
             if (releaseUpdate) scriptArgs += " -ReleaseUpdate";

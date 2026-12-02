@@ -48,6 +48,8 @@ internal sealed class ControlPanel : IDisposable
     private readonly string primaryLog;
     private readonly string primaryConfigPath;
     private readonly int primaryBasePort = 47989;
+    private readonly int secondaryBasePort = 49989;
+    private readonly string hostIsolation = "legacy";
     private volatile string primaryTarget;
     private long lastPage;
     private readonly AudioFollowDisplay audioFollow = new AudioFollowDisplay();
@@ -60,9 +62,35 @@ internal sealed class ControlPanel : IDisposable
     private bool audioTransition;
     private readonly Dictionary<string, int> ordinaryRecoverySlots = new Dictionary<string, int>();
     private volatile bool closing;
+    private TopologyRecovery topologyRecovery;
+    private volatile string lastActivePrimaryTarget, lastActiveSecondaryTarget;
+    private volatile string recoveredTopology;
+    private volatile bool topologySuspended;
     private readonly string identityCancelName = @"Local\TabletDisplay-IdentityCancel-" + Guid.NewGuid().ToString("N");
     private readonly EventWaitHandle identityCancellation;
-    private const string Origin = "http://127.0.0.1:47998";
+    private string panelAuthority;
+    private string Origin { get { return panelAuthority == null ? "http://127.0.0.1:47998" : "http://" + panelAuthority; } }
+
+    internal static int ConfiguredCompanionPort(string directory)
+    {
+        try
+        {
+            string path = Path.Combine(directory, "managed.json");
+            if (File.Exists(path))
+            {
+                var settings = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
+                string value;
+                int port;
+                if (settings.TryGetValue("primaryPort", out value) && int.TryParse(value, out port) &&
+                    (port == 48989 || port == 50989 || port == 52989)) return port + 7;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+        catch (InvalidOperationException) { }
+        return 47996;
+    }
     private static readonly string SecondaryRuntimeDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "TabletDisplay", "second-display");
@@ -95,6 +123,12 @@ internal sealed class ControlPanel : IDisposable
         {
             var profile = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(File.ReadAllText(
                 Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "managed.json")));
+            string setting;
+            int port;
+            if (profile.TryGetValue("secondaryPort", out setting) && int.TryParse(setting, out port) &&
+                (port == 49089 || port == 51089 || port == 53089)) secondaryBasePort = port;
+            if (profile.TryGetValue("isolationMode", out setting) && (setting == "coexist" || setting == "dedicated"))
+                hostIsolation = setting;
             string savedPrimaryTarget;
             if (profile.TryGetValue("primaryTarget", out savedPrimaryTarget))
                 primaryTarget = savedPrimaryTarget;
@@ -111,8 +145,8 @@ internal sealed class ControlPanel : IDisposable
         }
         else
         {
-            primaryConfigPath = @"D:\APP\chuanliu\Sunshine2\config\sunshine.conf";
-            primaryLog = @"D:\APP\chuanliu\Sunshine2\config\sunshine.log";
+            primaryConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"live-audio-host\config\sunshine.conf");
+            primaryLog = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"live-audio-host\config\sunshine.log");
             string existingProfilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "existing-sunshine.json");
             if (File.Exists(existingProfilePath))
             {
@@ -139,7 +173,10 @@ internal sealed class ControlPanel : IDisposable
             }
         }
         primaryBasePort = ReadConfiguredBasePort(primaryConfigPath, 47989);
+        nearby.SetStreamingPorts(primaryBasePort, secondaryBasePort);
         releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate);
+        if (owner.CompanionPort > 0 && owner.CompanionPort != 47996)
+            panelAuthority = "127.0.0.1:" + (owner.CompanionPort + 2).ToString(CultureInfo.InvariantCulture);
         server.Prefixes.Add(Origin + "/");
         server.Start();
         using (var process = Process.GetCurrentProcess())
@@ -163,6 +200,9 @@ internal sealed class ControlPanel : IDisposable
             if (!closing && window != IntPtr.Zero && objectId == 0 && childId == 0)
                 audioWindowRefresh.Schedule(AudioWindowDelay(kind));
         };
+        topologyRecovery = new TopologyRecovery(1200, RefreshAfterTopology);
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         displayTimer = new System.Threading.Timer(_ => {
             audioWindowRefresh.Schedule(0);
             CheckIdleDisplays(null);
@@ -420,7 +460,7 @@ internal sealed class ControlPanel : IDisposable
         response.Headers["Referrer-Policy"] = "no-referrer";
         response.Headers["Content-Security-Policy"] =
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'none'";
-        if (request.UserHostName != "127.0.0.1:47998" || request.QueryString["key"] != token ||
+        if (request.UserHostName != (panelAuthority ?? "127.0.0.1:47998") || request.QueryString["key"] != token ||
             (request.Headers["Origin"] != null && request.Headers["Origin"] != Origin))
         {
             response.StatusCode = 403;
@@ -455,7 +495,7 @@ internal sealed class ControlPanel : IDisposable
                     response.Headers["Content-Disposition"] = "attachment; filename=TabletDisplay-diagnostics.json";
                     Reply(response, new JavaScriptSerializer().Serialize(
                         DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
-                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null))));
+                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null), hostIsolation, primaryBasePort, secondaryBasePort)));
                     return;
                 case "/update":
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
@@ -481,6 +521,9 @@ internal sealed class ControlPanel : IDisposable
                     state["secondary"] = state2;
                     state["address"] = owner.LocalAddress;
                     state["version"] = AppVersion.Number;
+                    state["streamingPort"] = primaryBasePort;
+                    state["supportLevel"] = WindowsEnvironment.SupportLevel(WindowsEnvironment.NativeArchitecture(),
+                        WindowsEnvironment.Build(), hostIsolation == "coexist" || hostIsolation == "dedicated");
                     state["cameraAddon"] = owner.CameraAddon.Describe();
                     state["startupPending"] = owner.StartupPending;
                     state["startupFailed"] = owner.StartupFailed;
@@ -794,10 +837,7 @@ internal sealed class ControlPanel : IDisposable
                 return TabletDisplay.DisplayPaths.ActiveVirtualDisplay(runtime.target);
             using (var process = Process.GetProcessById(runtime.processId))
             {
-                string expected = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "managed.json"))
-                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                        "TabletDisplaySunshine", "sunshine.exe")
-                    : @"D:\APP\chuanliu\Sunshine2\sunshine.exe";
+                string expected = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "live-audio-host", "sunshine.exe");
                 return string.Equals(process.MainModule.FileName, expected, StringComparison.OrdinalIgnoreCase) &&
                     process.StartTime.ToUniversalTime() <= File.GetLastWriteTimeUtc(path) ? runtime.display : null;
             }
@@ -930,11 +970,11 @@ internal sealed class ControlPanel : IDisposable
         return state.Available || state.Legacy;
     }
 
-    private static bool HasActiveStreamTransport(int slot)
+    private bool HasActiveStreamTransport(int slot)
     {
         // The host can keep its Desktop application open after the viewer
         // disconnects. The video/control/audio UDP listeners track streaming.
-        return HasStreamTransportOnPort(slot == 1 ? 47998 : 49998);
+        return HasStreamTransportOnPort((slot == 1 ? primaryBasePort : secondaryBasePort) + 9);
     }
 
     private static bool HasStreamTransportOnPort(int videoPort)
@@ -950,7 +990,7 @@ internal sealed class ControlPanel : IDisposable
     private XmlElement ReadHostInfo(int slot)
     {
         var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" +
-            (slot == 1 ? primaryBasePort.ToString(CultureInfo.InvariantCulture) : "49989") + "/serverinfo");
+            (slot == 1 ? primaryBasePort.ToString(CultureInfo.InvariantCulture) : secondaryBasePort.ToString(CultureInfo.InvariantCulture)) + "/serverinfo");
         request.Proxy = null;
         request.Timeout = request.ReadWriteTimeout = 600;
         try
@@ -1128,7 +1168,7 @@ internal sealed class ControlPanel : IDisposable
             return new LiveHostEndpoint
             {
                 Slot = 2,
-                BasePort = 49989,
+                BasePort = secondaryBasePort,
                 CertificatePath = certPath,
                 Authorization = authorization
             };
@@ -1468,6 +1508,118 @@ internal sealed class ControlPanel : IDisposable
         }
     }
 
+    private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
+    {
+        if (closing) return;
+        if (args.Mode == Microsoft.Win32.PowerModes.Suspend) topologySuspended = true;
+        if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+        {
+            topologySuspended = false;
+            topologyRecovery.Schedule(true);
+        }
+    }
+
+    private void OnDisplaySettingsChanged(object sender, EventArgs args)
+    {
+        if (!closing && !topologySuspended) topologyRecovery.Schedule(false);
+    }
+
+    private void RefreshAfterTopology(bool resumed)
+    {
+        if (closing || topologySuspended || !IsManagedDisplay()) return;
+        try
+        {
+            lock (displayLifecycle)
+            {
+                if (closing) return;
+                string revision = DisplayPaths.ReadDesktopLayout().Revision;
+                if (!resumed && revision == recoveredTopology) return;
+                RestoreMissingTarget(lastActivePrimaryTarget, lastActiveSecondaryTarget);
+                RestoreMissingTarget(lastActiveSecondaryTarget, lastActivePrimaryTarget);
+                recoveredTopology = DisplayPaths.ReadDesktopLayout().Revision;
+                for (int slot = 0; slot < 2; slot++) liveSlotStates[slot] = null;
+                AudioFollowDisplay.InvalidateEndpointCache();
+            }
+            // The product service supervises its own child and retries across session changes.
+            // Keep the network check and the audio refresh off the display lock.
+            bool ready = ReadHostInfo(1) != null;
+            NearbyDevices.LogReconnect(ready ? "topology recovery: host online" : "topology recovery: host pending");
+            audioWindowRefresh.Schedule(0);
+            if (!ready && resumed && !closing) recoveredTopology = null;
+            CheckIdleDisplays(null);
+        }
+        catch (Exception) { NearbyDevices.LogReconnect("topology recovery: failed"); }
+    }
+
+    private static void RestoreMissingTarget(string target, string excluded)
+    {
+        if (target != null && !string.Equals(target, excluded, StringComparison.OrdinalIgnoreCase) &&
+            DisplayPaths.ActiveVirtualDisplay(target) == null)
+            DisplayPaths.EnableVirtual(true, target, excluded);
+    }
+
+    internal sealed class TopologyRecovery : IDisposable
+    {
+        private readonly object gate = new object();
+        private readonly System.Threading.Timer timer;
+        private readonly Action<bool> action;
+        private readonly int delay;
+        private long deadline;
+        private bool resume, disposed, working, scheduled;
+
+        internal TopologyRecovery(int delay, Action<bool> action)
+        {
+            this.delay = delay;
+            this.action = action;
+            timer = new System.Threading.Timer(Dispatch, null, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        internal void Schedule(bool isResume)
+        {
+            lock (gate)
+            {
+                if (disposed) return;
+                resume |= isResume;
+                scheduled = true;
+                deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * delay / 1000;
+                timer.Change(delay, Timeout.Infinite);
+            }
+        }
+
+        private void Dispatch(object ignored)
+        {
+            bool wasResume;
+            lock (gate)
+            {
+                if (disposed || working || !scheduled) return;
+                long remaining = deadline - Stopwatch.GetTimestamp();
+                if (remaining > 0)
+                {
+                    timer.Change(Math.Max(1, (int)(remaining * 1000 / Stopwatch.Frequency)), Timeout.Infinite);
+                    return;
+                }
+                working = true;
+                scheduled = false;
+                wasResume = resume;
+                resume = false;
+            }
+            try { action(wasResume); }
+            finally
+            {
+                lock (gate)
+                {
+                    working = false;
+                    if (!disposed && scheduled) timer.Change(delay, Timeout.Infinite);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (gate) { disposed = true; timer.Dispose(); }
+        }
+    }
+
     private void CheckIdleDisplays(object ignored)
     {
         if (!Monitor.TryEnter(displayLifecycle)) return;
@@ -1517,6 +1669,15 @@ internal sealed class ControlPanel : IDisposable
                     }
                 }
                 string slotDisplay = slot == 1 ? ReadPrimaryDisplay(second) : second;
+                if (managed && !topologySuspended && (device.Available || device.Legacy))
+                {
+                    string activeTarget = DisplayPaths.VirtualTarget(slotDisplay, true);
+                    if (activeTarget != null)
+                    {
+                        if (slot == 1) lastActivePrimaryTarget = activeTarget;
+                        else lastActiveSecondaryTarget = activeTarget;
+                    }
+                }
                 CheckCaptureRecovery(slot, device, slotDisplay, managed);
                 var retry = idleDisplayRetries[slot - 1];
                 if (!CanCleanIdleDisplay(slot, second, managed))
@@ -1564,6 +1725,8 @@ internal sealed class ControlPanel : IDisposable
                     managed = IsManagedDisplay();
                     if (!CanCleanIdleDisplay(slot, second, managed)) return;
                     idleCleanupActive = true;
+                    if (slot == 1) lastActivePrimaryTarget = null;
+                    else lastActiveSecondaryTarget = null;
                     if (slot == 1 && managed)
                     {
                         FindPrimaryTarget();
@@ -1644,15 +1807,14 @@ internal sealed class ControlPanel : IDisposable
         if (recovery.Attempts >= 2 || now < recovery.NextAttempt) return;
         recovery.Attempts++;
         recovery.NextAttempt = now.AddSeconds(5);
-        int index = FindCaptureIndex(display, managed);
+        int index = FindCaptureIndex(display);
         if (index >= 0 && ScreenArrangement.Read(display) == bounds)
             owner.SelectDisplay(slot, device.Id, index);
     }
 
-    private static int FindCaptureIndex(string display, bool managed)
+    private static int FindCaptureIndex(string display)
     {
-        string root = managed ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "TabletDisplaySunshine") : @"D:\APP\chuanliu\Sunshine2";
+        string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "live-audio-host");
         string program = Path.Combine(root, "tools", "dxgi-info.exe");
         if (!File.Exists(program)) return -1;
         var topology = DisplayPaths.ReadDesktopLayout();
@@ -1680,9 +1842,9 @@ internal sealed class ControlPanel : IDisposable
     }
 
     // Observe the specific peer without logging its address or HTTP contents.
-    private static int ObserveReconnectTcp(int slot, NearbyDevices.Device device)
+    private int ObserveReconnectTcp(int slot, NearbyDevices.Device device)
     {
-        int port = slot == 1 ? 47989 : 49989;
+        int port = slot == 1 ? primaryBasePort : secondaryBasePort;
         try
         {
             var peers = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
@@ -2966,7 +3128,7 @@ internal sealed class ControlPanel : IDisposable
                 .Replace("-----BEGIN CERTIFICATE-----", "").Replace("-----END CERTIFICATE-----", "");
             using (var expected = new X509Certificate2(Convert.FromBase64String(certificate)))
             {
-                string port = secondDisplay ? "49990" : (primaryBasePort + 1).ToString(CultureInfo.InvariantCulture);
+                string port = ((secondDisplay ? secondaryBasePort : primaryBasePort) + 1).ToString(CultureInfo.InvariantCulture);
                 var request = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:" + port + upstreamPath);
                 request.Proxy = null;
                 request.AllowAutoRedirect = false;
@@ -3053,6 +3215,9 @@ internal sealed class ControlPanel : IDisposable
     public void Dispose()
     {
         closing = true;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        if (topologyRecovery != null) topologyRecovery.Dispose();
         releaseUpdate.Dispose();
         lock (panelPageLock) Monitor.PulseAll(panelPageLock);
         identityCancellation.Set();

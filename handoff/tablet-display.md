@@ -58,3 +58,14 @@
 - 完整构建命令 `installer/Build-Setup.ps1 -Destination stage1/artifacts/TabletDisplay-P0.exe -LiveHostRuntime stage1/artifacts/p0-reference/app/live-audio-host -Cache stage1/artifacts/p0-cache`。构建用从本机已有 0.3.0 安装包仅读取资源提取的定制宿主、MSI、VB-CABLE，VDD 压缩包经构建脚本校验后进入隔离缓存。安装包留在工作树忽略目录供阶段 2 使用。
 - VMware Workstation 26.0.1 有已登记的 x64 Win11 客机 `D:/TabletDisplayTest/VMware-Windows11/Windows11.vmx`，配套磁盘和两个快照存在，需核对快照纯净程度及评估授权。VirtualBox 7.2.22 已安装，Win11 登记指向的 .vbox 已缺失。Hyper-V 仅管理工具启用，核心平台及 VMMS 未启用，Windows Sandbox 未启用。已查目录与登记中未找到 Win10 镜像，未启动或修改任何 VM。
 - 阶段 2 先用获准的隔离 Win11 快照验证干净安装/卸载、现有 Sunshine 共存、混合 DPI、休眠唤醒，以及英文系统和实际 OneDrive 重定向/跨账户 UAC。无 BOM 的历史 ANSI 用当前系统代码页推断，跨区域迁移可能需要从原始备份按原代码页恢复。阶段 3 在准备独立 Win10 x64 镜像后再评估驱动与功能门槛。
+
+## 2026-12-02 屏幕扩展 0.4 阶段 2（P1 与 Win10 代码准备）
+
+- 分支 `XIA020/screen-ext-v04-opt`，基线 `62e3ad10e160`，工单 `run_769cf5e00045`、`task_586f26cd4ce3`、`ctx_dfc1a02b61a6`。本机 Windows 11 专业版 x64 Build 26100。
+- 独立服务 `TabletDisplayHostService` 从 `%ProgramFiles%\TabletDisplay\live-audio-host` 启动自带便携 Sunshine。在活动控制台会话监督子进程，主路配置、证书、配对状态、日志位于宿主自己的 `config`。包内及安装流程均移除上游 MSI。上游包装器把原服务名和共享临时日志写死，产品服务仅复用其进程终止辅助参数。源码依据 https://github.com/SunshineStream/Sunshine/blob/cae70da9f71595aa07e7948b11175bb2f5134787/tools/sunshinesvc.cpp
+- 主路端口基址依次为 `48989/50989/52989`，同组副路为基址加 100，伴随 TCP、摄像头回传本地端口及浏览器本地端口分别加 7、8、9。体检按 TCP 和 UDP 实际覆盖范围检测整组，既有产品升级优先保留可用组。其他 Sunshine 的 47989 不再阻断。移动端同步接受新组，历史安卓包的连接邀请和伴随通道需用新客户端复验。
+- 旧受管安装以服务路径、配对标记与管理配置联合核验。先保留原配置、身份资产与服务记录，再启动新服务并核对本机监听归属，随后删除已停止的旧受管服务。失败恢复旧服务，可显式 `--rollback-managed-host`。卸载按专属服务、程序、计划任务与规则证据清理，保留可恢复的用户配对、配置及共享显示驱动。
+- 控制台采用每显示器 DPI 感知 v2（PerMonitorV2），窗口归属以物理像素交叠计算。电源恢复与显示变化经防抖重枚举，按已知虚拟目标恢复并重新核验音频绑定。诊断增加显示适配器 LUID、脱敏 PCI 型号、编码器与回退、隔离和降级级别。
+- Win11 24H2+ 完整，21H2–23H2 基础。Win10 1903+ x64 默认拦截，`--allow-experimental-win10` 对应安装脚本 `-AllowExperimentalWin10`，仅基础模式，关闭 VB-CABLE 自动部署和声音跟随，体检报告 IddCx 和热点限制。
+- VMware Win11 客机未运行，`vmrun listSnapshots` 返回 `Before_StatusBarTimer_v1.1.1_2026-11-15` 与 `AudioFollow-BeforeLegacyValidation`。虚拟机为 EFI、硬件版本 21、4 vCPU、6144 MB、NAT。两个快照的纯净程度、客机授权、VMware Tools/自动化登录尚未确认。断网测试需后续在授权的隔离快照中断开网卡，宿主生产环境继续保持原状态。
+- 完整 Windows 构建复用 `stage1/artifacts/p0-reference/app/live-audio-host` 与 `p0-cache`，目标 `stage1/artifacts/TabletDisplay-P1-final.exe`。阶段 2 验证入口 `stage1/Check-P1.ps1 -Setup <安装包>`，历史回归入口见 P0 小节。既有声音跟随时序用例使用独立模拟路由日志，消除复跑时旧状态干扰，连续三次完整通过。

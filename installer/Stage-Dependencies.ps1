@@ -21,11 +21,6 @@ $cableAsset = @{
 . (Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1')
 $assets = @(
     @{
-        Name = 'Sunshine-Windows-AMD64-installer.msi'
-        Release = 'https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613'
-        Hash = '1D7FED8BEECD5889DC7FF14CF9F42D6D38F37C3066C13C6C2A5F4E91847E0CCF'
-    },
-    @{
         Name = 'VDD.Control.25.7.23.zip'
         Release = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23'
         Hash = 'A701F2272E9FCF382849B24F913C6DD07597B3B1116525F2E90182F019609154'
@@ -87,14 +82,12 @@ try { [void]$strictUtf8.GetString($patchBytes) } catch {
 }
 
 $null = New-Item -ItemType Directory -Path $Cache -Force
-$msi = Get-VerifiedAsset $assets[0]
-$archive = Get-VerifiedAsset $assets[1]
+$archive = Get-VerifiedAsset $assets[0]
 if ($IncludeCameraRuntime) {
     $runtime = Get-VerifiedAsset $cameraDesktopRuntime
     Assert-CameraRuntimeSignature $runtime
 }
 $cable = Get-VerifiedAsset $cableAsset
-Confirm-Signature $msi
 
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $output) {
@@ -122,7 +115,7 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $liveDest -Recurse
     }
     Confirm-Signature (Join-Path $driver 'mttvdd.cat')
-    Copy-Item -LiteralPath $msi,$cable -Destination $working
+    Copy-Item -LiteralPath $cable -Destination $working
     if ($IncludeCameraRuntime) { Copy-Item -LiteralPath $runtime -Destination $working }
     [IO.Directory]::Move($working, $output)
     Write-Output "安装组件已准备：$output"

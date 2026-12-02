@@ -345,6 +345,7 @@ internal sealed class AudioFollowDisplay
     {
         DateTime windowSnapshotStarted = DateTime.UtcNow;
         var screens = new Dictionary<uint, List<string>>();
+        var layout = Screen.AllScreens.Select(screen => new KeyValuePair<string, Rectangle>(screen.DeviceName, screen.Bounds)).ToArray();
         EnumWindows((window, ignored) =>
         {
             if (!IsWindowVisible(window) || IsIconic(window) || GetWindowTextLength(window) == 0)
@@ -354,7 +355,8 @@ internal sealed class AudioFollowDisplay
             List<string> found;
             if (!screens.TryGetValue(id, out found))
                 screens.Add(id, found = new List<string>());
-            found.Add(Screen.FromHandle(window).DeviceName);
+            string display = ScreenArrangement.PhysicalWindowDisplay(window, layout);
+            if (display != null) found.Add(display);
             return true;
         }, IntPtr.Zero);
 
@@ -503,19 +505,9 @@ internal sealed class AudioFollowDisplay
             log.IndexOf("Capturing audio from sink [" + endpoint + "]", sink, StringComparison.OrdinalIgnoreCase) == sink;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct OsVersion
-    {
-        public int Size, Major, Minor, Build, Platform;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string ServicePack;
-    }
-
-    [DllImport("ntdll.dll")] private static extern int RtlGetVersion(ref OsVersion version);
-
     private static bool IsSupportedWindows()
     {
-        var version = new OsVersion { Size = Marshal.SizeOf(typeof(OsVersion)) };
-        return RtlGetVersion(ref version) == 0 && version.Major == 10 && version.Build >= 26100;
+        return WindowsEnvironment.SupportsAudioFollow(WindowsEnvironment.NativeArchitecture(), WindowsEnvironment.Build());
     }
 
     internal static bool ValidEndpoint(string endpoint)

@@ -4,11 +4,21 @@ param([switch] $Check, [switch] $Desktop, [switch] $Invite, [switch] $PrepareDis
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TextFiles.ps1')
-$displayWorker = 'D:\APP\chuanliu\EasyVirtualDisplay\VirtualDisplayProject.exe'
-$sunshineConfig = 'D:\APP\chuanliu\Sunshine2\config\sunshine.conf'
+$displayWorker = Join-Path $PSScriptRoot 'VirtualDisplayProject.exe'
+$sunshineConfig = Join-Path $PSScriptRoot 'live-audio-host\config\sunshine.conf'
 $managedPath = Join-Path $PSScriptRoot 'managed.json'
 $managed = if (Test-Path -LiteralPath $managedPath) { Get-TabletText $managedPath | ConvertFrom-Json }
-if ($managed) { $sunshineConfig = $managed.sunshineConfig }
+$serviceName = 'SunshineService'
+$companionPort = 47996
+$script:sunshinePort = 47989
+$existingProfile = $null
+if ($managed) {
+    $sunshineConfig = $managed.sunshineConfig
+    if ($managed.PSObject.Properties['serviceName'] -and $managed.serviceName -eq 'TabletDisplayHostService') {
+        $serviceName = 'TabletDisplayHostService'
+        if ([int]$managed.primaryPort -in 48989,50989,52989) { $companionPort = [int]$managed.primaryPort + 7 }
+    }
+}
 else {
     $existingPath = Join-Path $PSScriptRoot 'existing-sunshine.json'
     if (Test-Path -LiteralPath $existingPath) {
@@ -16,6 +26,7 @@ else {
             $existingProfile = Get-TabletText $existingPath | ConvertFrom-Json
             if ($existingProfile -and $existingProfile.PSObject.Properties['sunshineConfig'] -and ![string]::IsNullOrWhiteSpace([string]$existingProfile.sunshineConfig)) {
                 $sunshineConfig = [string]$existingProfile.sunshineConfig
+                if ($existingProfile.PSObject.Properties['virtualDisplayWorker']) { $displayWorker = [string]$existingProfile.virtualDisplayWorker }
             }
         } catch { }
     }
@@ -116,20 +127,24 @@ function Get-SunshineState {
 }
 
 function Start-SunshineService {
+    if (!$managed -and (!$existingProfile -or !$existingProfile.PSObject.Properties['sunshineConfig'])) {
+        throw '找不到屏幕扩展的受管配置，请先安装屏幕扩展。'
+    }
     $script:sunshinePort = 47989
     if (Test-Path -LiteralPath $sunshineConfig -PathType Leaf) {
-        $portSetting = Select-String -LiteralPath $sunshineConfig -Pattern '^\s*port\s*=\s*(\d+)\s*(?:#.*)?$' | Select-Object -Last 1
+        $portSetting = (Get-TabletText $sunshineConfig) -split '\r?\n' | Select-String -Pattern '^\s*port\s*=\s*(\d+)\s*(?:#.*)?$' | Select-Object -Last 1
         if ($portSetting) { $script:sunshinePort = [int] $portSetting.Matches[0].Groups[1].Value }
     }
-    $service = Get-Service -Name SunshineService
+    $service = Get-Service -Name $serviceName
     if ($service.Status -eq 'StopPending') {
         $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
     }
     if ($service.Status -eq 'Stopped') {
+        if (!$managed) { throw '既有 Sunshine 由其自身安装管理，请从原管理入口启动。' }
         if ($Check) { throw 'Service stopped（Sunshine 服务目前关闭）' }
         Write-Host '      正在启动 Sunshine。如弹出管理员确认，请点「是」。'
         $scPath = Join-Path $env:SystemRoot 'System32\sc.exe'
-        $starter = Start-Process -FilePath $scPath -ArgumentList 'start SunshineService' -Verb RunAs -WindowStyle Hidden -PassThru
+        $starter = Start-Process -FilePath $scPath -ArgumentList ('start ' + $serviceName) -Verb RunAs -WindowStyle Hidden -PassThru
         if (-not $starter.WaitForExit(15000)) {
             throw 'Service start timed out（等待 Sunshine 服务启动超时）'
         }
@@ -238,7 +253,7 @@ if ($ReleaseDisplay) {
     try {
         if ($managed) { exit 0 }
         $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners()
-        if ($listeners | Where-Object { $_.Port -in 47998,47999,48000 }) { exit 0 }
+        if ($listeners | Where-Object { $_.Port -in (($script:sunshinePort + 9)..($script:sunshinePort + 11)) }) { exit 0 }
         $session = (Get-Process -Id $PID).SessionId
         Get-Process -Name VirtualDisplayProject -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $session -and $_.Path -eq $displayWorker } |
@@ -325,13 +340,13 @@ try {
     if ($streaming) {
         Write-Host '电脑端已就绪，Sunshine 已有串流会话。'
     } elseif ($hotspotReady) {
-        Write-Host "电脑端已就绪。请在手机或平板上打开「屏幕扩展」。手动添加主机时使用 $address。"
+        Write-Host "电脑端已就绪。请在手机或平板上打开「屏幕扩展」。手动添加主机时使用 $address（端口 $script:sunshinePort）。"
     }
     if (($Invite -or $Desktop) -and -not $Check -and !$PanelReady) {
         $step = '启动控制面板'
         $preview = Join-Path $PSScriptRoot 'CameraPreview.exe'
         if ((Test-Path -LiteralPath $preview) -and -not (Get-Process -Name CameraPreview -ErrorAction SilentlyContinue)) {
-            Start-Process -FilePath $preview -ArgumentList $address, '47996' -WindowStyle Hidden
+            Start-Process -FilePath $preview -ArgumentList $address, ([string]$companionPort) -WindowStyle Hidden
         }
         if ($Desktop -and (Test-Path -LiteralPath $preview)) {
             $null = Wait-Ready {

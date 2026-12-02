@@ -1,6 +1,9 @@
-﻿function Get-PlatformSupport([string]$Architecture, [int]$Build) {
+﻿function Get-PlatformSupport([string]$Architecture, [int]$Build, [bool]$AllowExperimentalWin10 = $false) {
     if ($Architecture -ne 'x64') {
         return @{ Level = 'blocked'; Message = "原生架构为 $Architecture。虚拟显示驱动仅支持原生 x64，请使用 x64 Windows 11 电脑。" }
+    }
+    if ($Build -ge 18362 -and $Build -lt 22000 -and $AllowExperimentalWin10) {
+        return @{ Level = 'experimental-basic'; Message = 'Windows 10 实验准入已启用。仅提供基础扩展屏，关闭 VB-CABLE 自动安装与声音跟随，移动热点取决于网卡、驱动与策略。' }
     }
     if ($Build -lt 22000) {
         return @{ Level = 'blocked'; Message = '当前系统低于 Windows 11 安装门槛。Windows 10 x64 暂未开放安装，请升级至 Windows 11。' }
@@ -18,7 +21,7 @@ function Get-PortConflicts($Listeners, [string[]]$AllowedPrograms, [int[]]$Ports
 }
 
 function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedPrograms,
-    [bool]$Secondary, [string[]]$PrimaryPrograms = @()) {
+    [bool]$Secondary, [string[]]$PrimaryPrograms = @(), $InstalledProfile, [bool]$AllowExperimentalWin10) {
     if (!('WindowsEnvironment' -as [type])) {
         $nativeSource = Join-Path $PSScriptRoot 'WindowsEnvironment.cs'
         if (!(Test-Path -LiteralPath $nativeSource -PathType Leaf)) { $nativeSource = Join-Path (Split-Path $PSScriptRoot) 'WindowsEnvironment.cs' }
@@ -26,7 +29,7 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
     }
     $architecture = [WindowsEnvironment]::NativeArchitecture()
     $build = [WindowsEnvironment]::Build()
-    $support = Get-PlatformSupport $architecture $build
+    $support = Get-PlatformSupport $architecture $build $AllowExperimentalWin10
     $problems = New-Object 'System.Collections.Generic.List[string]'
     $warnings = New-Object 'System.Collections.Generic.List[string]'
     if ($support.Level -eq 'blocked') { $problems.Add($support.Message) }
@@ -43,28 +46,22 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
         $warnings.Add('未能确认安装账户与桌面账户一致。跨账户提权可能导致配对凭据（DPAPI）和桌面快捷方式归属其他账户，请优先使用当前桌面账户提权。')
     }
 
-    if ($Service -and !$ServiceAllowed) {
-        $problems.Add('发现无关的 SunshineService。请保留现有实例，待支持独立共存后再安装。')
-    }
-    $aliasService = Get-Service SunshineSvc -ErrorAction SilentlyContinue
-    if ($aliasService -or (!$Service -and (Test-AnySunshineServicePresent))) {
-        $problems.Add('发现未能识别归属的 Sunshine 服务。请先确认现有实例。')
-    }
-
+    $coexist = ($Service -and !$ServiceAllowed) -or (Get-Service SunshineSvc -ErrorAction SilentlyContinue)
     $processes = @{}
+    $plan = $null
     try {
         foreach ($process in (Get-CimInstance Win32_Process -Property ProcessId,Name,ExecutablePath)) {
             $processes[[int]$process.ProcessId] = $process
-            if ($process.Name -eq 'sunshine.exe') {
-                if (!$process.ExecutablePath) {
-                    $problems.Add("无法识别 Sunshine 进程归属（PID $($process.ProcessId)）。请用管理员权限复核。")
-                } elseif ($process.ExecutablePath -notin ($OwnedPrograms + $PrimaryPrograms)) {
-                    $problems.Add("发现外部 Sunshine 进程（PID $($process.ProcessId)）。请退出该实例后重试。")
-                }
-            }
+            if ($process.Name -eq 'sunshine.exe' -and
+                (!$process.ExecutablePath -or $process.ExecutablePath -notin ($OwnedPrograms + $PrimaryPrograms))) { $coexist = $true }
         }
         # Empty listener sets are valid. The provider query avoids cmdlet no-match errors.
-        $ports = @(47984,47989,48010,49984,49989,50010,47996)
+        $ports = @($script:PrimaryBases | ForEach-Object {
+            $group = Get-ProductPortNumbers $_
+            $group.Companion; $group.Camera; $group.Panel
+            Get-StreamPorts $group.Primary TCP; Get-StreamPorts $group.Secondary TCP
+            Get-StreamPorts $group.Primary UDP; Get-StreamPorts $group.Secondary UDP
+        }) | Sort-Object -Unique
         $filter = ($ports | ForEach-Object { "LocalPort=$_" }) -join ' OR '
         $listeners = foreach ($entry in @(
             Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "State=2 AND ($filter)"
@@ -76,14 +73,16 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
                 Path = if ($owner) { $owner.ExecutablePath };
                 Protocol = if ($entry.CimClass.CimClassName -eq 'MSFT_NetTCPConnection') { 'TCP' } else { 'UDP' } }
         }
-        foreach ($conflict in (Get-PortConflicts $listeners $OwnedPrograms $ports)) {
-            if ($Secondary -and $conflict.Port -in 47984,47989,48010 -and $conflict.Path -and $conflict.Path -in $PrimaryPrograms) { continue }
-            $problems.Add("$($conflict.Protocol) 端口 $($conflict.Port) 被 $($conflict.Name)（PID $($conflict.ProcessId)）占用。请释放端口后重试。")
-        }
+        $plan = Select-ProductPorts $listeners ($OwnedPrograms | Where-Object { $_ -like '*\live-audio-host\sunshine.exe' } | Select-Object -First 1) ($OwnedPrograms | Where-Object { $_ -like '*\CameraPreview.exe' } | Select-Object -First 1) $InstalledProfile
+        if (!$plan) { $problems.Add('所有产品专属端口组均有占用。请释放一组端口后重试。') }
     } catch {
         $problems.Add('无法完成进程和端口占用检查。请以管理员身份重试并检查 Windows 网络管理服务。')
     }
 
+    if ($coexist) { $warnings.Add('已检测到其他 Sunshine，将启用隔离模式共存。现有 Sunshine 服务和配置会保留。') }
+    $iddCx = if ($build -ge 22000) { '1.6+' } elseif ($build -ge 19041) { '1.5' } elseif ($build -ge 18362) { '1.4' }
+    $iddCxFile = Join-Path $env:SystemRoot 'System32\drivers\UMDF\IddCx.dll'
+    $iddCxFileVersion = if (Test-Path -LiteralPath $iddCxFile) { [string][Diagnostics.FileVersionInfo]::GetVersionInfo($iddCxFile).FileVersion } else { $null }
     $gpus = try { @(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) } catch {
         $warnings.Add('无法读取显卡列表。')
     }
@@ -91,6 +90,7 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
         PlatformMessage = $support.Message; Administrator = $admin
         DesktopAccountConfirmed = [bool]($desktopSid -and $desktopSid -eq $identity.User.Value)
         SunshineService = if ($Service) { [string]$Service.State } else { 'not-found' };
+        Isolation = $(if ($coexist) { "coexist" } else { "dedicated" }); Ports = $plan; IddCxPlatform = $iddCx; IddCxFileVersion = $iddCxFileVersion;
         GpuAdapters = @($gpus | Where-Object { $_ }); Problems = $problems.ToArray(); Warnings = $warnings.ToArray() }
 }
 
@@ -98,6 +98,7 @@ function Format-InstallPreflight($Result) {
     $gpu = if ($Result.GpuAdapters.Count) { $Result.GpuAdapters -join '、' } else { '未发现' }
     $lines = @("Windows Build $($Result.OsBuild) · 原生 $($Result.Architecture)", $Result.PlatformMessage, "显卡：$gpu")
     if ($Result.Problems.Count) { $lines += $Result.Problems } else { $lines += '权限、串流服务与端口检查已通过。' }
+    if ($Result.Ports) { $lines += "隔离端口：主路 $($Result.Ports.Primary)，副路 $($Result.Ports.Secondary)，伴随通道 $($Result.Ports.Companion)。" }
     $lines += $Result.Warnings
     return $lines -join [Environment]::NewLine
 }

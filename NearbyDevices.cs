@@ -357,7 +357,15 @@ internal sealed class NearbyDevices
 
     private static readonly object reconnectLogLock = new object();
 
-    private static void SendInvitation(Device device, int slot, Guid hostId, bool requireSignature, Action<string> log)
+    private int primaryPort = 47989, secondaryPort = 49989;
+
+    internal void SetStreamingPorts(int primary, int secondary)
+    {
+        primaryPort = primary;
+        secondaryPort = secondary;
+    }
+
+    private void SendInvitation(Device device, int slot, Guid hostId, bool requireSignature, Action<string> log)
     {
         if (requireSignature && log != null) log("capture host ready; probing Android homepage, slot=" + slot);
         bool localAvailable = NetworkInterface.GetAllNetworkInterfaces()
@@ -370,7 +378,7 @@ internal sealed class NearbyDevices
         // The Android listener starts again after each stream, losing prior scan challenges.
         Guid nonce = Guid.NewGuid();
         string probe = Protocol + "\nscan\n" + nonce.ToString("D");
-        int port = slot == 1 ? 47989 : 49989;
+        int port = slot == 1 ? primaryPort : secondaryPort;
         string invitation = string.Join("\n", Protocol, "connect", nonce.ToString("D"), device.id,
             hostId.ToString("D"), port.ToString());
         using (var udp = new UdpClient(new IPEndPoint(device.LocalAddress, 0)))

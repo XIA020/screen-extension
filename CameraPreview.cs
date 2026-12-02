@@ -12,6 +12,7 @@ internal sealed class CameraPreview : Form
 {
     private const string OpenDevicesEvent = @"Local\TabletDisplay.OpenDevices";
     private readonly TcpListener listener;
+    internal int CompanionPort { get; private set; }
     private readonly IPAddress primaryAddress;
     private TcpListener frameListener;
     private byte[] latestJpeg;
@@ -257,6 +258,7 @@ internal sealed class CameraPreview : Form
     private CameraPreview(IPAddress address, int port)
     {
         primaryAddress = address;
+        CompanionPort = port;
         CameraAddon = new CameraAddonManager(AppDomain.CurrentDomain.BaseDirectory);
         listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
@@ -290,6 +292,7 @@ internal sealed class CameraPreview : Form
     [STAThread]
     private static int Main(string[] args)
     {
+        WindowsEnvironment.EnablePerMonitorDpi();
         bool desktop = args.Length == 1 && args[0] == "--launch";
         if (desktop || args.Length == 1 && args[0] == "--open-devices")
         {
@@ -302,7 +305,7 @@ internal sealed class CameraPreview : Form
             if (!desktop) return 1;
         }
         IPAddress address = IPAddress.Loopback;
-        int port = 47996;
+        int port = desktop ? ControlPanel.ConfiguredCompanionPort(AppDomain.CurrentDomain.BaseDirectory) : 47996;
         if (!desktop && (args.Length != 2 || !IPAddress.TryParse(args[0], out address) ||
             !int.TryParse(args[1], out port) || port < 1 || port > 65535))
             return 2;
@@ -613,7 +616,7 @@ internal sealed class CameraPreview : Form
             StandardOutputEncoding = new System.Text.UTF8Encoding(false),
             StandardErrorEncoding = new System.Text.UTF8Encoding(false)
         };
-        var frames = new TcpListener(IPAddress.Loopback, 47997);
+        var frames = new TcpListener(IPAddress.Loopback, CompanionPort + 1);
         try
         {
             frames.Start();

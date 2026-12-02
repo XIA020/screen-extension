@@ -9,6 +9,35 @@ using TabletDisplay;
 
 public static class ScreenArrangement
 {
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct PixelRect { public int Left, Top, Right, Bottom; }
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out PixelRect value, int size);
+
+    internal static string DisplayForPhysicalRect(Rectangle frame, IEnumerable<KeyValuePair<string, Rectangle>> layout)
+    {
+        string result = null;
+        long area = 0;
+        foreach (var display in layout)
+        {
+            var overlap = Rectangle.Intersect(frame, display.Value);
+            long candidate = (long)overlap.Width * overlap.Height;
+            if (candidate <= area) continue;
+            area = candidate;
+            result = display.Key;
+        }
+        return result;
+    }
+
+    internal static string PhysicalWindowDisplay(IntPtr window, IEnumerable<KeyValuePair<string, Rectangle>> layout)
+    {
+        PixelRect frame;
+        if (DwmGetWindowAttribute(window, 9, out frame, 16) != 0 ||
+            frame.Right <= frame.Left || frame.Bottom <= frame.Top) return Screen.FromHandle(window).DeviceName;
+        return DisplayForPhysicalRect(Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom), layout);
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 220, CharSet = CharSet.Unicode)]
     private struct DisplayMode
     {

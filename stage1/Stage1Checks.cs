@@ -445,7 +445,9 @@ internal static class Stage1Checks
             { app.Path, new List<AudioFollowDisplay.AppProcess> { app } }
         };
         var policy = new Policy();
-        var audio = new AudioFollowDisplay(Path.Combine(directory, "drag.json"), () => rows, () => policy, () => Endpoint);
+        // The simulated process and endpoint policy are new for each run.
+        string journal = Path.Combine(directory, "drag-" + Guid.NewGuid().ToString("N") + ".json");
+        var audio = new AudioFollowDisplay(journal, () => rows, () => policy, () => Endpoint);
         audio.ConfigureLive("device", 2, true);
         PanelField("audioFollow").SetValue(panel, audio);
 

@@ -109,7 +109,7 @@ Initialize-UnicodeShellLink
 $regKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
 function Run-Upgrade([string]$Box, [int]$ExpectedExit) {
     $ErrorActionPreference = 'Continue'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -IsolatedRoot $Box -InstallerSource $setupPath -ReleaseUpdate 2>&1 |
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -IsolatedRoot $Box -LegacyFixture -InstallerSource $setupPath -ReleaseUpdate 2>&1 |
         Out-File -LiteralPath (Join-Path $Box 'install-output.txt') -Append -Encoding UTF8
     if ($LASTEXITCODE -ne $ExpectedExit) {
         throw "Unexpected installer exit $LASTEXITCODE for $Box. See install-output.txt."

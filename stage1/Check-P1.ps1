@@ -1,0 +1,133 @@
+﻿#Requires -Version 5.1
+param([Parameter(Mandatory)][string]$Setup)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
+$artifacts = Join-Path $PSScriptRoot 'artifacts'
+$box = (New-Item -ItemType Directory -Path (Join-Path $artifacts ('p1-check-' + [guid]::NewGuid().ToString('N'))) -Force).FullName
+$env:TEMP = $env:TMP = $box
+. (Join-Path $root 'TextFiles.ps1')
+. (Join-Path $root 'installer\HostPorts.ps1')
+. (Join-Path $root 'installer\Preflight.ps1')
+function Confirm([bool]$Condition, [string]$Name) {
+    if (!$Condition) { throw "FAIL $Name" }
+    "PASS $Name"
+}
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+$assembly = [Reflection.Assembly]::LoadFile($Setup)
+$payload = Join-Path $box 'payload'
+$archive = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream('payload.zip'))
+try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) }
+finally { $archive.Dispose() }
+Confirm (!(Get-ChildItem -LiteralPath $payload -Recurse -Filter '*.msi') -and
+    (Test-Path -LiteralPath (Join-Path $payload 'app\TabletDisplayHostService.exe'))) 'payload contains standalone product service and no MSI'
+$manifest = [xml](Get-TabletText (Join-Path $root 'installer\panel.manifest'))
+Confirm ($manifest.SelectSingleNode("//*[local-name()='dpiAwareness']").InnerText -eq 'PerMonitorV2,PerMonitor' -and
+    $manifest.SelectSingleNode("//*[local-name()='dpiAware']").InnerText -eq 'true/pm') 'manifest declares PMv2 and older fallback'
+$ports = Select-ProductPorts @(@{Port=48996;Protocol='TCP';Path='C:\Unrelated\app.exe'},@{Port=47989;Protocol='TCP';Path='C:\Sunshine\sunshine.exe'}) 'C:\Product\sunshine.exe' 'C:\Product\CameraPreview.exe' $null
+Confirm ($ports.Primary -eq 50989 -and $ports.Secondary -eq 51089 -and $ports.Companion -eq 50996) 'coexistence ignores legacy listener and moves complete occupied product group'
+$all = @(48996,50996,52996 | ForEach-Object { @{Port=$_;Protocol='TCP';Path='C:\Unrelated\app.exe'} })
+Confirm (!(Select-ProductPorts $all 'C:\Product\sunshine.exe' 'C:\Product\CameraPreview.exe' $null)) 'preflight exhausts all product port groups before blocking'
+Confirm ((Get-PlatformSupport x64 26100).Level -eq 'full' -and (Get-PlatformSupport x64 22631).Level -eq 'basic') 'PowerShell gates Windows 11 audio by build'
+Confirm ((Get-PlatformSupport x64 19045).Level -eq 'blocked' -and (Get-PlatformSupport x64 19045 $true).Level -eq 'experimental-basic' -and
+    (Get-PlatformSupport x64 17763 $true).Level -eq 'blocked') 'PowerShell explicit Win10 admission floor'
+Confirm ((Get-PlatformSupport ARM64 26100 $true).Level -eq 'blocked' -and (Get-PlatformSupport x86 26100 $true).Level -eq 'blocked') 'PowerShell gates physical architecture before OS'
+
+$installer = Join-Path $payload 'Install.ps1'
+function Run-Installer([string]$Target, [int]$Code, [string[]]$Options) {
+    $old = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer -IsolatedRoot $Target @Options 2>&1
+        $exit = $LASTEXITCODE
+        if ($exit -ne $Code) { throw "Expected installer exit $Code, got $exit. $output" }
+        return $output
+    } finally { $ErrorActionPreference = $old }
+}
+function Write-State($Target,$State) { Write-TabletText (Join-Path $Target 'standin-state.json') ($State | ConvertTo-Json -Depth 8) }
+function Read-State($Target) { Get-TabletText (Join-Path $Target 'standin-state.json') | ConvertFrom-Json }
+function Prepare-Legacy($Target,[bool]$Fail) {
+    $app = Join-Path $Target 'ProgramFiles\TabletDisplay'
+    $legacy = Join-Path $Target 'ProgramFiles\TabletDisplaySunshine'
+    $config = Join-Path $legacy 'config'
+    $null = New-Item -ItemType Directory -Path $app,(Join-Path $config 'credentials') -Force
+    foreach ($name in 'CameraPreview.exe','ControlPanel.html','launch.ps1') {
+        Copy-Item -LiteralPath (Join-Path $payload "app\$name") -Destination $app
+    }
+    $profile = @{sunshineConfig=(Join-Path $config 'sunshine.conf');primaryDisplayId='{11111111-2222-3333-4444-555555555555}';primaryTarget='virtual-test'}
+    Write-TabletText (Join-Path $app 'managed.json') ($profile | ConvertTo-Json -Compress)
+    Write-TabletText (Join-Path $app 'pairing-secret') 'historic-opaque-credential'
+    Write-TabletText $profile.sunshineConfig "port = 47989
+output_name = $($profile.primaryDisplayId)
+adapter_name = 测试显卡"
+    foreach ($file in 'credentials\cacert.pem','credentials\cakey.pem','sunshine_state.json','apps.json') {
+        Write-TabletText (Join-Path $config $file) ('identity-'+$file)
+    }
+    $service = @{Exists=$true; PathName=('"'+(Join-Path $legacy 'tools\sunshinesvc.exe')+'"'); Status='Running'}
+    Write-State $Target @{osBuild=22631; service=$service; faultInjection=@{ProductStartFail=$Fail};history=@();firewallRules=@()}
+    return @{ App=$app; Config=$config; Service=$service }
+}
+
+$clean = (New-Item -ItemType Directory -Path (Join-Path $box 'coexist')).FullName
+$foreign = @{Exists=$true;PathName='"C:\Program Files\Sunshine\tools\sunshinesvc.exe"';Status='Running'}
+$foreignRule = @{Name='Sunshine-TCP';Program='C:\Program Files\Sunshine\sunshine.exe'}
+Write-State $clean @{osBuild=19045;service=$foreign;firewallRules=@($foreignRule)
+    listeners=@(@{Port=47989;Protocol='TCP';Path=$foreignRule.Program},@{Port=48998;Protocol='TCP';Path='C:\Other\app.exe'})}
+$null = Run-Installer $clean 1 @('-PreflightOnly')
+$preflight = (Run-Installer $clean 0 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
+Confirm ($preflight.Isolation -eq 'coexist' -and $preflight.Ports.Primary -eq 50989 -and $preflight.Support -eq 'experimental-basic' -and !(Read-State $clean).productService) 'isolated preflight is read-only and detects foreign Sunshine plus companion collision'
+$null = Run-Installer $clean 0 @('-AllowExperimentalWin10')
+$installed = Get-TabletText (Join-Path $clean 'ProgramFiles\TabletDisplay\managed.json') | ConvertFrom-Json
+$state = Read-State $clean
+Confirm ($state.productService.Name -eq 'TabletDisplayHostService' -and $state.service.PathName -eq $foreign.PathName -and
+    $state.service.Status -eq 'Running' -and $installed.primaryPort -eq 50989 -and $installed.secondaryPort -eq 51089 -and
+    (Get-TabletText $installed.sunshineConfig) -match 'live_audio_source_switch = disabled' -and
+    !($state.history -match 'Start-Service:SunshineService|Stop-Service:SunshineService|msiexec')) 'independent experimental install avoids MSI and leaves foreign service running'
+$null = Run-Installer $clean 0 @('-AllowExperimentalWin10')
+$state = Read-State $clean
+Confirm ($state.productService.State -eq 'Running' -and $state.service.Status -eq 'Running' -and
+    @($state.history -match '^Create:TabletDisplayHostService$').Count -eq 1) 'reinstall restarts product service without recreating it or touching third-party service'
+$null = Run-Installer $clean 0 @('-Uninstall')
+$state = Read-State $clean
+Confirm (!$state.productService -and $state.service.PathName -eq $foreign.PathName -and
+    $state.service.Status -eq 'Running' -and $state.firewallRules.Count -eq 1 -and $state.firewallRules[0].Name -eq $foreignRule.Name) 'owned uninstall preserves foreign Sunshine service and firewall'
+
+foreach ($fail in $false,$true) {
+    $target = Join-Path $box "legacy-$fail"
+    $fixture = Prepare-Legacy $target $fail
+    $profile = Join-Path $fixture.App 'managed.json'
+    $originalHash = (Get-FileHash -LiteralPath $profile).Hash
+    if ($fail) {
+        $null = Run-Installer $target 1 @()
+        $state = Read-State $target
+        Confirm (!$state.productService -and $state.service.Exists -and $state.service.Status -eq 'Running' -and
+            (Get-FileHash -LiteralPath $profile).Hash -eq $originalHash) 'injected product start failure restores legacy service and profile'
+    } else {
+        $null = Run-Installer $target 0 @()
+        $state = Read-State $target
+        $profileValue = Get-TabletText $profile | ConvertFrom-Json
+        $new = Split-Path $profileValue.sunshineConfig
+        foreach ($file in 'credentials\cacert.pem','credentials\cakey.pem','sunshine_state.json','apps.json') {
+            Confirm ((Get-FileHash -LiteralPath (Join-Path $fixture.Config $file)).Hash -eq
+                (Get-FileHash -LiteralPath (Join-Path $new $file)).Hash) "owned migration preserves $file byte for byte"
+        }
+        Confirm (!$state.service.Exists -and $state.productService.State -eq 'Running' -and
+            $profileValue.primaryTarget -eq 'virtual-test' -and (Get-TabletText $profileValue.sunshineConfig) -match 'adapter_name = 测试显卡') 'migration retains screen and GPU selection, then removes only owned obsolete service'
+        $null = Run-Installer $target 0 @('-RollbackManagedHost')
+        $state = Read-State $target
+        Confirm (!$state.productService -and $state.service.Exists -and $state.service.Status -eq 'Running' -and
+            (Get-FileHash -LiteralPath $profile).Hash -eq $originalHash) 'manual rollback restores legacy service and original profile'
+    }
+}
+
+$compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs',
+    'CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs',
+    'NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
+$libs = 'System.Drawing','System.Windows.Forms','System.Management','System.Web','System.Web.Extensions','System.Security',
+    'System.IO.Compression','System.IO.Compression.FileSystem' | ForEach-Object { "/r:$_.dll" }
+$exe = Join-Path $box 'P1Checks.exe'
+& $compiler /nologo /warnaserror /codepage:65001 /utf8output /target:exe /platform:x64 /main:P1Checks "/out:$exe" @libs @files (Join-Path $PSScriptRoot 'P1Checks.cs')
+if ($LASTEXITCODE) { throw 'P1 fixture compile failed' }
+& $exe $box
+if ($LASTEXITCODE) { throw 'P1 fixture failed' }

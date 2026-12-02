@@ -26,7 +26,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $app
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1') -Destination $app
-    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','Preflight.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','Preflight.ps1','HostPorts.ps1','ProductHost.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
     Copy-Item -LiteralPath (Join-Path $root 'WindowsEnvironment.cs'),(Join-Path $root 'TextFiles.ps1') -Destination $payload
     $commit = 'unknown'
@@ -42,13 +42,18 @@ try {
     $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
     $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
-    $panelArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$iconArgument,"/out:$app\CameraPreview.exe",
+    $panelManifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'panel.manifest')
+    $panelArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$iconArgument,$panelManifest,"/out:$app\CameraPreview.exe",
         '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
     & $compiler @panelArgs @panelSources
     if ($LASTEXITCODE) { throw 'Control panel build failed（控制面板编译失败）。' }
 
     & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
     if ($LASTEXITCODE) { throw 'Virtual adapter task helper build failed' }
+
+    $productService = Join-Path $app 'TabletDisplayHostService.exe'
+    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$productService" /r:System.ServiceProcess.dll (Join-Path $PSScriptRoot 'TabletDisplayHostService.cs')
+    if ($LASTEXITCODE) { throw 'Product host service build failed（产品串流服务编译失败）。' }
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ThirdParty.md') -Destination $app
     Add-Type -AssemblyName System.IO.Compression.FileSystem

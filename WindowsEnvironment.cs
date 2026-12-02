@@ -44,6 +44,29 @@ public static class WindowsEnvironment
         return "unknown";
     }
 
+    public static bool SupportsAudioFollow(string architecture, int build)
+    {
+        return architecture == "x64" && build >= 26100;
+    }
+
+    public static string SupportLevel(string architecture, int build, bool experimentalWin10)
+    {
+        if (architecture != "x64") return "blocked";
+        if (SupportsAudioFollow(architecture, build)) return "full";
+        if (build >= 22000) return "basic";
+        return experimentalWin10 && build >= 18362 ? "experimental-basic" : "blocked";
+    }
+
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+
+    public static void EnablePerMonitorDpi()
+    {
+        // The manifest sets awareness before any HWND is created. The API also
+        // covers unpackaged builds whose manifests were supplied by a caller.
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+        catch (EntryPointNotFoundException) { }
+    }
+
     public static int Build()
     {
         var version = new OsVersion { Size = Marshal.SizeOf(typeof(OsVersion)) };

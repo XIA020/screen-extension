@@ -23,7 +23,17 @@ import com.limelight.preferences.PreferenceConfiguration;
 /** Sends a small, foreground-only camera preview over the same local link as the display. */
 @SuppressWarnings("deprecation")
 final class CameraReturn {
-    private static final int PORT = 47996;
+    private final int port;
+
+    static boolean isSecondaryStream(int streamPort) {
+        return streamPort == 49989 || streamPort == 49089 || streamPort == 51089 || streamPort == 53089;
+    }
+
+    private static int companionPort(int streamPort) {
+        if (streamPort == 49089 || streamPort == 51089 || streamPort == 53089) return streamPort - 93;
+        if (streamPort == 48989 || streamPort == 50989 || streamPort == 52989) return streamPort + 7;
+        return 47996;
+    }
     private final HandlerThread thread = new HandlerThread("camera-return");
     private volatile Socket socket;
     private final String host;
@@ -44,11 +54,12 @@ final class CameraReturn {
     private long lastFrame;
     private int cameraId = findCamera(Camera.CameraInfo.CAMERA_FACING_FRONT, 0);
 
-    CameraReturn(Context context, String host, int slot, PreferenceConfiguration activeMode,
+    CameraReturn(Context context, String host, int streamPort, int slot, PreferenceConfiguration activeMode,
                  java.util.function.IntConsumer onCommand, java.util.function.IntConsumer onDisplaySelection,
                  java.util.function.Consumer<Boolean> onTrackpadMode,
                  java.util.function.Consumer<Boolean> onError) {
         this.host = host;
+        this.port = companionPort(streamPort);
         this.slot = slot;
         this.context = context.getApplicationContext();
         this.activeMode = activeMode;
@@ -190,7 +201,7 @@ final class CameraReturn {
             connection.close();
             throw new IOException("Display control stopped");
         }
-        connection.connect(new InetSocketAddress(host, PORT), 2500);
+        connection.connect(new InetSocketAddress(host, port), 2500);
         output = new DataOutputStream(connection.getOutputStream());
         byte[] name = deviceName.getBytes(StandardCharsets.UTF_8);
         boolean modern = version >= 6;

@@ -32,7 +32,7 @@ $panel = $panel.Replace($shellStart, 'Stage1Checks.OpenBrowserFixture(destinatio
 $defines = @()
 if ($Variant -eq 'after') {
     $defines += '/define:STAGE3E_FIXTURE'
-    $panel = $panel.Replace('request.UserHostName != "127.0.0.1:47998"', '(!Stage1Checks.CleanupFixtureActive && request.UserHostName != "127.0.0.1:47998")')
+    $panel = $panel.Replace('request.UserHostName != (panelAuthority ?? "127.0.0.1:47998")', '(!Stage1Checks.CleanupFixtureActive && request.UserHostName != (panelAuthority ?? "127.0.0.1:47998"))')
     # Isolate the scheduled script, topology and physical endpoint. Keep production
     # dispatch, idle cleanup, audio synchronization, scheduler and policy writes.
     $stubs = @{

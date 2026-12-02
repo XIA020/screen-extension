@@ -1,6 +1,8 @@
 ﻿#Requires -Version 5.1
 param(
     [switch]$PreflightOnly,
+    [switch]$AllowExperimentalWin10,
+    [switch]$LegacyFixture,
     [switch]$ShowPreflightWindow,
     [switch]$PrepareSecondDisplay,
     [switch]$Uninstall,
@@ -19,7 +21,10 @@ $ErrorActionPreference = 'Stop'
 $textModule = Join-Path $PSScriptRoot 'TextFiles.ps1'
 if (!(Test-Path -LiteralPath $textModule -PathType Leaf)) { $textModule = Join-Path (Split-Path $PSScriptRoot) 'TextFiles.ps1' }
 . $textModule
+. (Join-Path $PSScriptRoot 'HostPorts.ps1')
 . (Join-Path $PSScriptRoot 'Preflight.ps1')
+. (Join-Path $PSScriptRoot 'ProductHost.ps1')
+if ($LegacyFixture -and !$IsolatedRoot) { throw '旧行为替身只允许在隔离根目录使用。' }
 Add-Type -AssemblyName System.Security
 
 function Assert-ExecutionContext([string]$Root) {
@@ -40,7 +45,7 @@ function Assert-ExecutionContext([string]$Root) {
     return $null
 }
 
-if (($PreflightOnly -and ($IsolatedRoot -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost -or
+if (($PreflightOnly -and ($LegacyFixture -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost -or
         $InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256)) -or
     ($PrepareSecondDisplay -and $Uninstall) -or
     ($ReleaseUpdate -and ($PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
@@ -53,13 +58,14 @@ $isolatedBase = if ($IsolatedRoot -or $Uninstall -or $RollbackIndependentSunshin
 }
 $app = if ($isolatedBase) { Join-Path $isolatedBase 'ProgramFiles\TabletDisplay' } else { Join-Path $env:ProgramFiles 'TabletDisplay' }
 $sunshine = if ($isolatedBase) { Join-Path $isolatedBase 'ProgramFiles\TabletDisplaySunshine' } else { Join-Path $env:ProgramFiles 'TabletDisplaySunshine' }
-$config = Join-Path $sunshine 'config'
+$productRoot = Join-Path $app 'live-audio-host'
+$productServiceExe = Join-Path $app 'TabletDisplayHostService.exe'
 $driver = Join-Path $PSScriptRoot 'VirtualDisplayDriver'
 $logs = if ($isolatedBase) { Join-Path $isolatedBase 'ProgramData\TabletDisplay' } else { Join-Path $env:ProgramData 'TabletDisplay' }
 $desktop = if ($isolatedBase) { Join-Path $isolatedBase 'Desktop' } else { [Environment]::GetFolderPath('DesktopDirectory') }
 $driverConfig = if ($isolatedBase) { Join-Path $isolatedBase 'SystemDrive\VirtualDisplayDriver\vdd_settings.xml' } else { Join-Path $env:SystemDrive 'VirtualDisplayDriver\vdd_settings.xml' }
-$localPrototypeDir = if ($isolatedBase) { Join-Path $isolatedBase 'Projects\TabletDisplayLauncher' } else { 'D:\Projects\TabletDisplayLauncher' }
-$localPrototypeService = if ($isolatedBase) { Join-Path $isolatedBase 'Sunshine2\tools\sunshinesvc.exe' } else { 'D:\APP\chuanliu\Sunshine2\tools\sunshinesvc.exe' }
+$localPrototypeDir = if ($isolatedBase) { Join-Path $isolatedBase 'Projects\TabletDisplayLauncher' } else { $app }
+$localPrototypeService = if ($isolatedBase) { Join-Path $isolatedBase 'Sunshine2\tools\sunshinesvc.exe' } else { $null }
 $standinStatePath = if ($isolatedBase) { Join-Path $isolatedBase 'standin-state.json' } else { $null }
 . (Join-Path $PSScriptRoot 'VBCableOneClick.ps1')
 $cameraModule = Join-Path $PSScriptRoot 'app\CameraAddon.ps1'
@@ -122,7 +128,7 @@ function Get-SunshineServiceInfo {
 }
 
 function Test-LocalPrototype([string]$ServiceExecutable) {
-    if ([string]::IsNullOrWhiteSpace($ServiceExecutable)) { return $false }
+    if (!$localPrototypeService -or [string]::IsNullOrWhiteSpace($ServiceExecutable)) { return $false }
     return ([IO.Path]::GetFullPath($ServiceExecutable) -eq [IO.Path]::GetFullPath($localPrototypeService)) -and
         (Test-Path -LiteralPath (Join-Path $localPrototypeDir 'existing-sunshine.json') -PathType Leaf)
 }
@@ -637,8 +643,17 @@ function Invoke-AppUninstall {
     Assert-RegularPath $app
 
     # 2. 终止应用归属的运行进程（若已执行宿主迁移，先可逆回滚至原 SunshineService）
-    if (Test-Path -LiteralPath (Join-Path $app 'host-migration-journal.json') -PathType Leaf) {
-        Invoke-RollbackHostMigration $app
+    if ((Get-ProductService) -and (Get-ServiceExecutablePath (Get-ProductService).PathName) -eq $productServiceExe) {
+        Set-ProductServiceState Stop
+        Set-ProductServiceState Delete
+        Set-ProductFirewallRules (Get-ProductPortNumbers 48989) -Remove
+    }
+    if (($LegacyFixture -or !(Test-Path -LiteralPath (Join-Path $app 'product-host-migration.json'))) -and
+        (Test-Path -LiteralPath (Join-Path $app 'host-migration-journal.json') -PathType Leaf)) {
+        $legacy = Get-SunshineServiceInfo
+        if ($legacy -and (Test-MigratedHostService (Get-ServiceExecutablePath $legacy.PathName) $app)) {
+            Invoke-RollbackHostMigration $app
+        }
     }
     Stop-ProcessesAtPaths -ProcessName 'CameraPreview.exe' -ExactPaths @((Join-Path $app 'CameraPreview.exe'))
     Stop-ProcessesAtPaths -ProcessName 'sunshine.exe' -ExactPaths @(
@@ -653,21 +668,35 @@ function Invoke-AppUninstall {
     Remove-CameraAddon $app ${function:Unregister-CameraCom}
 
     # 4. 清理本项目创建的防火墙规则
-    Remove-FirewallRulesByName @(
-        'TabletDisplay-Sunshine-TCP',
-        'TabletDisplay-Sunshine-UDP',
-        'TabletDisplay-Companion',
-        'TabletDisplay-Second-TCP',
-        'TabletDisplay-Second-UDP'
-    )
+    $ownedLegacyPrograms = @((Join-Path $app 'CameraPreview.exe'), (Join-Path $sunshine 'sunshine.exe'),
+        (Join-Path $productRoot 'sunshine.exe'))
+    foreach ($name in 'TabletDisplay-Sunshine-TCP','TabletDisplay-Sunshine-UDP',
+        'TabletDisplay-Companion','TabletDisplay-Second-TCP','TabletDisplay-Second-UDP') {
+        if ($isolatedBase) {
+            $programs = @((Read-StandinState).firewallRules | Where-Object Name -eq $name | ForEach-Object Program)
+        } else {
+            $programs = @(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue |
+                Get-NetFirewallApplicationFilter | ForEach-Object Program)
+        }
+        if ($programs.Count -and !($programs | Where-Object { $_ -notin $ownedLegacyPrograms })) {
+            Remove-FirewallRulesByName @($name)
+        }
+    }
 
     foreach ($rule in (Get-CaptureRules $app)) { Remove-OwnedCaptureRule $rule }
 
     # 5. 清理本项目创建的计划任务
-    Remove-ScheduledTasksByName @(
-        'TabletDisplay-SecondDisplay-Enable',
-        'TabletDisplay-SecondDisplay-Disable'
-    )
+    $tool = Join-Path $app 'VirtualAdapterTask.exe'
+    foreach ($name in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
+        if ($isolatedBase) { Remove-ScheduledTasksByName @($name) }
+        else {
+            $tasks = @(Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue)
+            if ($tasks.Count -eq 1 -and @($tasks[0].Actions).Count -eq 1 -and
+                ([string]$tasks[0].Actions[0].Execute).Trim('"') -eq $tool) {
+                $tasks[0] | Unregister-ScheduledTask -Confirm:$false
+            }
+        }
+    }
 
     # 6. 清理桌面快捷方式（严格核验归属）
     Remove-OwnedDesktopShortcut $desktop $fullApp
@@ -680,6 +709,8 @@ function Invoke-AppUninstall {
         Remove-CapturePayload $app (Join-Path $PSScriptRoot 'app')
         $appItemsToRemove = @(
             'CameraPreview.exe',
+            'TabletDisplayHostService.exe',
+            'VirtualAdapterTask.exe',
             'ControlPanel.html',
             'DisplayPaths.cs',
             'Start-SecondDisplay.ps1',
@@ -721,12 +752,6 @@ function Invoke-AppUninstall {
 function Invoke-Installer([string]$File, [string]$Arguments, [int[]]$Allowed = @(0)) {
     if ($isolatedBase) {
         Add-StandinHistory "Invoke-Installer:$File $Arguments"
-        if ([IO.Path]::GetFileName($File) -eq 'msiexec.exe' -and $Arguments -match '^-?/i ".*Sunshine-Windows-AMD64-installer\.msi"') {
-            $state = Read-StandinState
-            $servicePath = Join-Path $sunshine 'tools\sunshinesvc.exe'
-            $state | Add-Member service ([pscustomobject]@{ Exists = $true; PathName = ('"{0}"' -f $servicePath); Status = 'Stopped' }) -Force
-            Write-StandinState $state
-        }
         return 0
     }
     # MSI/sc/driver tools can emit localized OEM text. Use their exit codes and
@@ -803,6 +828,11 @@ function Install-SecondDisplayTasks {
     Assert-RegularPath $tool
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe') -Destination $tool -Force
     foreach ($verb in 'Enable','Disable') {
+        $registered = @(Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -TaskPath '\' -ErrorAction SilentlyContinue)
+        if ($registered.Count -and (@($registered[0].Actions).Count -ne 1 -or
+            ([string]$registered[0].Actions[0].Execute).Trim('"') -ne $tool)) {
+            throw "同名计划任务由其他程序使用：TabletDisplay-SecondDisplay-$verb"
+        }
         $action = New-ScheduledTaskAction -Execute $tool -Argument ('{0} "{1}"' -f $verb.ToLowerInvariant(), $adapter[0].InstanceId)
         $null = Register-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -Action $action -Principal $principal -Force
     }
@@ -1547,19 +1577,20 @@ function Assert-UpgradeStep([string]$Step) {
     }
 }
 
-function Assert-ReleaseUpdateIdle([string]$Target) {
-    if (!$ReleaseUpdate) { return }
+function Assert-ReleaseUpdateIdle([string]$Target, [switch]$Force) {
+    if (!$ReleaseUpdate -and !$Force) { return }
     if ($isolatedBase) {
         if ((Read-StandinState).activeStream) {
             throw 'Active stream detected（串流正在进行，请结束串流后重试安装）。'
         }
         return
     }
-    $basePorts = @(47989, 49989)
+    $basePorts = @()
     foreach ($name in 'managed.json','existing-sunshine.json') {
         $profilePath = Join-Path $Target $name
         if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
             $profile = Get-TabletText $profilePath | ConvertFrom-Json
+            if ($profile.secondaryPort) { $basePorts += [int]$profile.secondaryPort } else { $basePorts += 49989 }
             if ($profile.sunshineConfig -and (Test-Path -LiteralPath $profile.sunshineConfig -PathType Leaf) -and
                 ((Get-TabletText $profile.sunshineConfig) -match '(?m)^\s*port\s*=\s*(\d+)\s*(?:#.*)?$')) {
                 $basePorts += [int]$Matches[1]
@@ -1570,7 +1601,7 @@ function Assert-ReleaseUpdateIdle([string]$Target) {
     $network = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
     $udp = $network.GetActiveUdpListeners()
     $viewers = $network.GetActiveTcpConnections() | Where-Object {
-        $_.LocalEndPoint.Port -eq 47996 -and $_.State -eq [Net.NetworkInformation.TcpState]::Established
+        $_.LocalEndPoint.Port -in @(47996,48996,50996,52996) -and $_.State -eq [Net.NetworkInformation.TcpState]::Established
     }
     if ($viewers -or @($udp | Where-Object { $_.Port -in $ports }).Count) {
         throw 'Active stream detected（串流正在进行，请结束串流后重试安装）。'
@@ -1643,7 +1674,7 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
     if (Test-Path -LiteralPath (Join-Path $Source 'Install-VirtualCameraAddon.ps1') -PathType Leaf) {
         $files += 'CameraAddon.ps1','CameraDesktopRuntime.ps1','Install-VirtualCameraAddon.ps1'
     }
-    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt') | Where-Object {
+    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt','TabletDisplayHostService.exe') | Where-Object {
         Test-Path -LiteralPath (Join-Path $Source $_) -PathType Leaf
     })
     $files += $newPayloadFiles
@@ -1830,6 +1861,55 @@ function Clear-CopiedReadOnly([string]$Path) {
 
 # ----------------- 执行入口 -----------------
 
+function Initialize-ProductDisplay {
+    if (!$isolatedBase) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'app\MonitorProbe.cs')
+        Add-Type -Path (Join-Path $PSScriptRoot 'VirtualDisplayDevice.cs')
+    }
+    Write-Host '正在安装虚拟显示驱动…'
+    if (!(Test-Path -LiteralPath $driverConfig)) {
+        $null = New-Item -ItemType Directory -Path (Split-Path $driverConfig) -Force
+        if (Test-Path -LiteralPath (Join-Path $driver 'vdd_settings.xml')) {
+            Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
+        }
+    }
+    if (!$isolatedBase) {
+        $device = Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+            $ids = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
+            $ids.Data -contains 'Root\MttVDD'
+        } | Select-Object -First 1
+        if (!$device -and [VirtualDisplayDevice]::Install((Join-Path $driver 'MttVDD.inf'))) {
+            throw 'Restart required（驱动要求重启。重启后再次运行安装包即可继续）。'
+        }
+
+        Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
+        if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
+            $pipe = [IO.Pipes.NamedPipeClientStream]::new('.','MTTVirtualDisplayPipe',[IO.Pipes.PipeDirection]::Out)
+            try {
+                $pipe.Connect(8000)
+                $command = [Text.Encoding]::Unicode.GetBytes('SETDISPLAYCOUNT 2' + [char]0)
+                $pipe.Write($command,0,$command.Length)
+                $pipe.Flush()
+            } finally { $pipe.Dispose() }
+            for ($attempt=0; $attempt -lt 20 -and [TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2; $attempt++) {
+                Start-Sleep -Milliseconds 350
+            }
+            if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
+                throw 'Second virtual target missing（虚拟显示驱动未提供第二块屏）'
+            }
+        }
+
+        $display = $null
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
+            if ($display) { break }
+            if ($attempt -eq 2) { $null = Invoke-Installer "$env:SystemRoot\System32\DisplaySwitch.exe" '/extend' }
+            Start-Sleep -Milliseconds 500
+        }
+        if (!$display) { throw 'Virtual display unavailable（Windows 未识别到虚拟扩展屏）。' }
+    }
+}
+
 if ($InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256) {
     if (!$isolatedBase -or $PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
         $RollbackIndependentSunshine -or $RollbackManagedHost -or
@@ -1861,14 +1941,15 @@ if ($RollbackIndependentSunshine) {
 
 if ($RollbackManagedHost) {
     Assert-RegularPath $app
-    Invoke-RollbackHostMigration $app
+    if (Test-Path -LiteralPath (Join-Path $app 'product-host-migration.json')) { Invoke-ProductHostRollback }
+    else { Invoke-RollbackHostMigration $app }
     exit 0
 }
 
 if ($Uninstall) {
     $uninstallService = Get-SunshineServiceInfo
     $uninstallExe = if ($uninstallService) { Get-ServiceExecutablePath $uninstallService.PathName } else { '' }
-    $localMigrated = Test-MigratedHostService $uninstallExe $localPrototypeDir
+    $localMigrated = $LegacyFixture -and (Test-MigratedHostService $uninstallExe $localPrototypeDir)
     if ($uninstallService -and ($localMigrated -or (Test-LocalPrototype $uninstallExe))) {
         Assert-RegularPath $localPrototypeDir
         if (Test-Path -LiteralPath (Join-Path $localPrototypeDir 'host-migration-journal.json') -PathType Leaf) {
@@ -1891,6 +1972,82 @@ if ($Uninstall) {
     exit 0
 }
 
+if (!$LegacyFixture) {
+    Assert-RegularPath $app
+    Assert-RegularPath $productRoot
+    Assert-RegularPath (Join-Path $productRoot 'config')
+    $profileFile = Join-Path $app 'managed.json'
+    Assert-RegularPath $profileFile
+    $profile = if (Test-Path -LiteralPath $profileFile) { Get-TabletText $profileFile | ConvertFrom-Json }
+    $legacy = Get-SunshineServiceInfo
+    $ownedLegacy = Test-OwnedLegacyService $legacy $profile
+    $product = Get-ProductService
+    $knownProduct = $product -and (Get-ServiceExecutablePath $product.PathName) -eq $productServiceExe
+    $ownedPrograms = @()
+    if ($knownProduct -or $ownedLegacy) {
+        $ownedPrograms = @((Join-Path $productRoot 'sunshine.exe'),(Join-Path $app 'CameraPreview.exe'))
+        if ($ownedLegacy) { $ownedPrograms += Join-Path $sunshine 'sunshine.exe' }
+    }
+    if ($isolatedBase) {
+        $standin = Read-StandinState
+        $plan = Select-ProductPorts $standin.listeners (Join-Path $productRoot 'sunshine.exe') (Join-Path $app 'CameraPreview.exe') $profile
+        $build = if ($standin.osBuild) { [int]$standin.osBuild } else { 26100 }
+        $platform = Get-PlatformSupport 'x64' $build ([bool]$AllowExperimentalWin10)
+        $report = [pscustomobject]@{ Ports=$plan; Support=$platform.Level; Problems=@(); Isolation='dedicated' }
+        if ($legacy -and !$ownedLegacy) { $report.Isolation = 'coexist' }
+        if ($platform.Level -eq 'blocked') { $report.Problems += $platform.Message }
+        if (!$plan) { $report.Problems += '产品专属端口不可用。' }
+    } else { $report = Get-InstallPreflight $legacy $ownedLegacy $ownedPrograms $false @() $profile ([bool]$AllowExperimentalWin10) }
+    if ($product -and !$knownProduct) { $report.Problems += '产品服务名称已被其他程序占用。' }
+    Write-Output ($report | ConvertTo-Json -Depth 5)
+    if ($ShowPreflightWindow) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $buttons = if ($PreflightOnly -or $report.Problems.Count) { 'OK' } else { 'OKCancel' }
+        $icon = if ($report.Problems.Count) { 'Warning' } else { 'Information' }
+        $answer = [Windows.Forms.MessageBox]::Show((Format-InstallPreflight $report), '屏幕扩展安装前体检', $buttons, $icon)
+        if ($answer -eq 'Cancel') { exit 1223 }
+        if ($report.Problems.Count) { if ($PreflightOnly) { exit 1 } else { exit 3 } }
+    }
+    if ($PreflightOnly) { if ($report.Problems.Count) { exit 1 } else { exit 0 } }
+    if ($report.Problems.Count) { throw ($report.Problems -join [Environment]::NewLine) }
+    if ($PrepareSecondDisplay -or $MigrateIndependentSunshine) { throw '独立安装支持与其他 Sunshine 共存，请使用普通安装入口。' }
+    if ($ReleaseUpdate -and !$knownProduct -and !$ownedLegacy) { throw '找不到可原地更新的受管安装。' }
+    $resumeProduct = $knownProduct -and $product.State -eq 'Running'
+    if ($knownProduct -or $ownedLegacy) {
+        Assert-ReleaseUpdateIdle $app -Force
+        if ($resumeProduct) { Set-ProductServiceState Stop }
+        try { Update-ExistingPanel $app (Join-Path $PSScriptRoot 'app') -RegisterUninstall -MigrateDesktopShortcut }
+        catch {
+            if ($resumeProduct) { Set-ProductServiceState Start }
+            throw
+        }
+    } else {
+        if (!$isolatedBase) { Initialize-ProductDisplay }
+        [void]@(Get-CapturePayload (Join-Path $PSScriptRoot 'app'))
+        $null = New-Item -ItemType Directory -Path $app,$logs -Force
+        Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app') -Force | Copy-Item -Destination $app -Recurse -Force
+        if ($InstallerSource -and (Test-Path -LiteralPath $InstallerSource)) {
+            Copy-Item -LiteralPath $InstallerSource -Destination (Join-Path $app 'TabletDisplay-Setup.exe') -Force
+        }
+    }
+    $report.Ports | Add-Member Isolation $report.Isolation -Force
+    try {
+        Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) $(if ($knownProduct -or $ownedLegacy) { $profile })
+    } catch {
+        if ($resumeProduct -and (Get-ProductService).State -ne 'Running') { Set-ProductServiceState Start }
+        throw
+    }
+    if (!$isolatedBase -and !$knownProduct) { Install-SecondDisplayTasks }
+    New-DesktopShortcut $app $desktop
+    Set-AppUninstallRegistration $app
+    if ($ReleaseUpdate) { exit 11 }
+    if ($report.Support -eq 'full') {
+        $cableResult = Invoke-CableInstall $app
+        if ($cableResult) { exit $cableResult }
+    }
+    exit 0
+}
+
 $service = Get-SunshineServiceInfo
 $rawServiceExe = if ($service) { Get-ServiceExecutablePath $service.PathName } else { '' }
 $serviceExe = if ([string]::IsNullOrWhiteSpace($rawServiceExe)) { '' } else { [IO.Path]::GetFullPath($rawServiceExe) }
@@ -1899,37 +2056,6 @@ $managedMigrated = $service -and (Test-MigratedHostService $serviceExe $app)
 $localMigrated = $service -and (Test-MigratedHostService $serviceExe $localPrototypeDir)
 $existing = $service -and ($serviceExe -ne $managedServiceExe) -and !$managedMigrated
 $localUpgrade = $existing -and ($localMigrated -or (Test-LocalPrototype $serviceExe))
-if (!$isolatedBase) {
-    $ownedPrograms = @()
-    if ($service -and !$existing) {
-        $ownedPrograms += Join-Path $sunshine 'sunshine.exe'
-        $ownedPrograms += Join-Path $app 'live-audio-host\sunshine.exe'
-        $ownedPrograms += Join-Path $app 'audio-capture-host\sunshine.exe'
-    }
-    if ($service -and (!$existing -or $localUpgrade) -and
-        ((Test-Path -LiteralPath (Join-Path $app 'managed.json')) -or $localUpgrade)) {
-        $panelRoot = if ($localUpgrade) { $localPrototypeDir } else { $app }
-        $ownedPrograms += Join-Path $panelRoot 'CameraPreview.exe'
-        $ownedPrograms += Join-Path $panelRoot 'audio-capture-host\sunshine.exe'
-    }
-    $primaryPrograms = if ($localUpgrade) {
-        @((Join-Path (Split-Path (Split-Path $localPrototypeService)) 'sunshine.exe'),
-          (Join-Path $localPrototypeDir 'live-audio-host\sunshine.exe'))
-    } else { @() }
-    $report = Get-InstallPreflight $service (!$existing -or $localUpgrade) $ownedPrograms $localUpgrade $primaryPrograms
-    Write-Output ($report | ConvertTo-Json -Depth 4)
-    $summary = Format-InstallPreflight $report
-    if ($ShowPreflightWindow) {
-        Add-Type -AssemblyName System.Windows.Forms
-        $buttons = if ($PreflightOnly -or $report.Problems.Count) { 'OK' } else { 'OKCancel' }
-        $icon = if ($report.Problems.Count) { 'Warning' } else { 'Information' }
-        $answer = [Windows.Forms.MessageBox]::Show($summary, '屏幕扩展安装前体检', $buttons, $icon)
-        if ($answer -eq 'Cancel') { exit 1223 }
-        if ($report.Problems.Count) { if ($PreflightOnly) { exit 1 } else { exit 3 } }
-    }
-    if ($PreflightOnly) { if ($report.Problems.Count) { exit 1 } else { exit 0 } }
-    if ($report.Problems.Count) { throw $summary }
-}
 if ($MigrateIndependentSunshine -and !$localUpgrade) {
     throw 'Refusing independent Sunshine migration（仅允许对已验证的独立 Sunshine + Parsec 宿主执行分阶段可逆迁移，拒绝覆盖无关安装）。'
 }
@@ -2009,159 +2135,4 @@ exit 0
     exit 10
 }
 
-# 全新安装路径
-[void]@(Get-CapturePayload (Join-Path $PSScriptRoot 'app'))
-if (!$isolatedBase) {
-    Add-Type -Path (Join-Path $PSScriptRoot 'app\MonitorProbe.cs')
-    Add-Type -Path (Join-Path $PSScriptRoot 'VirtualDisplayDevice.cs')
-}
-Write-Host '正在安装虚拟显示驱动…'
-if (!(Test-Path -LiteralPath $driverConfig)) {
-    $null = New-Item -ItemType Directory -Path (Split-Path $driverConfig) -Force
-    if (Test-Path -LiteralPath (Join-Path $driver 'vdd_settings.xml')) {
-        Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
-    }
-}
-if (!$isolatedBase) {
-    $device = Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-        $ids = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
-        $ids.Data -contains 'Root\MttVDD'
-    } | Select-Object -First 1
-    if (!$device -and [VirtualDisplayDevice]::Install((Join-Path $driver 'MttVDD.inf'))) {
-        throw 'Restart required（驱动要求重启。重启后再次运行安装包即可继续）。'
-    }
-
-    Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
-    if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
-        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.','MTTVirtualDisplayPipe',[IO.Pipes.PipeDirection]::Out)
-        try {
-            $pipe.Connect(8000)
-            $command = [Text.Encoding]::Unicode.GetBytes('SETDISPLAYCOUNT 2' + [char]0)
-            $pipe.Write($command,0,$command.Length)
-            $pipe.Flush()
-        } finally { $pipe.Dispose() }
-        for ($attempt=0; $attempt -lt 20 -and [TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2; $attempt++) {
-            Start-Sleep -Milliseconds 350
-        }
-        if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
-            throw 'Second virtual target missing（虚拟显示驱动未提供第二块屏）'
-        }
-    }
-
-    $display = $null
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
-        $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
-        if ($display) { break }
-        if ($attempt -eq 2) { $null = Invoke-Installer "$env:SystemRoot\System32\DisplaySwitch.exe" '/extend' }
-        Start-Sleep -Milliseconds 500
-    }
-    if (!$display) { throw 'Virtual display unavailable（Windows 未识别到虚拟扩展屏）。' }
-} else {
-    $display = 'MTTVDD_Isolated'
-}
-
-Write-Host '正在安装和配置串流组件…'
-if (!$service) {
-    $msi = Join-Path $PSScriptRoot 'Sunshine-Windows-AMD64-installer.msi'
-    $msiLog = Join-Path $logs 'sunshine-install.log'
-    $arguments = '/i "{0}" /qn /norestart INSTALL_ROOT="{1}" /L*v "{2}"' -f $msi,$sunshine,$msiLog
-    $exitCode = Invoke-Installer "$env:SystemRoot\System32\msiexec.exe" $arguments @(0,3010)
-    if ($exitCode -eq 3010) { throw 'Restart required（串流组件要求重启。重启后重新运行安装包）。' }
-}
-$sunshineExe = Join-Path $sunshine 'sunshine.exe'
-if (!$isolatedBase -and !(Test-Path -LiteralPath $sunshineExe)) { throw 'Sunshine not found（未找到安装后的串流组件）。' }
-Enable-SecondDisplayPorts $sunshineExe
-$null = New-Item -ItemType Directory -Path $config -Force
-$configFile = Join-Path $config 'sunshine.conf'
-$settings = @('locale = zh','origin_web_ui_allowed = pc','upnp = disabled','system_tray = disabled','gamepad_driver = none')
-$originalConfig = $null
-if (Test-Path -LiteralPath $configFile) {
-    $originalConfig = Read-TabletText $configFile
-    $settings = @($originalConfig.Text.TrimEnd([char[]]@(13,10)) -split "\r?\n" | Where-Object {
-        $_ -notmatch '^\s*(locale|origin_web_ui_allowed|upnp|system_tray|gamepad_driver|output_name)\s*='
-    }) + $settings
-}
-Stop-TargetService
-Write-TabletConfig $configFile $settings $originalConfig
-Write-TabletText (Join-Path $config 'apps.json') '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}'
-
-$pairingSecret = Join-Path $app 'pairing-secret'
-if (!(Test-Path -LiteralPath $pairingSecret -PathType Leaf)) {
-    $password = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
-    $null = Invoke-Installer $sunshineExe "--creds tabletdisplay $password"
-    $bytes = [Text.Encoding]::UTF8.GetBytes($password)
-    $encrypted = [Security.Cryptography.ProtectedData]::Protect($bytes,$null,'CurrentUser')
-    Write-TabletText $pairingSecret ([Convert]::ToBase64String($encrypted))
-}
-
-$log = Join-Path $config 'sunshine.log'
-if (Test-Path -LiteralPath $log) {
-    Move-Item -LiteralPath $log -Destination (Join-Path $logs 'sunshine-before-setup.log') -Force
-}
-Start-TargetService
-$displayId = $null
-if (!$isolatedBase) {
-    try {
-        for ($attempt = 0; $attempt -lt 35; $attempt++) {
-            $displayId = Find-DisplayId $log $display
-            if ($displayId) { break }
-            Start-Sleep -Seconds 1
-        }
-    } finally { Stop-TargetService }
-    if (!$displayId) { throw 'Capture display not found（串流组件未识别到目标虚拟屏）。' }
-} else {
-    $displayId = '{11111111-2222-3333-4444-555555555555}'
-}
-[IO.File]::AppendAllText($configFile, "output_name = $displayId" + [Environment]::NewLine, $script:TabletUtf8)
-
-$firewall = @(
-    @{ Name = 'TabletDisplay-Sunshine-TCP'; Program = $sunshineExe; Protocol = 'TCP'; Port = '47984','47989','48010' },
-    @{ Name = 'TabletDisplay-Sunshine-UDP'; Program = $sunshineExe; Protocol = 'UDP'; Port = '47998','47999','48000','48002','48010' },
-    @{ Name = 'TabletDisplay-LiveCapture-TCP'; Program = (Join-Path $app 'live-audio-host\sunshine.exe'); Protocol = 'TCP'; Port = '49984','49989','50010' },
-    @{ Name = 'TabletDisplay-LiveCapture-UDP'; Program = (Join-Path $app 'live-audio-host\sunshine.exe'); Protocol = 'UDP'; Port = '49998','49999','50000','50002','50010' },
-    @{ Name = 'TabletDisplay-Companion'; Program = (Join-Path $app 'CameraPreview.exe'); Protocol = 'TCP'; Port = '47996' }
-)
-foreach ($rule in $firewall) {
-    Set-InboundFirewallRule -Name $rule.Name -Program $rule.Program -Protocol $rule.Protocol -Ports $rule.Port
-}
-Remove-BroadSunshineFirewallRules $sunshineExe
-
-Write-Host '正在安装控制面板…'
-$appSourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'app')).TrimEnd('\') + '\'
-Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'app') -Recurse -File | ForEach-Object {
-    $rel = $_.FullName.Substring($appSourceRoot.Length)
-    $dst = Join-Path $app $rel
-    $dstDir = Split-Path -Parent $dst
-    if (!(Test-Path -LiteralPath $dstDir -PathType Container)) {
-        $null = New-Item -ItemType Directory -Path $dstDir -Force
-    }
-    Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
-    Clear-CopiedReadOnly $dst
-}
-if (!$isolatedBase) {
-    $primaryTarget = [TabletDisplay.DisplayPaths]::VirtualTarget($display, $true)
-} else {
-    $primaryTarget = 'IsolatedPrimaryTarget'
-}
-@{ sunshineConfig = $configFile; sunshineCertificate = (Join-Path $config 'credentials\cacert.pem'); primaryDisplayId = $displayId
-    primaryTarget = $primaryTarget } |
-    ConvertTo-Json -Compress | Write-TabletText (Join-Path $app 'managed.json')
-
-New-DesktopShortcut $app $desktop
-
-if ($InstallerSource -and (Test-Path -LiteralPath $InstallerSource -PathType Leaf)) {
-    $installedSetup = Join-Path $app 'TabletDisplay-Setup.exe'
-    Copy-Item -LiteralPath $InstallerSource -Destination $installedSetup -Force
-    Clear-CopiedReadOnly $installedSetup
-}
-
-Set-AppUninstallRegistration $app
-
-Invoke-StagedHostMigration -Target $app -OriginalRoot $sunshine -ProfileFile (Join-Path $app 'managed.json') -Branch 'managed'
-if (!$isolatedBase) {
-    $null = Invoke-Installer "$env:SystemRoot\System32\sc.exe" 'config SunshineService start= delayed-auto'
-}
-
-$cableResult = Invoke-CableInstall $app
-if ($cableResult) { exit $cableResult }
-exit 0
+throw '该旧版入口仅用于兼容测试。'

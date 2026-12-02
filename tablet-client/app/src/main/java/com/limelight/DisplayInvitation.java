@@ -127,7 +127,7 @@ final class DisplayInvitation {
                 Challenge pending = challenges.get(message[2]);
                 if (pending == null || !packet.getAddress().equals(pending.host) || packet.getPort() != pending.port ||
                         SystemClock.elapsedRealtime() - pending.created > DISCOVERY_TTL_MS) continue;
-                if (!"47989".equals(message[5]) && !"49989".equals(message[5])) continue;
+                if (!message[5].matches("47989|48989|49089|49989|50989|51089|52989|53089")) continue;
                 if (message.length == 10 &&
                         (!message[6].equals(pending.proof) || !verifyInvitation(message))) {
                     LimeLog.warning("Display invitation: signature or challenge rejected");

@@ -131,9 +131,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private void startCameraControl() {
         if (cameraReturn != null || !connected || !"Desktop".equalsIgnoreCase(appName)
                 || getIntent().getByteArrayExtra(EXTRA_SERVER_CERT) == null) return;
-        int slot = getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT) == 49989 ? 2 : 1;
+        int streamPort = getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        int slot = CameraReturn.isSecondaryStream(streamPort) ? 2 : 1;
         final int generation = ++cameraGeneration;
-        cameraReturn = new CameraReturn(this, getIntent().getStringExtra(EXTRA_HOST), slot, prefConfig,
+        cameraReturn = new CameraReturn(this, getIntent().getStringExtra(EXTRA_HOST), streamPort, slot, prefConfig,
                 command -> runOnUiThread(() -> {
                     if (generation != cameraGeneration) return;
                     if (command == 7) {

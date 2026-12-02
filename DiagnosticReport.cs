@@ -23,7 +23,7 @@ internal static class DiagnosticReport
     [DllImport("kernel32.dll")] private static extern uint GetConsoleCP();
     [DllImport("kernel32.dll")] private static extern uint GetConsoleOutputCP();
 
-    internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable)
+    internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
@@ -36,6 +36,10 @@ internal static class DiagnosticReport
             build = ReadBuild(root),
             osBuild = WindowsEnvironment.Build(),
             nativeArchitecture = WindowsEnvironment.NativeArchitecture(),
+            supportLevel = WindowsEnvironment.SupportLevel(WindowsEnvironment.NativeArchitecture(), WindowsEnvironment.Build(),
+                isolation == "dedicated" || isolation == "coexist"),
+            hostIsolation = isolation == "dedicated" || isolation == "coexist" ? isolation : "legacy",
+            streamingPorts = new { primaryPort, secondaryPort },
             region = locale.ToString(),
             windowsUiCulture = CultureInfo.InstalledUICulture.Name,
             userCulture = CultureInfo.CurrentCulture.Name,
@@ -43,11 +47,13 @@ internal static class DiagnosticReport
             gpuAdapters = Safe(ReadGpuAdapters, new object[0]),
             display = Safe(ReadDisplays, null),
             sunshineServices = Safe(ReadServices, new object[0]),
-            ports = Safe(ReadPorts, new object[0]),
+            ports = Safe(() => ReadPorts(primaryPort, secondaryPort), new object[0]),
             audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable },
             textEncoding = "UTF-8",
             logs = new[] {
                 ReadLog("primary-sunshine", primaryLog),
+                ReadLog("product-service", string.IsNullOrWhiteSpace(primaryLog) ? null :
+                    Path.Combine(Path.GetDirectoryName(primaryLog) ?? "", "service.log")),
                 ReadLog("sunshine-msi", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                     "TabletDisplay", "sunshine-install.log")),
                 ReadLog("secondary-sunshine", Path.Combine(secondaryDirectory, "sunshine.log")),
@@ -101,18 +107,37 @@ internal static class DiagnosticReport
         {
             mttAvailable = DisplayPaths.AvailableMttCount(),
             otherVirtualAvailable = DisplayPaths.AvailableVirtualCount(false),
-            paths = layout.Sources.Select((source, index) => new {
+            paths = layout.Sources.Select((source, index) => {
+                string model = DisplayPaths.AdapterPciModel(source.AdapterLuid);
+                return new {
                 path = "DISPLAY-" + (index + 1),
+                adapterLuid = source.AdapterLuid.ToString("X16", CultureInfo.InvariantCulture),
+                adapterPciModel = model,
+                adapterName = AdapterVendor(model),
                 source.Width, source.Height, source.X, source.Y, source.Primary,
                 virtualDisplay = DisplayPaths.VirtualTarget(source.Name, true) != null ||
                     DisplayPaths.VirtualTarget(source.Name, false) != null
+                };
             }).ToArray()
         };
     }
 
+    private static string AdapterVendor(string model)
+    {
+        if (model == null) return "未知适配器";
+        switch (model.Split(':')[0])
+        {
+            case "10DE": return "NVIDIA";
+            case "1002": return "AMD";
+            case "8086": return "Intel";
+            case "1414": return "Microsoft";
+            default: return "其他适配器";
+        }
+    }
+
     private static object[] ReadServices()
     {
-        using (var query = new ManagementObjectSearcher("SELECT Name, State FROM Win32_Service WHERE Name='SunshineService' OR Name='SunshineSvc'"))
+        using (var query = new ManagementObjectSearcher("SELECT Name, State FROM Win32_Service WHERE Name='SunshineService' OR Name='SunshineSvc' OR Name='TabletDisplayHostService'"))
         using (var rows = query.Get())
         {
             return rows.Cast<ManagementObject>().Select(row => {
@@ -120,8 +145,8 @@ internal static class DiagnosticReport
                 {
                     string state = Convert.ToString(row["State"]);
                     return (object)new {
-                        name = string.Equals("SunshineSvc", Convert.ToString(row["Name"]), StringComparison.OrdinalIgnoreCase)
-                            ? "SunshineSvc" : "SunshineService",
+                        name = new[] { "TabletDisplayHostService", "SunshineSvc", "SunshineService" }
+                            .FirstOrDefault(candidate => string.Equals(candidate, Convert.ToString(row["Name"]), StringComparison.OrdinalIgnoreCase)) ?? "Unknown",
                         state = new[] { "Stopped", "Start Pending", "Stop Pending", "Running", "Continue Pending", "Pause Pending", "Paused" }
                             .Contains(state) ? state : "Unknown"
                     };
@@ -130,12 +155,15 @@ internal static class DiagnosticReport
         }
     }
 
-    private static object[] ReadPorts()
+    private static object[] ReadPorts(int primaryPort, int secondaryPort)
     {
         var network = IPGlobalProperties.GetIPGlobalProperties();
         var tcp = new HashSet<int>(network.GetActiveTcpListeners().Select(item => item.Port));
         var udp = new HashSet<int>(network.GetActiveUdpListeners().Select(item => item.Port));
-        return Ports.Select(port => (object)new { port, tcp = tcp.Contains(port), udp = udp.Contains(port) }).ToArray();
+        var observed = Ports.Concat(new[] { primaryPort, secondaryPort }
+            .Where(port => port > 5 && port < 65514).SelectMany(port =>
+                new[] { -5, 0, 1, 9, 10, 11, 13, 21 }.Select(offset => port + offset))).Distinct();
+        return observed.Select(port => (object)new { port, tcp = tcp.Contains(port), udp = udp.Contains(port) }).ToArray();
     }
 
     // Log messages may contain arbitrary secrets. Export only fixed event codes matched
@@ -199,8 +227,23 @@ internal static class DiagnosticReport
         return new { source, encoding, events = events.ToArray() };
     }
 
-    private static string EventCode(string line)
+    internal static string EventCode(string line)
     {
+        if (line.Contains("topology recovery: host online")) return "拓扑重建后宿主在线";
+        if (line.Contains("topology recovery: host pending")) return "拓扑重建后等待宿主";
+        if (line.Contains("topology recovery: failed")) return "拓扑恢复失败";
+        var encoder = Regex.Match(line, @"\b(nvenc|amf|amdvce|quicksync|qsv|x264|software)\b", RegexOptions.IgnoreCase);
+        if (encoder.Success && (line.IndexOf("encoder", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            line.IndexOf("encoding", StringComparison.OrdinalIgnoreCase) >= 0))
+        {
+            string name = encoder.Value.ToLowerInvariant();
+            string label = name == "nvenc" ? "NVENC" : name == "amf" || name == "amdvce" ? "AMF" :
+                name == "quicksync" || name == "qsv" ? "QuickSync" : "x264 / 软件编码";
+            if (Regex.IsMatch(line, @"\b(failed|failure|unsupported|not available|fallback)\b", RegexOptions.IgnoreCase))
+                return "编码器失败或回退：" + label;
+            if (Regex.IsMatch(line, @"\b(found|using|selected|creating|initialized)\b", RegexOptions.IgnoreCase))
+                return "探测到编码器：" + label;
+        }
         if (line.IndexOf("readiness timed out", StringComparison.OrdinalIgnoreCase) >= 0) return "流或声音就绪超时";
         if (line.IndexOf("old stream released", StringComparison.OrdinalIgnoreCase) >= 0) return "旧串流已释放";
         if (line.IndexOf("stream and audio ready", StringComparison.OrdinalIgnoreCase) >= 0) return "串流与声音已就绪";
