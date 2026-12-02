@@ -1,5 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
+    [switch]$PreflightOnly,
+    [switch]$ShowPreflightWindow,
     [switch]$PrepareSecondDisplay,
     [switch]$Uninstall,
     [switch]$ReleaseUpdate,
@@ -14,6 +16,10 @@ param(
     [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
+$textModule = Join-Path $PSScriptRoot 'TextFiles.ps1'
+if (!(Test-Path -LiteralPath $textModule -PathType Leaf)) { $textModule = Join-Path (Split-Path $PSScriptRoot) 'TextFiles.ps1' }
+. $textModule
+. (Join-Path $PSScriptRoot 'Preflight.ps1')
 Add-Type -AssemblyName System.Security
 
 function Assert-ExecutionContext([string]$Root) {
@@ -34,13 +40,17 @@ function Assert-ExecutionContext([string]$Root) {
     return $null
 }
 
-if (($PrepareSecondDisplay -and $Uninstall) -or
+if (($PreflightOnly -and ($IsolatedRoot -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost -or
+        $InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256)) -or
+    ($PrepareSecondDisplay -and $Uninstall) -or
     ($ReleaseUpdate -and ($PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
         $RollbackIndependentSunshine -or $RollbackManagedHost -or $InstallVirtualCameraAddon -or
         $UninstallVirtualCameraAddon -or !$InstallerSource))) {
     throw 'Conflicting installer options（安装参数冲突）。'
 }
-$isolatedBase = Assert-ExecutionContext $IsolatedRoot
+$isolatedBase = if ($IsolatedRoot -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost) {
+    Assert-ExecutionContext $IsolatedRoot
+}
 $app = if ($isolatedBase) { Join-Path $isolatedBase 'ProgramFiles\TabletDisplay' } else { Join-Path $env:ProgramFiles 'TabletDisplay' }
 $sunshine = if ($isolatedBase) { Join-Path $isolatedBase 'ProgramFiles\TabletDisplaySunshine' } else { Join-Path $env:ProgramFiles 'TabletDisplaySunshine' }
 $config = Join-Path $sunshine 'config'
@@ -58,14 +68,14 @@ if (Test-Path -LiteralPath $cameraModule -PathType Leaf) { . $cameraModule }
 
 function Read-StandinState {
     if ($standinStatePath -and (Test-Path -LiteralPath $standinStatePath -PathType Leaf)) {
-        return Get-Content -LiteralPath $standinStatePath -Raw | ConvertFrom-Json
+        return Get-TabletText $standinStatePath | ConvertFrom-Json
     }
     return $null
 }
 
 function Write-StandinState($State) {
     if ($standinStatePath -and $null -ne $State) {
-        $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $standinStatePath -Encoding UTF8
+        $State | ConvertTo-Json -Depth 8 | Write-TabletText $standinStatePath
     }
 }
 
@@ -568,7 +578,7 @@ function Get-DesktopShortcutTarget([string]$Path) {
         return [TabletDisplay.UnicodeShellLink]::Read($Path).TargetPath
     } catch {
         if ($isolatedBase) {
-            try { return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8).Trim() } catch {}
+            try { return (Get-TabletText $Path).Trim() } catch {}
         }
     }
 }
@@ -594,7 +604,7 @@ function New-DesktopShortcut([string]$Target, [string]$DesktopPath) {
     $temporaryLink = Join-Path $DesktopPath ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
     try {
         if ($isolatedBase) {
-            Set-Content -LiteralPath $temporaryLink -Value $panelTarget -Encoding UTF8
+            Write-TabletText $temporaryLink $panelTarget
         } else {
             Initialize-UnicodeShellLink
             [TabletDisplay.UnicodeShellLink]::Write($temporaryLink, $panelTarget, '--launch', $Target, $panelTarget)
@@ -674,6 +684,8 @@ function Invoke-AppUninstall {
             'DisplayPaths.cs',
             'Start-SecondDisplay.ps1',
             'launch.ps1',
+            'TextFiles.ps1',
+            'build-info.txt',
             'launch.cmd',
             'MonitorProbe.cs',
             'ScreenArrangement.cs',
@@ -717,6 +729,8 @@ function Invoke-Installer([string]$File, [string]$Arguments, [int[]]$Allowed = @
         }
         return 0
     }
+    # MSI/sc/driver tools can emit localized OEM text. Use their exit codes and
+    # the MSI's own log, without decoding native output as PowerShell text.
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -WindowStyle Hidden -Wait -PassThru
     if ($process.ExitCode -notin $Allowed) {
         throw "Installer failed（安装命令失败） $([IO.Path]::GetFileName($File))，退出码 $($process.ExitCode)。"
@@ -726,7 +740,7 @@ function Invoke-Installer([string]$File, [string]$Arguments, [int[]]$Allowed = @
 
 function Find-DisplayId([string]$Log, [string]$Display) {
     if (!(Test-Path -LiteralPath $Log)) { return }
-    $contents = Get-Content -LiteralPath $Log -Raw
+    $contents = Get-TabletText $Log
     if (!$contents) { return }
     $name = [regex]::Escape((ConvertTo-Json -InputObject $Display -Compress))
     $matches = [regex]::Matches($contents, '"device_id"\s*:\s*"(?<id>\{[0-9a-fA-F-]{36}\})"\s*,\s*"display_name"\s*:\s*' + $name)
@@ -736,7 +750,7 @@ function Find-DisplayId([string]$Log, [string]$Display) {
 function Get-SunshineHttpPort([string]$ConfigPath) {
     if (![string]::IsNullOrWhiteSpace($ConfigPath) -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         try {
-            $lines = @([IO.File]::ReadAllLines($ConfigPath, [Text.Encoding]::UTF8))
+            $lines = @((Get-TabletText $ConfigPath) -split "\r?\n")
             for ($i = 0; $i -lt $lines.Length; $i++) {
                 $line = if ($i -eq 0) { $lines[$i].TrimStart([char]0xFEFF) } else { $lines[$i] }
                 if ($line -match '^\s*port\s*=\s*(\d+)\s*$') {
@@ -944,7 +958,7 @@ function Get-HostMigrationJournal([string]$Target) {
     $journalPath = Join-Path $Target 'host-migration-journal.json'
     Assert-RegularPath $journalPath
     if (!(Test-Path -LiteralPath $journalPath -PathType Leaf)) { return $null }
-    return (Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+    return (Get-TabletText $journalPath | ConvertFrom-Json)
 }
 
 function Write-HostMigrationJournal([string]$Target, $JournalObj) {
@@ -1034,7 +1048,7 @@ function Test-StagedLiveHostFunctional([int]$HttpPort, [string]$CertPath, [strin
         $secretPath = Join-Path $Target 'pairing-secret'
         if (Test-Path -LiteralPath $secretPath -PathType Leaf) {
             try {
-                $enc = [Convert]::FromBase64String((Get-Content -LiteralPath $secretPath -Raw).Trim())
+                $enc = [Convert]::FromBase64String((Get-TabletText $secretPath).Trim())
                 $plain = [Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
                 $pw = [Text.Encoding]::UTF8.GetString($plain)
                 $authHeader = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("tabletdisplay:$pw"))
@@ -1203,7 +1217,7 @@ function New-StagedSunshineConfig([string]$OriginalRoot, [string]$StagedRoot) {
     $options = @{}
     $preservedLines = New-Object 'System.Collections.Generic.List[string]'
     if (Test-Path -LiteralPath $origConfigFile -PathType Leaf) {
-        $origLines = @([IO.File]::ReadAllLines($origConfigFile, [Text.Encoding]::UTF8))
+        $origLines = @((Get-TabletText $origConfigFile) -split "\r?\n")
         for ($i = 0; $i -lt $origLines.Length; $i++) {
             $line = if ($i -eq 0) { $origLines[$i].TrimStart([char]0xFEFF) } else { $origLines[$i] }
             if ($line -match '^\s*(cert|pkey|file_state|credentials_file|file_apps|log_path|live_audio_source_switch|port)\s*=\s*(.+?)\s*$') {
@@ -1320,7 +1334,7 @@ function Invoke-StagedHostMigration([string]$Target, [string]$OriginalRoot, [str
             [string]$existingJournal.originalProfileContent
         } else { $null }
     } elseif (Test-Path -LiteralPath $ProfileFile -PathType Leaf) {
-        [IO.File]::ReadAllText($ProfileFile, [Text.Encoding]::UTF8)
+        (Get-TabletText $ProfileFile)
     } else { $null }
     $shouldBeRunning = $origWasRunning -or ($currentService.State -eq 'Running') -or ($Branch -eq 'managed')
     $migratedAtUtc = if ($hasExistingJournal -and $existingJournal.migratedAtUtc) { [string]$existingJournal.migratedAtUtc } else { [DateTime]::UtcNow.ToString('o') }
@@ -1394,11 +1408,11 @@ function Invoke-StagedHostMigration([string]$Target, [string]$OriginalRoot, [str
         Assert-UpgradeStep 'MigrationAfterServiceRetarget'
 
         if (Test-Path -LiteralPath $ProfileFile -PathType Leaf) {
-            $profileObj = Get-Content -LiteralPath $ProfileFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $profileObj = Get-TabletText $ProfileFile | ConvertFrom-Json
             $profileObj | Add-Member -NotePropertyName sunshineConfig -NotePropertyValue $stagedCfg.ConfigPath -Force
             $profileObj | Add-Member -NotePropertyName sunshineLog -NotePropertyValue $stagedCfg.LogPath -Force
             $profileObj | Add-Member -NotePropertyName liveAudioMigrated -NotePropertyValue $true -Force
-            $profileObj | ConvertTo-Json -Compress | Set-Content -LiteralPath $ProfileFile -Encoding UTF8
+            $profileObj | ConvertTo-Json -Compress | Write-TabletText $ProfileFile
             $profileUpdated = $true
         }
         $journalObj.phase = 'profile-updated'
@@ -1545,9 +1559,9 @@ function Assert-ReleaseUpdateIdle([string]$Target) {
     foreach ($name in 'managed.json','existing-sunshine.json') {
         $profilePath = Join-Path $Target $name
         if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
-            $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+            $profile = Get-TabletText $profilePath | ConvertFrom-Json
             if ($profile.sunshineConfig -and (Test-Path -LiteralPath $profile.sunshineConfig -PathType Leaf) -and
-                ((Get-Content -LiteralPath $profile.sunshineConfig -Raw) -match '(?m)^\s*port\s*=\s*(\d+)\s*(?:#.*)?$')) {
+                ((Get-TabletText $profile.sunshineConfig) -match '(?m)^\s*port\s*=\s*(\d+)\s*(?:#.*)?$')) {
                 $basePorts += [int]$Matches[1]
             }
         }
@@ -1575,7 +1589,8 @@ function Update-OwnedLegacyShortcut([string]$Target, [string]$DesktopPath) {
                 Assert-RegularPath $parent
             }
         }
-        if (![string]::Equals((Get-DesktopShortcutTarget $shortcutPath), $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+        $ownedTargets = @($legacyTarget, $panelTarget)
+        if ((Get-DesktopShortcutTarget $shortcutPath) -notin $ownedTargets) { return }
     } catch { return }
 
     $temporaryLink = Join-Path $DesktopPath ('TabletDisplay-' + [guid]::NewGuid().ToString('N') + '.lnk')
@@ -1583,16 +1598,19 @@ function Update-OwnedLegacyShortcut([string]$Target, [string]$DesktopPath) {
         $originalHash = (Get-FileHash -LiteralPath $shortcutPath).Hash
         [IO.File]::Copy($shortcutPath, $temporaryLink)
         try {
-            $currentTarget = [TabletDisplay.UnicodeShellLink]::Read($temporaryLink).TargetPath
+            $existingLink = [TabletDisplay.UnicodeShellLink]::Read($temporaryLink)
+            $currentTarget = $existingLink.TargetPath
+            if ($currentTarget -eq $panelTarget -and $existingLink.Arguments -eq '--launch' -and
+                $existingLink.WorkingDirectory -eq $Target -and $existingLink.IconLocation -eq "$panelTarget,0") { return }
         } catch {
             if (!$isolatedBase) { return }
-            $currentTarget = (Get-Content -LiteralPath $temporaryLink -Raw -Encoding UTF8).Trim()
-            if (![string]::Equals($currentTarget, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
-            Set-Content -LiteralPath $temporaryLink -Value $panelTarget -Encoding UTF8
+            $currentTarget = (Get-TabletText $temporaryLink).Trim()
+            if ($currentTarget -notin $ownedTargets) { return }
+            Write-TabletText $temporaryLink $panelTarget
             $currentTarget = $null
         }
         if ($null -ne $currentTarget) {
-            if (![string]::Equals($currentTarget, $legacyTarget, [StringComparison]::OrdinalIgnoreCase)) { return }
+            if ($currentTarget -notin $ownedTargets) { return }
             [TabletDisplay.UnicodeShellLink]::Write($temporaryLink, $panelTarget, '--launch', $Target, $panelTarget)
         }
         Assert-RegularPath $shortcutPath
@@ -1625,17 +1643,24 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
     if (Test-Path -LiteralPath (Join-Path $Source 'Install-VirtualCameraAddon.ps1') -PathType Leaf) {
         $files += 'CameraAddon.ps1','CameraDesktopRuntime.ps1','Install-VirtualCameraAddon.ps1'
     }
+    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt') | Where-Object {
+        Test-Path -LiteralPath (Join-Path $Source $_) -PathType Leaf
+    })
+    $files += $newPayloadFiles
     $sources = @{}
     foreach ($name in $files) {
         $destination = Join-Path $Target $name
         Assert-RegularPath $destination
-        if ((Test-Path -LiteralPath $destination) -or $name -in $required) {
+        if ($name -in $newPayloadFiles -and !(Test-Path -LiteralPath $destination)) {
+            $sources[$name] = Join-Path $Source $name
+        } elseif ((Test-Path -LiteralPath $destination) -or $name -in $required) {
             if (!(Test-Path -LiteralPath $destination -PathType Leaf)) {
                 throw "Existing panel file missing or invalid（待升级控制台文件缺失或无效）: $name [$Target]"
             }
         }
         $sources[$name] = Join-Path $Source $name
     }
+    $files = @($files | Where-Object { $sources.ContainsKey($_) })
     if ($RegisterUninstall -and $InstallerSource) {
         Assert-RegularPath (Join-Path $Target 'TabletDisplay-Setup.exe')
         $files += 'TabletDisplay-Setup.exe'
@@ -1866,10 +1891,6 @@ if ($Uninstall) {
     exit 0
 }
 
-if (!$isolatedBase -and ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or [Environment]::OSVersion.Version.Build -lt 22000)) {
-    throw 'Unsupported Windows version（测试安装包需要 Windows 11 x64）。'
-}
-
 $service = Get-SunshineServiceInfo
 $rawServiceExe = if ($service) { Get-ServiceExecutablePath $service.PathName } else { '' }
 $serviceExe = if ([string]::IsNullOrWhiteSpace($rawServiceExe)) { '' } else { [IO.Path]::GetFullPath($rawServiceExe) }
@@ -1878,6 +1899,37 @@ $managedMigrated = $service -and (Test-MigratedHostService $serviceExe $app)
 $localMigrated = $service -and (Test-MigratedHostService $serviceExe $localPrototypeDir)
 $existing = $service -and ($serviceExe -ne $managedServiceExe) -and !$managedMigrated
 $localUpgrade = $existing -and ($localMigrated -or (Test-LocalPrototype $serviceExe))
+if (!$isolatedBase) {
+    $ownedPrograms = @()
+    if ($service -and !$existing) {
+        $ownedPrograms += Join-Path $sunshine 'sunshine.exe'
+        $ownedPrograms += Join-Path $app 'live-audio-host\sunshine.exe'
+        $ownedPrograms += Join-Path $app 'audio-capture-host\sunshine.exe'
+    }
+    if ($service -and (!$existing -or $localUpgrade) -and
+        ((Test-Path -LiteralPath (Join-Path $app 'managed.json')) -or $localUpgrade)) {
+        $panelRoot = if ($localUpgrade) { $localPrototypeDir } else { $app }
+        $ownedPrograms += Join-Path $panelRoot 'CameraPreview.exe'
+        $ownedPrograms += Join-Path $panelRoot 'audio-capture-host\sunshine.exe'
+    }
+    $primaryPrograms = if ($localUpgrade) {
+        @((Join-Path (Split-Path (Split-Path $localPrototypeService)) 'sunshine.exe'),
+          (Join-Path $localPrototypeDir 'live-audio-host\sunshine.exe'))
+    } else { @() }
+    $report = Get-InstallPreflight $service (!$existing -or $localUpgrade) $ownedPrograms $localUpgrade $primaryPrograms
+    Write-Output ($report | ConvertTo-Json -Depth 4)
+    $summary = Format-InstallPreflight $report
+    if ($ShowPreflightWindow) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $buttons = if ($PreflightOnly -or $report.Problems.Count) { 'OK' } else { 'OKCancel' }
+        $icon = if ($report.Problems.Count) { 'Warning' } else { 'Information' }
+        $answer = [Windows.Forms.MessageBox]::Show($summary, '屏幕扩展安装前体检', $buttons, $icon)
+        if ($answer -eq 'Cancel') { exit 1223 }
+        if ($report.Problems.Count) { if ($PreflightOnly) { exit 1 } else { exit 3 } }
+    }
+    if ($PreflightOnly) { if ($report.Problems.Count) { exit 1 } else { exit 0 } }
+    if ($report.Problems.Count) { throw $summary }
+}
 if ($MigrateIndependentSunshine -and !$localUpgrade) {
     throw 'Refusing independent Sunshine migration（仅允许对已验证的独立 Sunshine + Parsec 宿主执行分阶段可逆迁移，拒绝覆盖无关安装）。'
 }
@@ -1887,9 +1939,6 @@ if ($PrepareSecondDisplay -and !$existing) {
 }
 if (!$PrepareSecondDisplay -and ($existing -or (!$service -and (Test-AnySunshineServicePresent)))) {
     throw 'Existing Sunshine found（检测到现有 Sunshine 服务。为避免覆盖无关安装，请勿直接安装；已验证宿主请使用分阶段迁移）。'
-}
-if (!$isolatedBase -and !$service -and (Get-Process sunshine -ErrorAction SilentlyContinue)) {
-    throw 'Existing Sunshine running（请先退出正在运行的 Sunshine，再重试）。'
 }
 
 if ($ReleaseUpdate -and !$localUpgrade -and (!$service -or $existing -or
@@ -1914,6 +1963,7 @@ if (!$PrepareSecondDisplay -and $service -and !$existing -and $hasManagedMarker 
     Invoke-StagedHostMigration -Target $app -OriginalRoot $sunshine -ProfileFile (Join-Path $app 'managed.json') -Branch 'managed'
     $cableResult = Invoke-CableInstall $app
     if ($cableResult) { exit $cableResult }
+exit 0
     exit 11
 }
 
@@ -1952,6 +2002,7 @@ if ($PrepareSecondDisplay) {
         }
         $cableResult = Invoke-CableInstall $localPrototypeDir
         if ($cableResult) { exit $cableResult }
+exit 0
         exit 11
     }
     Enable-SecondDisplayPorts $existingExe
@@ -2023,14 +2074,16 @@ Enable-SecondDisplayPorts $sunshineExe
 $null = New-Item -ItemType Directory -Path $config -Force
 $configFile = Join-Path $config 'sunshine.conf'
 $settings = @('locale = zh','origin_web_ui_allowed = pc','upnp = disabled','system_tray = disabled','gamepad_driver = none')
+$originalConfig = $null
 if (Test-Path -LiteralPath $configFile) {
-    $settings = @((Get-Content -LiteralPath $configFile) | Where-Object {
+    $originalConfig = Read-TabletText $configFile
+    $settings = @($originalConfig.Text.TrimEnd([char[]]@(13,10)) -split "\r?\n" | Where-Object {
         $_ -notmatch '^\s*(locale|origin_web_ui_allowed|upnp|system_tray|gamepad_driver|output_name)\s*='
     }) + $settings
 }
 Stop-TargetService
-Set-Content -LiteralPath $configFile -Value $settings -Encoding Ascii
-Set-Content -LiteralPath (Join-Path $config 'apps.json') -Encoding Ascii -Value '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}'
+Write-TabletConfig $configFile $settings $originalConfig
+Write-TabletText (Join-Path $config 'apps.json') '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}'
 
 $pairingSecret = Join-Path $app 'pairing-secret'
 if (!(Test-Path -LiteralPath $pairingSecret -PathType Leaf)) {
@@ -2038,7 +2091,7 @@ if (!(Test-Path -LiteralPath $pairingSecret -PathType Leaf)) {
     $null = Invoke-Installer $sunshineExe "--creds tabletdisplay $password"
     $bytes = [Text.Encoding]::UTF8.GetBytes($password)
     $encrypted = [Security.Cryptography.ProtectedData]::Protect($bytes,$null,'CurrentUser')
-    Set-Content -LiteralPath $pairingSecret -Encoding Ascii -Value ([Convert]::ToBase64String($encrypted))
+    Write-TabletText $pairingSecret ([Convert]::ToBase64String($encrypted))
 }
 
 $log = Join-Path $config 'sunshine.log'
@@ -2059,7 +2112,7 @@ if (!$isolatedBase) {
 } else {
     $displayId = '{11111111-2222-3333-4444-555555555555}'
 }
-Add-Content -LiteralPath $configFile -Value "output_name = $displayId" -Encoding Ascii
+[IO.File]::AppendAllText($configFile, "output_name = $displayId" + [Environment]::NewLine, $script:TabletUtf8)
 
 $firewall = @(
     @{ Name = 'TabletDisplay-Sunshine-TCP'; Program = $sunshineExe; Protocol = 'TCP'; Port = '47984','47989','48010' },
@@ -2092,7 +2145,7 @@ if (!$isolatedBase) {
 }
 @{ sunshineConfig = $configFile; sunshineCertificate = (Join-Path $config 'credentials\cacert.pem'); primaryDisplayId = $displayId
     primaryTarget = $primaryTarget } |
-    ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $app 'managed.json') -Encoding UTF8
+    ConvertTo-Json -Compress | Write-TabletText (Join-Path $app 'managed.json')
 
 New-DesktopShortcut $app $desktop
 
@@ -2111,3 +2164,4 @@ if (!$isolatedBase) {
 
 $cableResult = Invoke-CableInstall $app
 if ($cableResult) { exit $cableResult }
+exit 0

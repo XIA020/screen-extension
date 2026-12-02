@@ -60,7 +60,7 @@ function Write-CableRecord([string]$Path, $Record) {
     Assert-RegularPath $Path
     $staged = "$Path.new"
     Assert-RegularPath $staged
-    $Record | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $staged -Encoding UTF8
+    $Record | ConvertTo-Json -Depth 5 -Compress | Write-TabletText $staged
     if ([IO.File]::Exists($Path)) { [IO.File]::Replace($staged, $Path, [NullString]::Value) }
     else { [IO.File]::Move($staged, $Path) }
 }
@@ -229,7 +229,7 @@ function Install-Cable([string]$Target) {
     Add-Type -Path (Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs')
     $boot = Get-CableBoot
     if ($hasJournal) {
-        $transaction = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+        $transaction = Get-TabletText $journal | ConvertFrom-Json
         if ($transaction.user -ne $audioUser -or $transaction.target -ne $Target -or
             @($transaction.defaults).Count -ne 6 -or $transaction.phase -notin 'Installing','Restart','Rollback') {
             throw 'VB-CABLE recovery requires original account and target（请使用原桌面账户和安装目标恢复虚拟声卡）。'
@@ -343,7 +343,7 @@ function Uninstall-Cable([string]$Target) {
     $receipt = Join-Path $Target 'vb-cable-device.json'
     Assert-RegularPath $receipt
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) { return }
-    $owned = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+    $owned = Get-TabletText $receipt | ConvertFrom-Json
     $devices = @(Get-CableDevices)
     if (!$owned.deviceId -or !$owned.firstInstall -or $devices.Count -ne 1 -or
         $devices[0].InstanceId -ne $owned.deviceId -or (Get-CableFirstInstall $devices[0]) -ne $owned.firstInstall) {

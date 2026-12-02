@@ -150,7 +150,7 @@ function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256,
             sha256 = $Sha256.ToUpperInvariant()
             owner = 'XIA020/screen-extension'
             installedAtUtc = [DateTime]::UtcNow.ToString('o')
-        } | ConvertTo-Json | Set-Content -LiteralPath $stagedReceipt -Encoding ASCII
+        } | ConvertTo-Json | ForEach-Object { [IO.File]::WriteAllText($stagedReceipt, $_, [Text.UTF8Encoding]::new($false)) }
         [IO.Directory]::Move((Join-Path $stage 'virtual-camera'), $directory)
         $deployed = $true
         & $Register (Join-Path $Target $cameraComPath)

@@ -42,15 +42,15 @@ Confirm ($LASTEXITCODE -eq 0) 'node --check check-ui.js'
 & node $uiCheck (Join-Path $root 'ControlPanel.html')
 if ($LASTEXITCODE) { throw 'Offline UI checks failed.' }
 
-$files = 'AppVersion.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs',
+$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs',
     'ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs',
     'LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
-$refs = '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll',
+$refs = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll',
     '/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
-& $csc /nologo /warnaserror /target:winexe /platform:x64 "/out:$lab\CameraPreview.exe" @refs @files
+& $csc /nologo /codepage:65001 /warnaserror /target:winexe /platform:x64 "/out:$lab\CameraPreview.exe" @refs @files
 Confirm ($LASTEXITCODE -eq 0) 'csc /warnaserror CameraPreview.exe'
-& $csc /nologo /warnaserror /target:exe /platform:x64 "/out:$lab\InstallerStub.exe" (Join-Path $PSScriptRoot 'InstallerStub.cs')
-Confirm ($LASTEXITCODE -eq 0) 'compile x64 unsigned update fixture'
+& $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:anycpu "/out:$lab\InstallerStub.exe" (Join-Path $PSScriptRoot 'InstallerStub.cs')
+Confirm ($LASTEXITCODE -eq 0) 'compile AnyCPU unsigned update fixture'
 
 $apiSocket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $apiSocket.Start()
@@ -62,7 +62,7 @@ try {
     if ([regex]::Matches($source,'127\.0\.0\.1:47998').Count -ne 2) { throw 'Update fixture port substitutions.' }
     [IO.File]::WriteAllText($fixturePanel, $source.Replace('127.0.0.1:47998', "127.0.0.1:$apiPort"))
     $sources = @($files | Where-Object { $_ -ne $panel }) + $fixturePanel + (Join-Path $PSScriptRoot 'ReleaseUpdateChecks.cs')
-    & $csc /nologo /warnaserror /target:exe /platform:x64 /main:ReleaseUpdateChecks "/out:$lab\ReleaseUpdateChecks.exe" @refs @sources
+    & $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:x64 /main:ReleaseUpdateChecks "/out:$lab\ReleaseUpdateChecks.exe" @refs @sources
     Confirm ($LASTEXITCODE -eq 0) 'compile production HTTP routes against private fixture port'
 } finally { $apiSocket.Stop() }
 
@@ -198,6 +198,11 @@ foreach ($branch in 'managed','prototype','migrated') {
     Confirm ($changed.Count -eq 0) "$branch preserves $($before.Count) pairing/configuration/user/camera/journal files byte for byte"
     Confirm ($after.service.PathName -eq $oldState.service.PathName -and $after.service.Status -eq 'Running' -and
         $after.comRegistrations -contains $cameraCom) "$branch preserves Sunshine service mode and camera registration"
+    foreach ($asset in 'TextFiles.ps1','build-info.txt') {
+        $sourceAsset = Join-Path $payload ('app\' + $asset)
+        Confirm ((Get-FileHash -LiteralPath (Join-Path $app $asset)).Hash -eq
+            (Get-FileHash -LiteralPath $sourceAsset).Hash) "$branch installs new payload $asset"
+    }
     Confirm ($after.registry.$regKey.DisplayVersion -eq $version -and
         (Get-FileHash -LiteralPath (Join-Path $app 'CameraPreview.exe')).Hash -eq (Get-FileHash -LiteralPath $extractedPanel).Hash -and
         (Get-FileHash -LiteralPath (Join-Path $app 'TabletDisplay-Setup.exe')).Hash -eq $setupHash) "$branch upgrades binaries and display version to $version"

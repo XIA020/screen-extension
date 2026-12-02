@@ -47,3 +47,14 @@
 - Windows 11 x64，本地隔离分支 `next/stage2b-release-updater`，阶段 2A 基线 `abbe03a`。Task `task_44d1b59282da`，Dispatch `ctx_42527b67cc9a`。
 - Windows 0.3.0 安装包、校验清单及日志在 `stage2b/artifacts/verified/`。完整测试与实机后续范围见 [阶段 2B 验收报告](../stage2b-report.md)。
 - 下一步在独立 Windows 11 x64 主机或虚拟机验收真实 UAC、双设备结束串流后覆盖安装及重新配对连接。发版前确认官方 GitHub 正式版对客户端可见。现场环境继续使用原运行版本。
+
+## 2026-12-02 屏幕扩展 0.4 阶段 1（P0）
+
+- 隔离分支 `XIA020/screen-ext-v04-opt`。本机 Windows 11 专业版 x64 Build 26100，系统区域 `zh-CN`。Orca `run_769cf5e00045`、`task_8ead3e4a0884`、`ctx_7a2e33198121`。
+- Windows PowerShell 5.1 与 C# 统一 UTF-8 无 BOM 流编码，启动命令用 Unicode 编码参数，重定向信息流避免 CLIXML（命令行 XML）混入错误流。系统命令使用退出码与 MSI 本身日志。`sunshine.conf` 原子替换，严格 UTF-8 优先，兼容 BOM、可识别的无 BOM UTF-16 和本机 ANSI，迁移时保留原字节的时间戳备份。升级能重建指向旧启动器或当前控制台的异常快捷方式，并保留其他目标的链接。
+- `installer/Install.ps1 -PreflightOnly` 输出结构化 JSON 和退出码。实际 Setup 在写入安装状态前展示判定。外壳改为 AnyCPU（任意 CPU）以便受支持的 Windows 运行时在 x86、ARM64 上呈现拒装原因，桌面程序与驱动载荷仍为 x64。兼容门槛及声音跟随分级见 `installer/Preflight.ps1`。本机干跑确认原生架构、版本、GPU、当前账号、正在运行的串流服务及占用端口，非提权会话返回 1。
+- 控制台按钮「导出脱敏诊断」下载 UTF-8 JSON。GPU 只导出型号对应的 PCI 厂商与设备 ID。显示路径使用报告内序号，日志导出固定事件及编码结果，下载入口复用本机页面访问密钥与来源校验。
+- 验证命令均从隔离工作树执行。新增 `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File stage1/Check-P0.ps1` 23 项，`stage1/SyntaxAndShortcut.ps1` 11 项，`stage1/Check.ps1` 46 项。既有并发时序用例在与构建并行的复跑中曾偶发失败，独立复跑通过。另用 `stage2b/Check.ps1 -Setup <安装包> -OldPanel <0.2.0替身>` 验证诊断 HTTP、AnyCPU 安装包校验、覆盖升级和更新保护。
+- 完整构建命令 `installer/Build-Setup.ps1 -Destination stage1/artifacts/TabletDisplay-P0.exe -LiveHostRuntime stage1/artifacts/p0-reference/app/live-audio-host -Cache stage1/artifacts/p0-cache`。构建用从本机已有 0.3.0 安装包仅读取资源提取的定制宿主、MSI、VB-CABLE，VDD 压缩包经构建脚本校验后进入隔离缓存。安装包留在工作树忽略目录供阶段 2 使用。
+- VMware Workstation 26.0.1 有已登记的 x64 Win11 客机 `D:/TabletDisplayTest/VMware-Windows11/Windows11.vmx`，配套磁盘和两个快照存在，需核对快照纯净程度及评估授权。VirtualBox 7.2.22 已安装，Win11 登记指向的 .vbox 已缺失。Hyper-V 仅管理工具启用，核心平台及 VMMS 未启用，Windows Sandbox 未启用。已查目录与登记中未找到 Win10 镜像，未启动或修改任何 VM。
+- 阶段 2 先用获准的隔离 Win11 快照验证干净安装/卸载、现有 Sunshine 共存、混合 DPI、休眠唤醒，以及英文系统和实际 OneDrive 重定向/跨账户 UAC。无 BOM 的历史 ANSI 用当前系统代码页推断，跨区域迁移可能需要从原始备份按原代码页恢复。阶段 3 在准备独立 Win10 x64 镜像后再评估驱动与功能门槛。

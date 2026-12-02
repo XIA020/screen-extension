@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+. (Join-Path $root 'TextFiles.ps1')
 $artifact = Join-Path $PSScriptRoot 'artifacts'
 $null = New-Item -ItemType Directory -Path $artifact -Force
 foreach ($name in 'launch.ps1','Start-SecondDisplay.ps1','installer/Install.ps1') {

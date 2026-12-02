@@ -410,18 +410,29 @@ internal sealed class ReleaseUpdateManager : IDisposable
             if (reader.ReadUInt16() != 0x5a4d) throw new UpdateError("安装包格式无效");
             file.Position = 0x3c;
             int pe = reader.ReadInt32();
-            if (pe < 64 || pe > file.Length - 6) throw new UpdateError("安装包格式无效");
+            if (pe < 64 || pe > file.Length - 26) throw new UpdateError("安装包格式无效");
             file.Position = pe;
-            if (reader.ReadUInt32() != 0x4550 || reader.ReadUInt16() != 0x8664)
+            if (reader.ReadUInt32() != 0x4550)
+                throw new UpdateError("安装包格式无效");
+            ushort machine = reader.ReadUInt16();
+            file.Position = (long)pe + 24;
+            ushort magic = reader.ReadUInt16();
+            bool managedAnyCpu = false;
+            if (machine == 0x014c && magic == 0x10b)
+            {
+                try { managedAnyCpu = System.Reflection.AssemblyName.GetAssemblyName(path).ProcessorArchitecture ==
+                    System.Reflection.ProcessorArchitecture.MSIL; }
+                catch (BadImageFormatException) { }
+            }
+            if ((machine != 0x8664 || magic != 0x20b) && !managedAnyCpu)
                 throw new UpdateError("安装包与 Windows x64 不兼容");
-            const int coffHeader = 24, securityDirectory = 144;
+            const int coffHeader = 24;
+            int securityDirectory = managedAnyCpu ? 128 : 144;
             file.Position = (long)pe + 20;
             int optionalSize = reader.ReadUInt16();
             long optionalStart = (long)pe + coffHeader;
             if (optionalSize < securityDirectory + 8 || optionalStart + optionalSize > file.Length)
                 throw new UpdateError("安装包格式无效");
-            file.Position = optionalStart;
-            if (reader.ReadUInt16() != 0x20b) throw new UpdateError("安装包与 Windows x64 不兼容");
             file.Position = optionalStart + securityDirectory;
             uint certificateOffset = reader.ReadUInt32(), certificateSize = reader.ReadUInt32();
             signed = certificateOffset != 0 || certificateSize != 0;
@@ -435,19 +446,17 @@ internal sealed class ReleaseUpdateManager : IDisposable
     private static void VerifySignature(string path, bool hasEmbeddedSignature)
     {
         var command = "$ProgressPreference='SilentlyContinue'; (Get-AuthenticodeSignature -LiteralPath '" + path.Replace("'", "''") + "').Status.ToString()";
-        var info = new ProcessStartInfo {
-            FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
-        };
+        var info = PowerShellProcess.StartInfo(command);
         using (var process = Process.Start(info))
         {
+            var output = process.StandardOutput.ReadToEndAsync();
+            process.BeginErrorReadLine();
             if (!process.WaitForExit(20000))
             {
                 process.Kill();
                 throw new UpdateError("安装包签名校验超时");
             }
-            string status = process.StandardOutput.ReadToEnd().Trim();
+            string status = (output.Wait(1000) ? output.Result : "").Trim();
             if (process.ExitCode != 0 || status != "Valid" && (status != "NotSigned" || hasEmbeddedSignature))
                 throw new UpdateError("安装包 Authenticode 签名无效，已取消安装");
         }

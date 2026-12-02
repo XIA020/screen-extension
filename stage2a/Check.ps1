@@ -64,12 +64,12 @@ for ($i = 0; $i -lt $scripts.Count; $i++) {
 & node --check (Join-Path $PSScriptRoot 'release-fixture.js')
 Check ($LASTEXITCODE -eq 0) 'node --check release-fixture.js'
 
-$sources = 'AppVersion.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs',
+$sources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs',
     'AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
-$references = '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll',
+$references = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll',
     '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $csc /nologo /warnaserror /target:winexe /platform:x64 "/out:$lab\CameraPreview.exe" @references @sources
+& $csc /nologo /codepage:65001 /warnaserror /target:winexe /platform:x64 "/out:$lab\CameraPreview.exe" @references @sources
 Check ($LASTEXITCODE -eq 0) 'csc /warnaserror CameraPreview.exe'
 
 $apiSocket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -83,7 +83,7 @@ if ([regex]::Matches($source,'127\.0\.0\.1:47998').Count -ne 2) { throw 'Update 
 $fixtureSources = @($sources | Where-Object { $_ -ne $panel }) + $apiFixture + (Join-Path $PSScriptRoot 'CameraAddonChecks.cs')
 $testExe = Join-Path $lab 'CameraAddonChecks.exe'
 try {
-    & $csc /nologo /warnaserror /target:exe /platform:x64 /main:CameraAddonChecks "/out:$testExe" @references @fixtureSources
+    & $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:x64 /main:CameraAddonChecks "/out:$testExe" @references @fixtureSources
     Check ($LASTEXITCODE -eq 0) 'compile real control routes with isolated port'
 } finally { $apiSocket.Stop() }
 

@@ -1,0 +1,212 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using TabletDisplay;
+
+internal static class DiagnosticReport
+{
+    private static readonly int[] Ports = { 47984, 47989, 48010, 49984, 49989, 50010, 47996, 47998 };
+    private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    private const int LogLimit = 256 * 1024;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetSystemDefaultLocaleName(StringBuilder locale, int count);
+    [DllImport("kernel32.dll")] private static extern uint GetACP();
+    [DllImport("kernel32.dll")] private static extern uint GetOEMCP();
+    [DllImport("kernel32.dll")] private static extern uint GetConsoleCP();
+    [DllImport("kernel32.dll")] private static extern uint GetConsoleOutputCP();
+
+    internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable)
+    {
+        string root = AppDomain.CurrentDomain.BaseDirectory;
+        string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
+        var locale = new StringBuilder(85);
+        GetSystemDefaultLocaleName(locale, locale.Capacity);
+        return new
+        {
+            schemaVersion = 1,
+            version = AppVersion.Number,
+            build = ReadBuild(root),
+            osBuild = WindowsEnvironment.Build(),
+            nativeArchitecture = WindowsEnvironment.NativeArchitecture(),
+            region = locale.ToString(),
+            windowsUiCulture = CultureInfo.InstalledUICulture.Name,
+            userCulture = CultureInfo.CurrentCulture.Name,
+            codePages = new { ansi = GetACP(), oem = GetOEMCP(), consoleInput = GetConsoleCP(), consoleOutput = GetConsoleOutputCP() },
+            gpuAdapters = Safe(ReadGpuAdapters, new object[0]),
+            display = Safe(ReadDisplays, null),
+            sunshineServices = Safe(ReadServices, new object[0]),
+            ports = Safe(ReadPorts, new object[0]),
+            audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable },
+            textEncoding = "UTF-8",
+            logs = new[] {
+                ReadLog("primary-sunshine", primaryLog),
+                ReadLog("sunshine-msi", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "TabletDisplay", "sunshine-install.log")),
+                ReadLog("secondary-sunshine", Path.Combine(secondaryDirectory, "sunshine.log")),
+                ReadLog("audio-capture", Path.Combine(secondaryDirectory, "audio-capture", "sunshine.log")),
+                ReadLog("reconnect", Path.Combine(data, "reconnect.log"))
+            }
+        };
+    }
+
+    private static T Safe<T>(Func<T> read, T fallback)
+    {
+        try { return read(); }
+        catch (Exception) { return fallback; }
+    }
+
+    private static object ReadBuild(string root)
+    {
+        string[] values = Safe(() => File.ReadAllLines(Path.Combine(root, "build-info.txt"), StrictUtf8), new string[0]);
+        DateTimeOffset timestamp;
+        return new
+        {
+            commit = values.Length == 2 && Regex.IsMatch(values[0], @"\A[0-9a-f]{12}(?:-dirty)?\z") ? values[0] : "unknown",
+            packagedAtUtc = values.Length == 2 && DateTimeOffset.TryParseExact(values[1], "o", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out timestamp) ? timestamp.UtcDateTime.ToString("o") : null
+        };
+    }
+
+    private static object[] ReadGpuAdapters()
+    {
+        using (var query = new ManagementObjectSearcher("SELECT PNPDeviceID FROM Win32_VideoController"))
+        using (var rows = query.Get())
+        {
+            return rows.Cast<ManagementObject>().Select(row => {
+                using (row)
+                {
+                    Match match = Regex.Match(Convert.ToString(row["PNPDeviceID"]),
+                        @"\APCI\\VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})(?:&|\\|$)", RegexOptions.IgnoreCase);
+                    string vendor = match.Groups[1].Value.ToUpperInvariant();
+                    string name = vendor == "10DE" ? "NVIDIA" : vendor == "1002" ? "AMD" :
+                        vendor == "8086" ? "Intel" : vendor == "1414" ? "Microsoft" : "其他";
+                    return (object)new { vendor = name, vendorId = vendor, deviceId = match.Groups[2].Value.ToUpperInvariant() };
+                }
+            }).ToArray();
+        }
+    }
+
+    private static object ReadDisplays()
+    {
+        var layout = DisplayPaths.ReadDesktopLayout();
+        return new
+        {
+            mttAvailable = DisplayPaths.AvailableMttCount(),
+            otherVirtualAvailable = DisplayPaths.AvailableVirtualCount(false),
+            paths = layout.Sources.Select((source, index) => new {
+                path = "DISPLAY-" + (index + 1),
+                source.Width, source.Height, source.X, source.Y, source.Primary,
+                virtualDisplay = DisplayPaths.VirtualTarget(source.Name, true) != null ||
+                    DisplayPaths.VirtualTarget(source.Name, false) != null
+            }).ToArray()
+        };
+    }
+
+    private static object[] ReadServices()
+    {
+        using (var query = new ManagementObjectSearcher("SELECT Name, State FROM Win32_Service WHERE Name='SunshineService' OR Name='SunshineSvc'"))
+        using (var rows = query.Get())
+        {
+            return rows.Cast<ManagementObject>().Select(row => {
+                using (row)
+                {
+                    string state = Convert.ToString(row["State"]);
+                    return (object)new {
+                        name = string.Equals("SunshineSvc", Convert.ToString(row["Name"]), StringComparison.OrdinalIgnoreCase)
+                            ? "SunshineSvc" : "SunshineService",
+                        state = new[] { "Stopped", "Start Pending", "Stop Pending", "Running", "Continue Pending", "Pause Pending", "Paused" }
+                            .Contains(state) ? state : "Unknown"
+                    };
+                }
+            }).ToArray();
+        }
+    }
+
+    private static object[] ReadPorts()
+    {
+        var network = IPGlobalProperties.GetIPGlobalProperties();
+        var tcp = new HashSet<int>(network.GetActiveTcpListeners().Select(item => item.Port));
+        var udp = new HashSet<int>(network.GetActiveUdpListeners().Select(item => item.Port));
+        return Ports.Select(port => (object)new { port, tcp = tcp.Contains(port), udp = udp.Contains(port) }).ToArray();
+    }
+
+    // Log messages may contain arbitrary secrets. Export only fixed event codes matched
+    // against recent lines. Keep timestamps when parsed, never export message substrings.
+    internal static object ReadLog(string source, string path)
+    {
+        var events = new Queue<object>();
+        string encoding = "unavailable";
+        try
+        {
+            if (File.Exists(path))
+            {
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    var prefix = new byte[3];
+                    int prefixLength = file.Read(prefix, 0, prefix.Length);
+                    int bom = prefixLength >= 3 && prefix[0] == 239 && prefix[1] == 187 && prefix[2] == 191 ? 3 : 0;
+                    Encoding decoder = StrictUtf8;
+                    if (prefixLength >= 2 && ((prefix[0] == 255 && prefix[1] == 254) || (prefix[0] == 254 && prefix[1] == 255)))
+                    {
+                        bom = 2;
+                        decoder = new UnicodeEncoding(prefix[0] == 254, true, true);
+                    }
+                    long offset = Math.Max(bom, file.Length - LogLimit);
+                    if (bom == 2) offset += offset % 2;
+                    file.Position = offset;
+                    var bytes = new byte[LogLimit];
+                    int length = 0, count;
+                    while (length < bytes.Length && (count = file.Read(bytes, length, bytes.Length - length)) > 0) length += count;
+                    int start = 0;
+                    if (offset > bom && bom != 2)
+                        while (start < length && (bytes[start] & 0xc0) == 0x80) start++;
+                    string text;
+                    try
+                    {
+                        text = decoder.GetString(bytes, start, length - start);
+                        encoding = bom == 2 ? "utf16" : bom == 3 ? "utf8-bom" : "utf8";
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        encoding = "legacy-or-invalid";
+                        text = Encoding.Default.GetString(bytes, start, length - start);
+                    }
+                    foreach (string line in text.Split('\n').Skip(offset > bom ? 1 : 0))
+                    {
+                        string code = EventCode(line);
+                        if (code == null) continue;
+                        DateTimeOffset time;
+                        int timestampEnd = line.IndexOf(' ');
+                        string timestamp = timestampEnd >= 20 && timestampEnd <= 40 &&
+                            DateTimeOffset.TryParseExact(line.Substring(0, timestampEnd), "o",
+                                CultureInfo.InvariantCulture, DateTimeStyles.None, out time) ? time.UtcDateTime.ToString("o") : null;
+                        if (events.Count == 12) events.Dequeue();
+                        events.Enqueue(new { timestamp, code });
+                    }
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return new { source, encoding, events = events.ToArray() };
+    }
+
+    private static string EventCode(string line)
+    {
+        if (line.IndexOf("readiness timed out", StringComparison.OrdinalIgnoreCase) >= 0) return "流或声音就绪超时";
+        if (line.IndexOf("old stream released", StringComparison.OrdinalIgnoreCase) >= 0) return "旧串流已释放";
+        if (line.IndexOf("stream and audio ready", StringComparison.OrdinalIgnoreCase) >= 0) return "串流与声音已就绪";
+        if (line.IndexOf("Fatal:", StringComparison.OrdinalIgnoreCase) >= 0) return "严重错误";
+        if (line.IndexOf("Error:", StringComparison.OrdinalIgnoreCase) >= 0) return "运行错误";
+        if (line.IndexOf("Warning:", StringComparison.OrdinalIgnoreCase) >= 0) return "运行警告";
+        return null;
+    }
+}

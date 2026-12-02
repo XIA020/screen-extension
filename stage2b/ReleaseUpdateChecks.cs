@@ -42,6 +42,10 @@ internal static class ReleaseUpdateChecks
             if ((int)response.StatusCode != expected)
                 throw new InvalidOperationException("HTTP " + (int)response.StatusCode + " for " + url);
             if (expected != 200) return null;
+            if (request.RequestUri.AbsolutePath == "/diagnostics")
+                Pass(response.ContentType == "application/json; charset=utf-8" &&
+                    response.Headers["Content-Disposition"] == "attachment; filename=TabletDisplay-diagnostics.json",
+                    "diagnostic attachment includes UTF-8 JSON headers");
             using (var body = new StreamReader(response.GetResponseStream()))
                 return Json.Deserialize<Dictionary<string, object>>(body.ReadToEnd());
         }
@@ -232,6 +236,9 @@ internal static class ReleaseUpdateChecks
                 panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
                 typeof(ControlPanel).GetField("server", Private).SetValue(panel, server);
                 typeof(ControlPanel).GetField("token", Private).SetValue(panel, Token);
+                typeof(ControlPanel).GetField("audioFollowLock", Private).SetValue(panel, new object());
+                typeof(ControlPanel).GetField("audioFollow", Private).SetValue(panel, new AudioFollowDisplay(
+                    Path.Combine(lab, "diagnostic-audio.json"), null, null, () => null));
                 var owner = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
                 typeof(CameraPreview).GetField("controlLock", Private).SetValue(owner, new object());
                 var sessionField = typeof(CameraPreview).GetField("sessions", Private);
@@ -245,6 +252,11 @@ internal static class ReleaseUpdateChecks
                 {
                     var state = Request(api + "/state?key=" + Token, "GET");
                     Console.WriteLine("STATE_VERSION " + (string)state["version"]);
+                    Request(api + "/diagnostics", "GET", 403);
+                    Request(api + "/diagnostics?key=" + Token, "GET", 403, "http://invalid.example");
+                    var diagnostic = Request(api + "/diagnostics?key=" + Token, "GET");
+                    Pass(diagnostic.ContainsKey("logs") && diagnostic.ContainsKey("ports") &&
+                        !Json.Serialize(diagnostic).Contains(Token), "diagnostic route is authenticated and does not export the access key");
                     CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting();
                 }
                 finally { server.Close(); thread.Join(3000); }

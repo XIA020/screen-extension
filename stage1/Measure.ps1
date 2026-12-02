@@ -5,13 +5,13 @@ $null = New-Item -ItemType Directory -Path $lab -Force
 Set-Location $Sources
 $src = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs'
 if (Test-Path -LiteralPath (Join-Path $Sources 'CameraAddonManager.cs')) { $src += 'CameraAddonManager.cs' }
-foreach ($name in 'AppVersion.cs','ReleaseUpdateManager.cs') {
+foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs') {
     $candidate = Join-Path $Sources $name
     if (Test-Path -LiteralPath $candidate) { $src += $name }
 }
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $exe = Join-Path $lab 'CameraPreview.exe'
-& $csc /nologo /warnaserror /target:winexe /platform:x64 "/out:$exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll /r:System.Web.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @src
+& $csc /nologo /codepage:65001 /warnaserror /target:winexe /platform:x64 "/out:$exe" /r:System.Drawing.dll /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Security.dll /r:System.Web.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @src
 if ($LASTEXITCODE) { throw 'csc failed' }
 $asm = [Reflection.Assembly]::LoadFile($exe)
 $flags = [Reflection.BindingFlags]'Static,NonPublic'

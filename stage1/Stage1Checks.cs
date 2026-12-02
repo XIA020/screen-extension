@@ -247,7 +247,8 @@ internal static class Stage1Checks
             this.directory = directory;
             Status = 200;
             process = Process.Start(new ProcessStartInfo("node.exe", Quote(script) + " " + Quote(directory)) {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+                StandardOutputEncoding = new System.Text.UTF8Encoding(false)
             });
             var portLine = process.StandardOutput.ReadLine();
             int port;

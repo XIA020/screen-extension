@@ -3,16 +3,17 @@ param([switch] $Check, [switch] $Desktop, [switch] $Invite, [switch] $PrepareDis
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'TextFiles.ps1')
 $displayWorker = 'D:\APP\chuanliu\EasyVirtualDisplay\VirtualDisplayProject.exe'
 $sunshineConfig = 'D:\APP\chuanliu\Sunshine2\config\sunshine.conf'
 $managedPath = Join-Path $PSScriptRoot 'managed.json'
-$managed = if (Test-Path -LiteralPath $managedPath) { Get-Content -LiteralPath $managedPath -Raw | ConvertFrom-Json }
+$managed = if (Test-Path -LiteralPath $managedPath) { Get-TabletText $managedPath | ConvertFrom-Json }
 if ($managed) { $sunshineConfig = $managed.sunshineConfig }
 else {
     $existingPath = Join-Path $PSScriptRoot 'existing-sunshine.json'
     if (Test-Path -LiteralPath $existingPath) {
         try {
-            $existingProfile = Get-Content -LiteralPath $existingPath -Raw | ConvertFrom-Json
+            $existingProfile = Get-TabletText $existingPath | ConvertFrom-Json
             if ($existingProfile -and $existingProfile.PSObject.Properties['sunshineConfig'] -and ![string]::IsNullOrWhiteSpace([string]$existingProfile.sunshineConfig)) {
                 $sunshineConfig = [string]$existingProfile.sunshineConfig
             }

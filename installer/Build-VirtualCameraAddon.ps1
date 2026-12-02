@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$versionSource = Get-Content -LiteralPath (Join-Path $root 'AppVersion.cs') -Raw
+$versionSource = [IO.File]::ReadAllText((Join-Path $root 'AppVersion.cs'), [Text.Encoding]::UTF8)
 $match = [regex]::Match($versionSource, 'internal const string Number = "([0-9]+\.[0-9]+\.[0-9]+)";')
 if (!$match.Success) { throw 'Invalid AppVersion（无法读取控制台版本）。' }
 $maximumPanelVersion = [version]$match.Groups[1].Value
@@ -49,7 +49,7 @@ try {
         architecture = 'win-x64'
         files = $files
     }
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $content 'virtual-camera-addon-manifest.json') -Encoding ASCII
+    [IO.File]::WriteAllText((Join-Path $content 'virtual-camera-addon-manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $name = 'TabletDisplay-VirtualCamera-win-x64.zip'
     $archive = Join-Path $staging $name

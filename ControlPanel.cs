@@ -371,7 +371,7 @@ internal sealed class ControlPanel : IDisposable
             bool isAudioStatus = route == "/audio-mode" && context.Request.HttpMethod == "GET";
             bool isCameraAddon = route == "/camera-addon" || route == "/camera-addon/install";
             bool isReleaseUpdate = route == "/update" || route.StartsWith("/update/", StringComparison.Ordinal);
-            if (isReleaseUpdate || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
+            if (isReleaseUpdate || route == "/diagnostics" || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
                  route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
@@ -450,6 +450,12 @@ internal sealed class ControlPanel : IDisposable
                     return;
                 case "/panel-page":
                     WatchPanelPage(request.QueryString["page"], response);
+                    return;
+                case "/diagnostics":
+                    response.Headers["Content-Disposition"] = "attachment; filename=TabletDisplay-diagnostics.json";
+                    Reply(response, new JavaScriptSerializer().Serialize(
+                        DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
+                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null))));
                     return;
                 case "/update":
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
@@ -1651,7 +1657,8 @@ internal sealed class ControlPanel : IDisposable
         if (!File.Exists(program)) return -1;
         var topology = DisplayPaths.ReadDesktopLayout();
         using (var probe = Process.Start(new ProcessStartInfo(program) {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
+            StandardOutputEncoding = new UTF8Encoding(false)
         }))
         {
             var output = probe.StandardOutput.ReadToEndAsync();
@@ -2876,12 +2883,12 @@ internal sealed class ControlPanel : IDisposable
     {
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string script = Path.Combine(directory, scriptName);
-        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        using (var launcher = Process.Start(new ProcessStartInfo(powershell,
-            "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + arguments) {
-            WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true
-        }))
+        string scriptArguments = string.Join(" ", arguments.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(argument => Regex.IsMatch(argument, @"\A-[A-Za-z]+\z") ? argument : PowerShellProcess.Quote(argument)));
+        var start = PowerShellProcess.StartInfo("try { & " + PowerShellProcess.Quote(script) + " " + scriptArguments +
+            "; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
+        start.WorkingDirectory = directory;
+        using (var launcher = Process.Start(start))
         {
             var output = launcher.StandardOutput.ReadToEndAsync();
             var diagnostics = launcher.StandardError.ReadToEndAsync();

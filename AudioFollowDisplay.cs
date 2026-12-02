@@ -536,6 +536,8 @@ internal sealed class AudioFollowDisplay
         lock (EndpointCacheLock) endpointCacheUntil = 0;
     }
 
+    internal static bool HasCableEndpoint() { return FindEndpoint() != null; }
+
     private static string FindEndpoint()
     {
         lock (EndpointCacheLock)

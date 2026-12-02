@@ -108,6 +108,8 @@ p{color:#bbbdc2;margin-bottom:12px}
 <div id="release-tools">
   <span id="release-version"></span>
   <button id="release-check" type="button">检查更新</button>
+  <button id="diagnostics-download" type="button">导出脱敏诊断</button>
+  <span id="diagnostics-status" role="status"></span>
   <details id="release-details">
     <summary id="release-summary">更新状态</summary>
     <p id="release-status" role="status"></p>
@@ -239,6 +241,27 @@ const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
 const audioDiagnostics = new URLSearchParams(location.search).get('timing') === '1';
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
+byId('diagnostics-download').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    const status = byId('diagnostics-status');
+    button.disabled = true;
+    status.textContent = '正在生成诊断…';
+    try {
+        const response = await fetch(endpoint('diagnostics'));
+        if (!response.ok) throw new Error();
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'TabletDisplay-diagnostics.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        status.textContent = '已生成脱敏诊断。';
+    } catch {
+        status.textContent = '导出失败，请重试。';
+    } finally {
+        button.disabled = false;
+    }
+});
 const releaseDetails = byId('release-details');
 let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0, lastReleaseReminder;
 function showRelease(status) {

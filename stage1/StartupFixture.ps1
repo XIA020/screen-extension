@@ -47,6 +47,8 @@ try {
             $oldCompile + "`n    Write-Host ('      虚拟屏阶段 {0} ms' -f `$phaseClock.ElapsedMilliseconds)"))
         if (!$launch.Contains('虚拟屏阶段')) { throw 'Missing baseline display timer' }
     }
+    $textModule = Join-Path $Sources 'TextFiles.ps1'
+    if (Test-Path -LiteralPath $textModule) { Copy-Item -LiteralPath $textModule -Destination $lab }
     $fixtureLaunch = Join-Path $lab 'launch.ps1'
     Set-Content -LiteralPath $fixtureLaunch -Value $launch -Encoding UTF8
     $elapsed = [Diagnostics.Stopwatch]::StartNew()

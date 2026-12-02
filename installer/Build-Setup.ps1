@@ -22,21 +22,32 @@ try {
     & (Join-Path $PSScriptRoot 'Stage-Dependencies.ps1') @stageArgs
     $app = Join-Path $payload 'app'
     $null = New-Item -ItemType Directory -Path $app -Force
-    foreach ($name in 'launch.ps1','launch.cmd','MonitorProbe.cs','ControlPanel.html','Start-SecondDisplay.ps1','DisplayPaths.cs','ScreenArrangement.cs') {
+    foreach ($name in 'launch.ps1','launch.cmd','MonitorProbe.cs','ControlPanel.html','Start-SecondDisplay.ps1','DisplayPaths.cs','ScreenArrangement.cs','TextFiles.ps1') {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $app
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1') -Destination $app
-    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','Preflight.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
-    $panelSources = 'AppVersion.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
+    Copy-Item -LiteralPath (Join-Path $root 'WindowsEnvironment.cs'),(Join-Path $root 'TextFiles.ps1') -Destination $payload
+    $commit = 'unknown'
+    $gitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCommand) {
+        $revision = & $gitCommand.Source -C $root rev-parse --short=12 HEAD 2>$null
+        if (!$LASTEXITCODE -and $revision -match '^[a-f0-9]{12}$') {
+            $commit = $revision
+            if (@(& $gitCommand.Source -C $root status --porcelain).Count -gt 0) { $commit += '-dirty' }
+        }
+    }
+    [IO.File]::WriteAllLines((Join-Path $app 'build-info.txt'), @($commit, [DateTime]::UtcNow.ToString('o')), [Text.UTF8Encoding]::new($false))
+    $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
     $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
-    $panelArgs = '/nologo','/warnaserror','/target:winexe','/platform:x64',$iconArgument,"/out:$app\CameraPreview.exe",
-        '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
+    $panelArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$iconArgument,"/out:$app\CameraPreview.exe",
+        '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
     & $compiler @panelArgs @panelSources
     if ($LASTEXITCODE) { throw 'Control panel build failed（控制面板编译失败）。' }
 
-    & $compiler /nologo /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
+    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
     if ($LASTEXITCODE) { throw 'Virtual adapter task helper build failed' }
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ThirdParty.md') -Destination $app
@@ -45,9 +56,9 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
     $built = Join-Path $workspace 'TabletDisplay-Setup.exe'
     $manifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'setup.manifest')
-    $setupArgs = '/nologo','/target:winexe','/platform:x64',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
+    $setupArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:anycpu',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
         '/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
-    & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs')
+    & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs') (Join-Path $root 'PowerShellProcess.cs')
     if ($LASTEXITCODE) { throw 'Installer build failed（安装包编译失败）。' }
     [IO.File]::Copy($built,$destinationPath,$false)
     Write-Output $destinationPath

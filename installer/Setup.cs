@@ -19,6 +19,7 @@ internal static class Setup
                 return 0;
             }
 
+            bool preflightOnly = false;
             bool releaseUpdate = false;
             bool secondary = false;
             bool uninstall = false;
@@ -31,7 +32,8 @@ internal static class Setup
             for (int i = 0; i < arguments.Length; i++)
             {
                 string arg = arguments[i];
-                if (string.Equals(arg, "--release-update", StringComparison.OrdinalIgnoreCase))
+                if (arg == "--preflight-only") preflightOnly = true;
+                else if (string.Equals(arg, "--release-update", StringComparison.OrdinalIgnoreCase))
                 {
                     releaseUpdate = true;
                 }
@@ -73,6 +75,7 @@ internal static class Setup
                 }
             }
 
+            if (preflightOnly && (releaseUpdate || secondary || uninstall || migrateIndependent || rollbackIndependent || rollbackManaged)) return 2;
             if (releaseUpdate && (secondary || uninstall || migrateIndependent || rollbackIndependent || rollbackManaged))
                 return 2;
             if ((secondary && uninstall) ||
@@ -102,7 +105,10 @@ internal static class Setup
             temporary = Path.Combine(Path.GetTempPath(), "TabletDisplay-" + Guid.NewGuid().ToString("N"));
             Extract(temporary);
 
-            string scriptArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(temporary, "Install.ps1") + "\"";
+            string scriptArgs = "& " + PowerShellProcess.Quote(Path.Combine(temporary, "Install.ps1"));
+            if (preflightOnly) scriptArgs += " -PreflightOnly";
+            if (!silent && !uninstall && !rollbackIndependent && !rollbackManaged)
+                scriptArgs += " -ShowPreflightWindow";
             if (releaseUpdate) scriptArgs += " -ReleaseUpdate";
             if (secondary) scriptArgs += " -PrepareSecondDisplay";
             if (migrateIndependent) scriptArgs += " -MigrateIndependentSunshine";
@@ -111,22 +117,24 @@ internal static class Setup
             if (uninstall) scriptArgs += " -Uninstall";
             if (!uninstall && !secondary && !rollbackIndependent && !rollbackManaged && !string.IsNullOrEmpty(currentExe) && File.Exists(currentExe))
             {
-                scriptArgs += " -InstallerSource \"" + currentExe + "\"";
+                scriptArgs += " -InstallerSource " + PowerShellProcess.Quote(currentExe);
             }
 
-            var start = new ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                Arguments = scriptArgs,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true
-            };
+            var start = PowerShellProcess.StartInfo("try { " + scriptArgs +
+                "; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
 
             using (var process = Process.Start(start))
             {
-                string errors = process.StandardError.ReadToEnd();
+                var output = process.StandardOutput.ReadToEndAsync();
+                var errorOutput = process.StandardError.ReadToEndAsync();
                 process.WaitForExit();
+                // A long-lived child can inherit a pipe from the installer.
+                System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { output, errorOutput }, 1000);
+                string errors = errorOutput.IsCompleted ? errorOutput.Result.Trim() : "";
+                if (preflightOnly || process.ExitCode == 1223 || !silent && process.ExitCode == 3)
+                    return process.ExitCode;
+                if (errors.Length == 0)
+                    errors = "安装程序退出（退出码 " + process.ExitCode + "）。";
                 bool success = uninstall ? (process.ExitCode == 0) : (process.ExitCode == 0 || process.ExitCode == 10 || process.ExitCode == 11);
                 if (!silent)
                 {

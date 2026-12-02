@@ -17,7 +17,7 @@ $src = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe
     ForEach-Object { Join-Path $Sources $_ }
 $addonSource = Join-Path $Sources 'CameraAddonManager.cs'
 if (Test-Path -LiteralPath $addonSource) { $src += $addonSource }
-foreach ($name in 'AppVersion.cs','ReleaseUpdateManager.cs') {
+foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs') {
     $candidate = Join-Path $Sources $name
     if (Test-Path -LiteralPath $candidate) { $src += $candidate }
 }
@@ -60,7 +60,7 @@ $fixturePanel = Join-Path $lab 'ControlPanel.DispatchFixture.cs'
 $src = @($src | Where-Object { $_ -ne $panelPath }) + $fixturePanel
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $exe = Join-Path $lab 'Stage1Checks.exe'
-& $csc @defines /nologo /warnaserror /target:exe /platform:x64 /main:Stage1Checks "/out:$exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll /r:System.Web.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @src (Join-Path $PSScriptRoot 'Stage1Checks.cs')
+& $csc @defines /nologo /codepage:65001 /warnaserror /target:exe /platform:x64 /main:Stage1Checks "/out:$exe" /r:System.Drawing.dll /r:System.Management.dll /r:System.Windows.Forms.dll /r:System.Security.dll /r:System.Web.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll @src (Join-Path $PSScriptRoot 'Stage1Checks.cs')
 if ($LASTEXITCODE) { throw 'csc checks compilation failed' }
 & $exe $lab (Join-Path $PSScriptRoot 'tls-fixture.js') $Variant
 if ($LASTEXITCODE) { throw 'Stage1Checks failed' }

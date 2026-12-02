@@ -5,6 +5,7 @@ param([switch]$Stop, [switch]$IfIdle, [string]$FirstTargetBase64, [string]$Audio
       [switch]$RecoverPrimaryIdentity, [switch]$StopCaptureOnExit, [switch]$StopCapture, [switch]$ValidateSecondaryTransition, [switch]$KeepDisplay,
       [string]$BorrowedPrimaryTargetBase64, [switch]$ValidateBorrowedPrimaryTarget)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'TextFiles.ps1')
 $identityOwner = $null
 $identityCancellation = $null
 function Test-SecondStreamProfile($Saved, [bool]$Owned, [string]$Display, [string]$Endpoint, [bool]$PrimaryIdentity) {
@@ -103,7 +104,7 @@ function Read-Server([int]$Port = $basePort) {
 
 function Read-CaptureId($log, $display) {
     if (!(Test-Path -LiteralPath $log)) { return }
-    $contents = Get-Content -LiteralPath $log -Raw
+    $contents = Get-TabletText $log
     if (!$contents) { return }
     $escapedDisplay = [regex]::Escape((ConvertTo-Json -InputObject $display -Compress))
     $pattern = '"device_id"\s*:\s*"(?<id>\{[0-9a-fA-F-]{36}\})"\s*,\s*"display_name"\s*:\s*' + $escapedDisplay
@@ -560,7 +561,7 @@ function Start-IdentityConsent($Start) {
 }
 
 function Read-PreparedIdentityId([string]$Directory) {
-    $primaryState = [IO.File]::ReadAllText((Join-Path $Directory 'state.json')) | ConvertFrom-Json
+    $primaryState = (Get-TabletText (Join-Path $Directory 'state.json')) | ConvertFrom-Json
     $expectedId = [guid]::Empty
     if (![guid]::TryParse([string]$primaryState.root.uniqueid, [ref]$expectedId) -or $expectedId -eq [guid]::Empty) {
         throw 'Primary identity unavailable（无法读取已配对的主串流身份）'
@@ -646,7 +647,7 @@ function Remove-OrphanedPrimaryIdentities([string]$DiscardToken, [switch]$Includ
         $marker = Join-Path $folder.FullName 'owner.txt'
         if (!$DiscardToken -and (Test-Path -LiteralPath $marker -PathType Leaf)) {
             Assert-PlainIdentityPath $marker
-            $ownerStamp = [IO.File]::ReadAllText($marker)
+            $ownerStamp = (Get-TabletText $marker)
             $stopping = $IncludeStoppingOwner -and $IdentityOwnerPid -and
                 $ownerStamp -eq "${IdentityOwnerPid}:$IdentityOwnerStarted"
             if (!$stopping -and $ownerStamp -match '^([1-9][0-9]{0,9}):([0-9]{1,18})$') {
@@ -717,7 +718,8 @@ function Write-Profile([string]$binding, [string]$displayId) {
     if ($AudioEndpoint) {
         $configuration += "audio_sink = $AudioEndpoint", 'external_audio = enabled', 'install_steam_audio_drivers = disabled'
     }
-    [IO.File]::WriteAllLines($configFile,$configuration,[Text.UTF8Encoding]::new($false))
+    $original = if (Test-Path -LiteralPath $configFile -PathType Leaf) { Read-TabletText $configFile }
+    Write-TabletConfig $configFile $configuration $original
 }
 
 function Start-Streamer([string]$Arguments = ('"' + $configFile + '"')) {
@@ -798,7 +800,7 @@ function Save-CaptureTarget([string]$Target, [string]$DisplayId) {
     if (!$Target -or !$DisplayId) { return }
     try {
         @{ target = $Target; displayId = $DisplayId } | ConvertTo-Json -Compress |
-            Set-Content -LiteralPath $captureCache -Encoding UTF8
+            Write-TabletText $captureCache
     } catch [IO.IOException] { }
     catch [UnauthorizedAccessException] { }
 }
@@ -845,7 +847,7 @@ try {
         exit 0
     }
     if ($StopCaptureOnExit -or $StopCapture) {
-        $record = if (Test-Path -LiteralPath $runtime) { Get-Content -LiteralPath $runtime -Raw | ConvertFrom-Json }
+        $record = if (Test-Path -LiteralPath $runtime) { Get-TabletText $runtime | ConvertFrom-Json }
         if (!$record.audioEndpoint) {
             if ($borrowedTarget -and $record) {
                 throw 'Capture target ownership mismatch（串流记录与借用目标归属不符）'
@@ -865,7 +867,7 @@ try {
         }
         Assert-IdentityRequestActive
         $primaryConfig = if ($managed) {
-            (Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json).sunshineConfig
+            (Get-TabletText $profilePath | ConvertFrom-Json).sunshineConfig
         } else { Join-Path (Split-Path -LiteralPath $normalSunshine) 'config\sunshine.conf' }
         $null = New-Item -ItemType Directory -Path $captureData -Force
         Copy-PrimaryAudioIdentity $primaryConfig $identity
@@ -878,7 +880,7 @@ try {
     $displaySources = 'MonitorProbe.cs','DisplayPaths.cs','ScreenArrangement.cs' | ForEach-Object { Join-Path $root $_ }
     Add-Type -Path $displaySources -ReferencedAssemblies 'System.Drawing','System.Windows.Forms','System.Core'
     $previousLayout = [TabletDisplay.DisplayPaths]::ReadDesktopLayout()
-    $saved = if (Test-Path -LiteralPath $runtime) { Get-Content -LiteralPath $runtime -Raw | ConvertFrom-Json }
+    $saved = if (Test-Path -LiteralPath $runtime) { Get-TabletText $runtime | ConvertFrom-Json }
     $running = if ($saved) { Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$saved.processId)" }
     $expectedHost = if ($saved.audioEndpoint) { $captureHost } else { $normalSunshine }
     $expectedConfig = if ($saved.audioEndpoint) { Join-Path $captureData 'sunshine.conf' } else { Join-Path $sharedData 'sunshine.conf' }
@@ -900,7 +902,7 @@ try {
     $displays = @([TabletDisplay.MonitorProbe]::ExtendedVirtualDisplays('MttVDD'))
     $firstTarget = if ($FirstTargetBase64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($FirstTargetBase64)) }
     $first = if ($managed) {
-        $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
+        $profile = Get-TabletText $profilePath | ConvertFrom-Json
         if (!$firstTarget) { $firstTarget = $profile.primaryTarget }
         $mainLog = Join-Path (Split-Path -LiteralPath $profile.sunshineConfig) 'sunshine.log'
         $displays | Where-Object {
@@ -1062,7 +1064,7 @@ try {
         $expectedId = Read-PreparedIdentityId $identity
     }
 
-    Set-Content -LiteralPath $apps -Encoding Ascii -Value '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}'
+    Write-TabletText $apps '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}'
     if (!$ReusePrimaryIdentity -and !(Test-Path -LiteralPath $secretFile)) {
         Write-Profile '127.0.0.1' ''
         $password = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
@@ -1075,14 +1077,14 @@ try {
             if ($creds.ExitCode -ne 0 -or !(Test-Path -LiteralPath $stateFile)) { throw 'Cannot initialize second pairing' }
         } finally { $creds.Dispose() }
         $secured = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($password),$null,'CurrentUser')
-        Set-Content -LiteralPath $secretFile -Encoding Ascii -Value ([Convert]::ToBase64String($secured))
+        Write-TabletText $secretFile ([Convert]::ToBase64String($secured))
     }
     $targetId = [TabletDisplay.DisplayPaths]::VirtualTarget($second, $true)
     if ($borrowedTarget -and $targetId -ne $borrowedTarget) {
         throw 'Borrowed display target changed（借用的显示目标已变化）'
     }
     $cached = if (Test-Path -LiteralPath $captureCache) {
-        try { Get-Content -LiteralPath $captureCache -Raw | ConvertFrom-Json } catch { $null }
+        try { Get-TabletText $captureCache | ConvertFrom-Json } catch { $null }
     }
     $candidate = [guid]::Empty
     $useCache = !$borrowedTarget -and $targetId -and $cached -and $cached.target -eq $targetId -and
@@ -1133,7 +1135,7 @@ try {
                         started = $process.StartTime.ToUniversalTime().Ticks; audioEndpoint = $AudioEndpoint
                         primaryIdentity = [bool]$ReusePrimaryIdentity; identityToken = $IdentityToken
                         borrowedPrimaryTarget = [bool]$borrowedTarget } |
-                        ConvertTo-Json -Compress | Set-Content -LiteralPath $runtime -Encoding UTF8
+                        ConvertTo-Json -Compress | Write-TabletText $runtime
                     if (!$borrowedTarget) { Save-CaptureTarget $targetId $displayId }
                     Write-Output ("TabletDisplay-Second-Child {0} {1}" -f $process.Id,$process.StartTime.ToUniversalTime().Ticks)
                     $process = $null

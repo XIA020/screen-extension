@@ -381,11 +381,9 @@ internal sealed class CameraPreview : Form
             try
             {
                 string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launch.ps1");
-                string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-                using (var launcher = new Process { StartInfo = new ProcessStartInfo(powershell,
-                    "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Desktop -PanelReady") {
-                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
-                    } })
+                var start = PowerShellProcess.StartInfo("try { & " + PowerShellProcess.Quote(script) +
+                    " -Desktop -PanelReady; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
+                using (var launcher = new Process { StartInfo = start })
                 {
                     launcher.OutputDataReceived += (sender, data) => {
                         if (data.Data == null) return;
@@ -396,6 +394,7 @@ internal sealed class CameraPreview : Form
                     };
                     launcher.Start();
                     launcher.BeginOutputReadLine();
+                    launcher.BeginErrorReadLine();
                     launcher.WaitForExit();
                     if (launcher.ExitCode != 0) throw new InvalidOperationException();
                 }
@@ -610,7 +609,9 @@ internal sealed class CameraPreview : Form
             CreateNoWindow = true,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = new System.Text.UTF8Encoding(false),
+            StandardErrorEncoding = new System.Text.UTF8Encoding(false)
         };
         var frames = new TcpListener(IPAddress.Loopback, 47997);
         try
