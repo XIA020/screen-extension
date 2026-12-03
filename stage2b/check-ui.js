@@ -46,7 +46,7 @@ const offered = {
     assert.equal(element('release-details').open, true);
     assert.equal(element('release-offer').hidden, false);
     assert.equal(element('release-notes').textContent, offered.notes);
-    assert.match(element('release-android').textContent, /12\.10.*同签名/);
+    assert.match(element('release-android').textContent, /12\.11.*同签名/);
     assert.ok(requests.every(request => !request.options));
 
     pending = {...offered, remind: false};
@@ -54,7 +54,7 @@ const offered = {
     assert.equal(element('release-details').open, false);
     assert.equal(element('release-offer').hidden, true);
     assert.equal(requests.at(-1).options.method, 'POST');
-    assert.match(requests.at(-1).url, /update\/defer\?version=0\.3\.1/);
+    assert.match(requests.at(-1).url, /update\/defer\?version=0\.4\.1/);
 
     pending = offered;
     await element('release-check').click();
@@ -63,7 +63,7 @@ const offered = {
 
     pending = {...offered, state: 'waiting-stream', message: '已校验，等待串流结束后覆盖安装'};
     await element('release-apply').click();
-    assert.match(requests.at(-1).url, /update\/apply\?version=0\.3\.1/);
+    assert.match(requests.at(-1).url, /update\/apply\?version=0\.4\.1/);
     assert.equal(element('release-apply').textContent, '继续安装');
     assert.match(element('release-status').textContent, /等待串流结束/);
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');

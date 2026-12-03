@@ -85,3 +85,11 @@
   - 用例 B：外部 `SunshineService` + 外部 `sunshine.conf` + `TCP 47989` 并存下完整重装，产品服务以 `isolationMode=coexist` 持续运行于 `48989` 组，外部服务、配置（SHA-256 不变）与 `47989` 监听 100% 完好。
   - 用例 C：经卸载注册表 `QuietUninstallString` 完成暂存自复制卸载（退出码 `0`），服务、防火墙、计划任务、桌面快捷方式、卸载注册表及全部 `sunshine.log*` / `service.log*` 彻底清零，可恢复配对资产与外部 Sunshine 100% 保留。
 - 复验完整报告与回收证据位于 `D:\Temp\vm-win11-p1-reverify\report.md`。测完已强制关机并字节级还原至原始快照 `Before_StatusBarTimer_v1.1.1_2026-11-15`（`vmrun list` 0 台运行，2 个原始快照完整无损，`Windows11.vmx` SHA-256 与测前完全一致）。
+
+## 2026-12-03 屏幕扩展 v0.4.0 候选版
+
+- 本机 Windows 台式机，隔离分支 XIA020/screen-ext-v04-opt，工单 task_24e35c55090d，派发 ctx_af28919edc39。用 git merge-tree --write-tree main HEAD 对本地 main（557752580daf）预检，代码提交可无冲突合入。
+- 原生 x64 Windows 10 2004–22H2（Build 19041 起，IddCx 1.5）与 Windows 11 21H2–23H2 默认支持基础模式。关闭声音跟随和 VB-CABLE 自动安装，Windows 10 移动热点取决于网卡、驱动和策略。Windows 11 24H2 起提供完整模式，声音跟随需要可用的 VB-CABLE。
+- Build 18362–19040 默认拦截，可用 --allow-experimental-win10 试用。更早的版本及原生 x86、ARM64 均拦截。虚拟摄像头继续要求 Windows 11 x64。
+- 首次安装 MttVDD，若 Windows 安全中心显示发布者 SignPath Foundation，点击「安装」继续。安装器不会写入受信任发布者证书库。
+- Windows 0.4.0 搭配安卓 12.11（324），主路端口组 48989/50989/52989。候选产物和离线验收日志位于 stage1/artifacts/release-v0.4.0/。正式发布前核查候选包与清单，安卓覆盖更新须与上一个正式包签名一致。
