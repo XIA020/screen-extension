@@ -51,7 +51,7 @@ internal static class ReleaseUpdateChecks
         }
     }
 
-    private static Dictionary<string, object> Api(string action = null, string version = "0.3.1")
+    private static Dictionary<string, object> Api(string action = null, string version = "0.4.1")
     {
         return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
             action == null ? "GET" : "POST");
@@ -100,6 +100,12 @@ internal static class ReleaseUpdateChecks
 
     private static void CheckRelease()
     {
+        Pass(ReleaseUpdateManager.SupportsUpdates("x64", 19041) &&
+            ReleaseUpdateManager.SupportsUpdates("x64", 19045) &&
+            !ReleaseUpdateManager.SupportsUpdates("x64", 19040) &&
+            !ReleaseUpdateManager.SupportsUpdates("ARM64", 26100) &&
+            !ReleaseUpdateManager.SupportsUpdates("x86", 26100),
+            "release updates support native x64 Win10 2004 and later");
         using (var updater = Manager("slow"))
         {
             updater.BeginCheck(false);
@@ -108,9 +114,9 @@ internal static class ReleaseUpdateChecks
             Pass((string)pending["state"] == "checking" && watch.ElapsedMilliseconds < 1000,
                 "startup dispatch and status responsive during intentionally slow catalog");
             var offer = Wait("available");
-            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.3.1" &&
+            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.1" &&
                 (string)offer["windowsAsset"] == "TabletDisplay-Setup-win-x64.exe" &&
-                (string)offer["androidVersion"] == "12.10" && ((string)offer["androidHint"]).Contains("同签名") &&
+                (string)offer["androidVersion"] == "12.11" && ((string)offer["androidHint"]).Contains("同签名") &&
                 ((string)offer["publishedAt"]).StartsWith("2026-11-28") &&
                 ((string)offer["notes"]).StartsWith("Update notes") &&
                 !((string)offer["notes"]).Contains("example") && !((string)offer["notes"]).Contains("<b>"),

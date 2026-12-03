@@ -1116,7 +1116,10 @@ async function refresh() {
         manualHost.textContent = manualHost.hidden ? '' : '手动添加主机 ' + state.address + ':' + state.streamingPort;
         byId('platform-support').textContent = state.supportLevel === 'experimental-basic'
             ? 'Windows 10 实验模式，声音跟随已关闭'
-            : state.supportLevel === 'basic' ? '基础模式，声音跟随需要 Windows 11 24H2' : '';
+            : state.supportLevel === 'basic'
+                ? (state.osBuild < 22000 ? 'Windows 10 基础模式' : 'Windows 11 基础模式') +
+                    '，声音跟随已关闭，需 Windows 11 24H2 或更新版本'
+                : state.supportLevel === 'full' ? '完整模式' : '';
         updateTouchMode();
         for (const control of pairControls) control.poll();
         updateCards();

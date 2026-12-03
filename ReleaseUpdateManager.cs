@@ -120,7 +120,8 @@ internal sealed class ReleaseUpdateManager : IDisposable
             var serializer = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
             var rows = serializer.Deserialize<ReleaseRow[]>(ReadText(catalog, RequestKind.Catalog, 8 * 1024 * 1024, 5000));
             if (rows == null) throw new InvalidDataException();
-            bool supportsWindowsX64 = Environment.Is64BitProcess && SupportsWindows11();
+            bool supportsWindowsX64 = Environment.Is64BitProcess &&
+                SupportsUpdates(WindowsEnvironment.NativeArchitecture(), WindowsEnvironment.Build());
             foreach (var row in rows)
             {
                 Version version;
@@ -265,13 +266,9 @@ internal sealed class ReleaseUpdateManager : IDisposable
         lock (gate) { state = next; message = detail; }
     }
 
-    private static bool SupportsWindows11()
+    internal static bool SupportsUpdates(string architecture, int build)
     {
-        int build;
-        object registeredBuild = Microsoft.Win32.Registry.GetValue(
-            @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber", null);
-        return Environment.OSVersion.Platform == PlatformID.Win32NT &&
-            int.TryParse(registeredBuild as string, out build) && build >= 22000;
+        return WindowsEnvironment.SupportLevel(architecture, build, false) != "blocked";
     }
 
     internal static bool TryStableVersion(string tag, out Version version)

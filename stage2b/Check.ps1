@@ -79,7 +79,7 @@ try {
     $routeExit = $LASTEXITCODE
     $routeResults | Where-Object { $_ -notlike 'STATE_VERSION *' }
     if ($routeExit) { throw "ReleaseUpdateChecks failed ($routeExit)." }
-    Confirm ($routeResults -ccontains 'STATE_VERSION 0.3.0') 'GET /state returns version 0.3.0'
+    Confirm ($routeResults -ccontains 'STATE_VERSION 0.4.0') 'GET /state returns version 0.4.0'
 } finally { if (!$server.HasExited) { Stop-Process -Id $server.Id } }
 
 # Read the real setup resource without starting the elevated setup entry point.
@@ -92,7 +92,7 @@ try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) 
 $extractedPanel = Join-Path $payload 'app\CameraPreview.exe'
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($extractedPanel).ProductVersion
 $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setupPath).ProductVersion
-Confirm ($version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
+Confirm ($version -eq '0.4.0' -and $version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
 Confirm (!(Test-Path -LiteralPath (Join-Path $payload 'app\virtual-camera')) -and
     !(Get-ChildItem -LiteralPath $payload -Recurse -File -Filter '*windowsdesktop-runtime*')) 'default setup omits camera component and .NET desktop runtime'
 $setupHash = (Get-FileHash -LiteralPath $setupPath).Hash

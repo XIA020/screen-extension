@@ -2025,10 +2025,13 @@ if (!$LegacyFixture) {
         $standin = Read-StandinState
         $plan = Select-ProductPorts $standin.listeners (Join-Path $productRoot 'sunshine.exe') (Join-Path $app 'CameraPreview.exe') $profile
         $build = if ($standin.osBuild) { [int]$standin.osBuild } else { 26100 }
-        $platform = Get-PlatformSupport 'x64' $build ([bool]$AllowExperimentalWin10)
-        $report = [pscustomobject]@{ Ports=$plan; Support=$platform.Level; Problems=@(); Isolation='dedicated' }
+        $architecture = if ($standin.architecture) { [string]$standin.architecture } else { 'x64' }
+        $platform = Get-PlatformSupport $architecture $build ([bool]$AllowExperimentalWin10)
+        $report = [pscustomobject]@{ Ports=$plan; Support=$platform.Level; Problems=@(); Isolation='dedicated'
+            OsBuild=$build; Architecture=$architecture; PlatformMessage=$platform.Message; GpuAdapters=@(); Warnings=@() }
         if ($legacy -and !$ownedLegacy) { $report.Isolation = 'coexist' }
         if ($platform.Level -eq 'blocked') { $report.Problems += $platform.Message }
+        else { $report.Warnings += Get-MttVddInstallHint }
         if (!$plan) { $report.Problems += '产品专属端口不可用。' }
     } else { $report = Get-InstallPreflight $legacy $ownedLegacy $ownedPrograms $false @() $profile ([bool]$AllowExperimentalWin10) }
     if ($product -and !$knownProduct) { $report.Problems += '产品服务名称已被其他程序占用。' }

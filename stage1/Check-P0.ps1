@@ -39,7 +39,8 @@ try {
             (Get-TabletText $legacy) -ceq $expect) "$($sample.Name) backup and lossless migration"
     }
 
-    Confirm ((Get-PlatformSupport 'x64' 19045).Level -eq 'blocked') 'native x64 Win10 blocked'
+    Confirm ((Get-PlatformSupport 'x64' 19041).Level -eq 'basic' -and
+        (Get-PlatformSupport 'x64' 19045).Level -eq 'basic') 'native x64 Win10 2004 and 22H2 basic'
     Confirm ((Get-PlatformSupport 'x64' 22000).Level -eq 'basic' -and (Get-PlatformSupport 'x64' 22631).Level -eq 'basic') 'Win11 21H2/23H2 basic'
     Confirm ((Get-PlatformSupport 'x64' 26100).Level -eq 'full') 'Win11 24H2 full'
     Confirm ((Get-PlatformSupport 'ARM64' 26100).Level -eq 'blocked') 'ARM64 host with emulated x64 process blocked'

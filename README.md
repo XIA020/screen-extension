@@ -4,8 +4,8 @@
 
 ## 安装和连接
 
-1. 在 Windows 11 x64 电脑运行 `TabletDisplay-Setup.exe`。安装虚拟显示驱动可能需要管理员权限和重启。
-2. 在安卓设备安装 `TabletDisplay-Android-12.10.apk`。
+1. 在受支持的 x64 电脑上以管理员身份运行 `TabletDisplay-Setup-v0.4.0.exe`。首次安装虚拟显示驱动（MttVDD）时，若 Windows 安全中心提示发布者为 SignPath Foundation，点击「安装」即可继续。
+2. 在安卓设备安装 `TabletDisplay-Android-12.11.apk`。
 3. 选择网络连接方式。无线连接时，在 Windows 开启移动热点，让手机或平板加入该热点，然后点「扫描网络上的设备」。有线连接时，用数据线连接电脑，在安卓系统开启「USB 共享网络」（无需开启 Windows 移动热点），稍候片刻待网络就绪，然后点「扫描 USB 设备」。若设备系统无此入口（如 MatePad），请改用无线热点。
 4. 让安卓应用停在首页。在 Windows「屏幕扩展控制台」的「设备」页选择设备并点「连接」。首次请在安卓端确认，再把它显示的配对码输入电脑控制台。
 5. 连接后可在设备卡调整桌面分辨率、桌面刷新率、串流帧率、声音和摄像头。摄像头组件默认未安装，可在设备卡点击「下载并安装摄像头组件」。安装完成后可直接开启摄像头。在「屏幕排列」页调整屏幕位置。
@@ -18,18 +18,31 @@
 
 对于宽屏手机，安卓端可以选择「视频分辨率 → 原生全屏」，Windows 对应副屏可选「2200×1000 · 手机宽屏」。此组合在 GT6 上通过显示验证。
 
+
+## 系统要求
+
+| 系统 | 支持模式 |
+| --- | --- |
+| Windows 11 24H2 及更新版本，原生 x64 | 完整模式，声音跟随需要可用的 VB-CABLE |
+| Windows 11 21H2–23H2，原生 x64 | 基础模式，关闭声音跟随和 VB-CABLE 自动安装 |
+| Windows 10 2004–22H2（Build 19041 起，IddCx 1.5），原生 x64 | 基础模式，关闭声音跟随和 VB-CABLE 自动安装。移动热点可用性取决于网卡、驱动与系统策略 |
+| Windows 10 1903/1909（Build 18362–19040），原生 x64 | 默认拦截，可用 `--allow-experimental-win10` 试用基础模式 |
+| Build 低于 18362，或原生 x86、ARM64 | 不支持 |
+
+虚拟摄像头仅支持 Windows 11 x64。Windows v0.4.0 对应安卓 12.11（324），支持隔离主路端口组 `48989/50989/52989`。
+
 ## 更新
 
 控制台启动后会在后台检查正式版，也可点「检查更新」查看当前版本和检查状态。发现兼容新版时，可查看更新说明并选择「更新」或「稍后」。确认后才下载并校验。串流期间可完成下载和校验，待两路串流都结束后点「继续安装」。原地更新保留配对、配置和已安装的摄像头组件。Android 端须覆盖安装同签名 APK，以保留配对和数据。
 
-Windows 正式发行使用稳定的语义化版本标签，如 `v0.3.1`，附带 `TabletDisplay-Setup.exe` 或 `TabletDisplay-Setup-win-x64.exe` 以及同一发行的 `SHA256SUMS.txt`。发版前将 `AppVersion.cs` 调整为对应版本，再构建 Windows 安装包。
+Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.1`，附带 `TabletDisplay-Setup.exe` 或 `TabletDisplay-Setup-win-x64.exe` 以及同一发行的 `SHA256SUMS.txt`。发版前将 `AppVersion.cs` 调整为对应版本，再构建 Windows 安装包。
 
 ## 构建
 
 克隆仓库后运行 `git submodule update --init --recursive`，获取安卓串流组件的固定版本。
 
 - Windows 安装包需要 Windows PowerShell 5.1和 .NET Framework 的 C# 编译器。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Setup.ps1 -Destination .\TabletDisplay-Setup.exe -LiveHostRuntime <已验证的 Sunshine 运行时目录>`。脚本编译控制台，并下载及验证固定版本的主程序依赖。自定义 Sunshine 运行时的固定源码、补丁和构建参数见 [源码说明](installer/live-audio-host/source/SOURCE-NOTICE.md)。
-- Android 需要 JDK 17、Android SDK 和 `tablet-client/app/build.gradle` 指定的 NDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-AndroidRelease.ps1 -Destination .\TabletDisplay-Android-12.10.apk`。首次构建会为当前 Windows 用户生成本地签名密钥。覆盖更新需要沿用原有签名。
+- Android 需要 JDK 17、Android SDK 和 `tablet-client/app/build.gradle` 指定的 NDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-AndroidRelease.ps1 -Destination .\TabletDisplay-Android-12.11.apk`。首次构建会为当前 Windows 用户生成本地签名密钥。覆盖更新需要沿用原有签名。
 
 ## 验证范围
 

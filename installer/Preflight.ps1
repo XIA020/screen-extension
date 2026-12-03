@@ -1,17 +1,26 @@
 ﻿function Get-PlatformSupport([string]$Architecture, [int]$Build, [bool]$AllowExperimentalWin10 = $false) {
     if ($Architecture -ne 'x64') {
-        return @{ Level = 'blocked'; Message = "原生架构为 $Architecture。虚拟显示驱动仅支持原生 x64，请使用 x64 Windows 11 电脑。" }
+        return @{ Level = 'blocked'; Message = "原生架构为 $Architecture。虚拟显示驱动仅支持原生 x64，请使用 Windows 10 2004 或更新版本的 x64 电脑。" }
     }
-    if ($Build -ge 18362 -and $Build -lt 22000 -and $AllowExperimentalWin10) {
+    if ($Build -ge 18362 -and $Build -lt 19041 -and $AllowExperimentalWin10) {
         return @{ Level = 'experimental-basic'; Message = 'Windows 10 实验准入已启用。仅提供基础扩展屏，关闭 VB-CABLE 自动安装与声音跟随，移动热点取决于网卡、驱动与策略。' }
     }
+    if ($Build -lt 19041) {
+        $message = '请升级至 Windows 10 2004 或更新版本后安装。'
+        if ($Build -ge 18362) { $message += '如需试用，可用 --allow-experimental-win10 启动安装程序。' }
+        return @{ Level = 'blocked'; Message = $message }
+    }
     if ($Build -lt 22000) {
-        return @{ Level = 'blocked'; Message = '当前系统低于 Windows 11 安装门槛。Windows 10 x64 暂未开放安装，请升级至 Windows 11。' }
+        return @{ Level = 'basic'; Message = 'Windows 10 基础模式。已关闭声音跟随与 VB-CABLE 自动安装。声音跟随需要 Windows 11 24H2 或更新版本；移动热点取决于网卡驱动与策略。' }
     }
     if ($Build -lt 26100) {
-        return @{ Level = 'basic'; Message = '支持基础屏幕扩展。声音跟随自动关闭，升级至 Windows 11 24H2 或更新版本可启用。' }
+        return @{ Level = 'basic'; Message = 'Windows 11 基础模式。已关闭声音跟随与 VB-CABLE 自动安装。声音跟随需要 Windows 11 24H2 或更新版本。' }
     }
     return @{ Level = 'full'; Message = '支持屏幕扩展与声音跟随。声音跟随还需要可用的 VB-CABLE。' }
+}
+
+function Get-MttVddInstallHint {
+    '首次安装虚拟显示驱动（MttVDD）时，若 Windows 安全中心提示发布者为 SignPath Foundation，点击「安装」即可继续。'
 }
 
 function Get-PortConflicts($Listeners, [string[]]$AllowedPrograms, [int[]]$Ports) {
@@ -79,6 +88,7 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
         $problems.Add('无法完成进程和端口占用检查。请以管理员身份重试并检查 Windows 网络管理服务。')
     }
 
+    if ($support.Level -ne 'blocked') { $warnings.Add((Get-MttVddInstallHint)) }
     if ($coexist) { $warnings.Add('已检测到其他 Sunshine，将启用隔离模式共存。现有 Sunshine 服务和配置会保留。') }
     $iddCx = if ($build -ge 22000) { '1.6+' } elseif ($build -ge 19041) { '1.5' } elseif ($build -ge 18362) { '1.4' }
     $iddCxFile = Join-Path $env:SystemRoot 'System32\drivers\UMDF\IddCx.dll'
@@ -96,7 +106,8 @@ function Get-InstallPreflight($Service, [bool]$ServiceAllowed, [string[]]$OwnedP
 
 function Format-InstallPreflight($Result) {
     $gpu = if ($Result.GpuAdapters.Count) { $Result.GpuAdapters -join '、' } else { '未发现' }
-    $lines = @("Windows Build $($Result.OsBuild) · 原生 $($Result.Architecture)", $Result.PlatformMessage, "显卡：$gpu")
+    $lines = @("Windows Build $($Result.OsBuild) · 原生 $($Result.Architecture)", "显卡：$gpu")
+    if ($Result.PlatformMessage -and $Result.PlatformMessage -notin $Result.Problems) { $lines += $Result.PlatformMessage }
     if ($Result.Problems.Count) { $lines += $Result.Problems } else { $lines += '权限、串流服务与端口检查已通过。' }
     if ($Result.Ports) { $lines += "隔离端口：主路 $($Result.Ports.Primary)，副路 $($Result.Ports.Secondary)，伴随通道 $($Result.Ports.Companion)。" }
     $lines += $Result.Warnings

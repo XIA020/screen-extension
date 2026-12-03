@@ -29,7 +29,8 @@ Confirm ($ports.Primary -eq 50989 -and $ports.Secondary -eq 51089 -and $ports.Co
 $all = @(48996,50996,52996 | ForEach-Object { @{Port=$_;Protocol='TCP';Path='C:\Unrelated\app.exe'} })
 Confirm (!(Select-ProductPorts $all 'C:\Product\sunshine.exe' 'C:\Product\CameraPreview.exe' $null)) 'preflight exhausts all product port groups before blocking'
 Confirm ((Get-PlatformSupport x64 26100).Level -eq 'full' -and (Get-PlatformSupport x64 22631).Level -eq 'basic') 'PowerShell gates Windows 11 audio by build'
-Confirm ((Get-PlatformSupport x64 19045).Level -eq 'blocked' -and (Get-PlatformSupport x64 19045 $true).Level -eq 'experimental-basic' -and
+Confirm ((Get-PlatformSupport x64 18362).Level -eq 'blocked' -and (Get-PlatformSupport x64 18362 $true).Level -eq 'experimental-basic' -and
+    (Get-PlatformSupport x64 19040).Level -eq 'blocked' -and (Get-PlatformSupport x64 19041 $true).Level -eq 'basic' -and
     (Get-PlatformSupport x64 17763 $true).Level -eq 'blocked') 'PowerShell explicit Win10 admission floor'
 Confirm ((Get-PlatformSupport ARM64 26100 $true).Level -eq 'blocked' -and (Get-PlatformSupport x86 26100 $true).Level -eq 'blocked') 'PowerShell gates physical architecture before OS'
 
@@ -73,17 +74,34 @@ $foreign = @{Exists=$true;PathName='"C:\Program Files\Sunshine\tools\sunshinesvc
 $foreignRule = @{Name='Sunshine-TCP';Program='C:\Program Files\Sunshine\sunshine.exe'}
 Write-State $clean @{osBuild=19045;service=$foreign;firewallRules=@($foreignRule)
     listeners=@(@{Port=47989;Protocol='TCP';Path=$foreignRule.Program},@{Port=48998;Protocol='TCP';Path='C:\Other\app.exe'})}
-$null = Run-Installer $clean 1 @('-PreflightOnly')
-$preflight = (Run-Installer $clean 0 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
-Confirm ($preflight.Isolation -eq 'coexist' -and $preflight.Ports.Primary -eq 50989 -and $preflight.Support -eq 'experimental-basic' -and !(Read-State $clean).productService) 'isolated preflight is read-only and detects foreign Sunshine plus companion collision'
-$null = Run-Installer $clean 0 @('-AllowExperimentalWin10')
+$original = Read-State $clean
+foreach ($build in 19041,19045) {
+    $original.osBuild = $build
+    Write-State $clean $original
+    $preflight = (Run-Installer $clean 0 @('-PreflightOnly')) -join [Environment]::NewLine | ConvertFrom-Json
+    Confirm ($preflight.Isolation -eq 'coexist' -and $preflight.Ports.Primary -eq 50989 -and $preflight.Support -eq 'basic' -and
+        $preflight.Problems.Count -eq 0 -and $preflight.PlatformMessage -match '已关闭声音跟随与 VB-CABLE 自动安装' -and
+        (Format-InstallPreflight $preflight) -match 'SignPath Foundation' -and !(Read-State $clean).productService) "Win10 $build defaults to basic with driver prompt and read-only port checks"
+}
+$legacyPlatform = New-Item -ItemType Directory -Path (Join-Path $box 'platform')
+Write-State $legacyPlatform.FullName @{osBuild=18362}
+$blocked = (Run-Installer $legacyPlatform.FullName 1 @('-PreflightOnly')) -join [Environment]::NewLine | ConvertFrom-Json
+$experimental = (Run-Installer $legacyPlatform.FullName 0 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
+Confirm ($blocked.Support -eq 'blocked' -and $experimental.Support -eq 'experimental-basic' -and
+    @((Format-InstallPreflight $blocked) -split [regex]::Escape([Environment]::NewLine) | Where-Object { $_ -eq $blocked.PlatformMessage }).Count -eq 1) 'Win10 1903 shows a single refusal and requires the experimental switch'
+foreach ($architecture in 'x86','ARM64') {
+    Write-State $legacyPlatform.FullName @{osBuild=26100;architecture=$architecture}
+    $blocked = (Run-Installer $legacyPlatform.FullName 1 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
+    Confirm ($blocked.Support -eq 'blocked' -and $blocked.PlatformMessage -like "原生架构为 $architecture。虚拟显示驱动仅支持原生 x64*") "native $architecture rejected with intact Chinese"
+}
+$null = Run-Installer $clean 0 @()
 $installed = Get-TabletText (Join-Path $clean 'ProgramFiles\TabletDisplay\managed.json') | ConvertFrom-Json
 $state = Read-State $clean
 Confirm ($state.productService.Name -eq 'TabletDisplayHostService' -and $state.service.PathName -eq $foreign.PathName -and
     $state.service.Status -eq 'Running' -and $installed.primaryPort -eq 50989 -and $installed.secondaryPort -eq 51089 -and
     (Get-TabletText $installed.sunshineConfig) -match 'live_audio_source_switch = disabled' -and
-    !($state.history -match 'Start-Service:SunshineService|Stop-Service:SunshineService|msiexec')) 'independent experimental install avoids MSI and leaves foreign service running'
-$null = Run-Installer $clean 0 @('-AllowExperimentalWin10')
+    !($state.history -match 'Start-Service:SunshineService|Stop-Service:SunshineService|msiexec|VBCable')) 'independent basic install avoids VB-CABLE and leaves foreign service running'
+$null = Run-Installer $clean 0 @()
 $state = Read-State $clean
 Confirm ($state.productService.State -eq 'Running' -and $state.service.Status -eq 'Running' -and
     @($state.history -match '^Create:TabletDisplayHostService$').Count -eq 1) 'reinstall restarts product service without recreating it or touching third-party service'

@@ -16,10 +16,10 @@ const element = id => {
     }
     return elements.get(id);
 };
-const idle = {currentVersion: '0.3.0', state: 'offline', message: '当前离线', canApply: false};
+const idle = {currentVersion: '0.4.0', state: 'offline', message: '当前离线', canApply: false};
 const offered = {
     ...idle, state: 'available', message: '有可用的正式更新', canApply: true, remind: true,
-    newVersion: '0.3.1', notes: '<strong>Update</strong>', androidHint: '覆盖安装同签名 APK', androidVersion: '12.10'
+    newVersion: '0.4.1', notes: '<strong>Update</strong>', androidHint: '覆盖安装同签名 APK', androidVersion: '12.11'
 };
 
 (async () => {

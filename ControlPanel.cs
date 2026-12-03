@@ -522,8 +522,10 @@ internal sealed class ControlPanel : IDisposable
                     state["address"] = owner.LocalAddress;
                     state["version"] = AppVersion.Number;
                     state["streamingPort"] = primaryBasePort;
+                    int osBuild = WindowsEnvironment.Build();
+                    state["osBuild"] = osBuild;
                     state["supportLevel"] = WindowsEnvironment.SupportLevel(WindowsEnvironment.NativeArchitecture(),
-                        WindowsEnvironment.Build(), hostIsolation == "coexist" || hostIsolation == "dedicated");
+                        osBuild, hostIsolation == "coexist" || hostIsolation == "dedicated");
                     state["cameraAddon"] = owner.CameraAddon.Describe();
                     state["startupPending"] = owner.StartupPending;
                     state["startupFailed"] = owner.StartupFailed;

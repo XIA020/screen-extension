@@ -19,9 +19,12 @@ internal static class P1Checks
               WindowsEnvironment.SupportsAudioFollow("x64", 26100), "Win11 24H2 enables audio follow");
         Check(WindowsEnvironment.SupportLevel("x64", 22631, false) == "basic" &&
               !WindowsEnvironment.SupportsAudioFollow("x64", 22631), "Win11 23H2 disables audio follow");
-        Check(WindowsEnvironment.SupportLevel("x64", 19045, false) == "blocked" &&
-              WindowsEnvironment.SupportLevel("x64", 19045, true) == "experimental-basic" &&
-              !WindowsEnvironment.SupportsAudioFollow("x64", 19045), "Win10 admission requires explicit experimental option");
+        Check(WindowsEnvironment.SupportLevel("x64", 19041, false) == "basic" &&
+              WindowsEnvironment.SupportLevel("x64", 19045, false) == "basic" &&
+              !WindowsEnvironment.SupportsAudioFollow("x64", 19045), "Win10 2004 and 22H2 default to basic with no audio follow");
+        Check(WindowsEnvironment.SupportLevel("x64", 18362, false) == "blocked" &&
+              WindowsEnvironment.SupportLevel("x64", 18362, true) == "experimental-basic",
+              "Win10 1903 admission requires the experimental option");
         Check(WindowsEnvironment.SupportLevel("ARM64", 26100, true) == "blocked" &&
               WindowsEnvironment.SupportLevel("x86", 26100, true) == "blocked", "native ARM64 and x86 remain blocked");
 

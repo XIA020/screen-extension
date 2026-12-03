@@ -53,7 +53,7 @@ public static class WindowsEnvironment
     {
         if (architecture != "x64") return "blocked";
         if (SupportsAudioFollow(architecture, build)) return "full";
-        if (build >= 22000) return "basic";
+        if (build >= 19041) return "basic";
         return experimentalWin10 && build >= 18362 ? "experimental-basic" : "blocked";
     }
 

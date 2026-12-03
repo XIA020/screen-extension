@@ -32,7 +32,7 @@ const server = http.createServer((request, response) => {
                     scenario === 'wrong-source' ? {name: packageName, browser_download_url: 'http://example.invalid/setup.exe'} :
                         asset(packageName, 'package'),
                 ...(scenario === 'missing-list' ? [] : [asset('SHA256SUMS.txt', 'sums')]),
-                asset('TabletDisplay-Android-v12.10.apk', 'android')
+                asset('TabletDisplay-Android-v12.11.apk', 'android')
             ],
             ...flags
         });
@@ -40,17 +40,17 @@ const server = http.createServer((request, response) => {
             row('v8.0.0', {draft: true}),
             row('v7.0.0', {prerelease: true}),
             row('v6.0.0-rc.1'),
-            row('v0.3.1'),
-            row('0.3.0')
+            row('v0.4.1'),
+            row('0.4.0')
         ];
         if (scenario === '503' || scenario === '404') {
             response.writeHead(Number(scenario));
             return response.end();
         }
-        if (scenario === 'current') catalog = [row('v0.3.0'), row('0.2.9')];
+        if (scenario === 'current') catalog = [row('v0.4.0'), row('0.2.9')];
         if (scenario === 'only-test') catalog = catalog.slice(0, 3);
         if (scenario === 'empty') catalog = [];
-        if (scenario === 'wrong-version') catalog = [row('v0.3.2')];
+        if (scenario === 'wrong-version') catalog = [row('v0.4.2')];
         if (scenario === 'timeout') return;
         const send = () => response.end(JSON.stringify(catalog));
         return scenario === 'slow' ? setTimeout(send, 1400) : send();

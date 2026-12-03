@@ -7,6 +7,6 @@ using System.Reflection;
 
 internal static class AppVersion
 {
-    internal const string Number = "0.3.0";
+    internal const string Number = "0.4.0";
     internal static readonly Version Current = new Version(Number);
 }
