@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>屏幕扩展控制台</title>
 <style>
+#diagnostic-dialog { width: min(680px, 90vw); max-height: 90vh; box-sizing: border-box; }
+#diagnostic-dialog label { display: block; margin: .6em 0; }
+#diagnostic-dialog textarea, #diagnostic-dialog input { display: block; width: 100%; box-sizing: border-box; }
+#diagnostic-json { max-height: 32vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 :root{color-scheme:dark;font:15px "Inter","Microsoft YaHei UI",sans-serif;background:#171819;color:#eee}
 body{margin:0 auto;max-width:1200px;padding:32px clamp(16px,3vw,36px)}
 h1{font-size:28px;margin:0 0 22px}
@@ -112,6 +117,7 @@ p{color:#bbbdc2;margin-bottom:12px}
   <button id="release-check" type="button">检查正式版</button>
   <button id="release-check-beta" type="button">手动检查内测版</button>
   <button id="diagnostics-download" type="button">导出脱敏诊断</button>
+  <button id="diagnostics-upload" type="button">上传诊断反馈</button>
   <span id="diagnostics-status" role="status"></span>
   <details id="release-details">
     <summary id="release-summary">更新状态</summary>
@@ -225,6 +231,22 @@ p{color:#bbbdc2;margin-bottom:12px}
 </section>
 
 <p id="notice" role="status"></p><p id="reconnect-stage" role="status" hidden></p>
+<dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
+  <h2 id="diagnostic-title">上传诊断反馈</h2>
+  <label>简单描述遇到的问题（可选）
+    <textarea id="diagnostic-note" rows="2" maxlength="500"></textarea>
+  </label>
+  <label>微信/QQ/群昵称（可选）
+    <input id="diagnostic-contact" maxlength="120" autocomplete="off">
+  </label>
+  <p id="diagnostic-preview-size"></p>
+  <pre id="diagnostic-json" aria-label="完整上传 JSON" tabindex="0"></pre>
+  <p id="diagnostic-message" role="status"></p>
+  <button id="diagnostic-preview" type="button">生成预览</button>
+  <button id="diagnostic-confirm" type="button" disabled>确认上传</button>
+  <button id="diagnostic-copy" type="button" hidden>一键复制反馈码</button>
+  <button id="diagnostic-close" type="button">关闭</button>
+</dialog>
 <script>
 const byId = id => document.getElementById(id);
 let audioMode = {}, audioStatusRevision = 0, audioWrites = 0;
@@ -265,11 +287,116 @@ byId('diagnostics-download').addEventListener('click', async event => {
         button.disabled = false;
     }
 });
+const diagnosticDialog = byId('diagnostic-dialog');
+const diagnosticNote = byId('diagnostic-note');
+const diagnosticContact = byId('diagnostic-contact');
+const diagnosticConfirm = byId('diagnostic-confirm');
+const diagnosticMessage = byId('diagnostic-message');
+const diagnosticCopy = byId('diagnostic-copy');
+const diagnosticPreview = byId('diagnostic-preview');
+let diagnosticTicket, diagnosticCode, diagnosticBusy = false, diagnosticRevision = 0;
+
+function clearDiagnosticPreview() {
+    diagnosticRevision++;
+    diagnosticTicket = null;
+    diagnosticConfirm.disabled = true;
+    byId('diagnostic-json').textContent = '';
+    byId('diagnostic-preview-size').textContent = '';
+}
+
+async function postDiagnostic(action, data) {
+    const response = await fetch(endpoint('diagnostics/' + action), {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
+    });
+    if (response.status === 413) throw new Error('输入内容超过大小限制。');
+    if (response.status === 403) throw new Error('控制台访问验证失败，请重新打开控制台。');
+    return response.json();
+}
+
+async function previewDiagnostic() {
+    const revision = diagnosticRevision;
+    diagnosticPreview.disabled = true;
+    diagnosticMessage.textContent = '正在生成预览…';
+    try {
+        const {preview, ticket} = await postDiagnostic('upload-preview', {
+            note: diagnosticNote.value, contact: diagnosticContact.value
+        });
+        if (revision !== diagnosticRevision) return;
+        diagnosticMessage.textContent = preview.IsValid ? '' : preview.Message + ' 可改用本地导出。';
+        byId('diagnostic-preview-size').textContent = preview.Utf8ByteCount + ' / 65,536 字节';
+        byId('diagnostic-json').textContent = preview.Json || '';
+        diagnosticTicket = ticket;
+        diagnosticConfirm.disabled = !ticket;
+    } catch (error) {
+        if (revision === diagnosticRevision)
+            diagnosticMessage.textContent = '无法生成预览。' + error.message + ' 可改用本地导出。';
+    } finally {
+        diagnosticPreview.disabled = false;
+    }
+}
+
+byId('diagnostics-upload').addEventListener('click', () => {
+    diagnosticDialog.showModal();
+    previewDiagnostic();
+});
+[diagnosticNote, diagnosticContact].forEach(input => input.addEventListener('input', () => {
+    clearDiagnosticPreview();
+    diagnosticMessage.textContent = '内容已修改，请重新生成预览。';
+}));
+diagnosticPreview.addEventListener('click', () => {
+    clearDiagnosticPreview();
+    diagnosticCopy.hidden = true;
+    previewDiagnostic();
+});
+diagnosticConfirm.addEventListener('click', async () => {
+    if (!diagnosticTicket || diagnosticBusy) return;
+    const ticket = diagnosticTicket;
+    diagnosticTicket = null;
+    diagnosticBusy = true;
+    diagnosticConfirm.disabled = diagnosticPreview.disabled = diagnosticNote.disabled = diagnosticContact.disabled = true;
+    byId('diagnostic-close').disabled = true;
+    diagnosticMessage.textContent = '正在上传…';
+    try {
+        const result = await postDiagnostic('upload', {ticket});
+        if (result.Success) {
+            diagnosticCode = result.Code;
+            diagnosticMessage.textContent = '反馈码 ' + diagnosticCode + '，有效期 30 天。';
+            diagnosticCopy.hidden = false;
+        } else {
+            const wait = result.ErrorCode === 'rate_limited' && result.RetryAfterSeconds != null ?
+                ' 请等待 ' + result.RetryAfterSeconds + ' 秒。' : '';
+            diagnosticMessage.textContent = result.Message + wait + ' 可改用本地导出。';
+        }
+    } catch (error) {
+        diagnosticMessage.textContent = '上传失败。' + error.message + ' 可改用本地导出。';
+    } finally {
+        diagnosticBusy = false;
+        diagnosticPreview.disabled = diagnosticNote.disabled = diagnosticContact.disabled = false;
+        byId('diagnostic-close').disabled = false;
+    }
+});
+diagnosticCopy.addEventListener('click', async () => {
+    try {
+        await navigator.clipboard.writeText(diagnosticCode);
+        diagnosticMessage.textContent = '已复制反馈码 ' + diagnosticCode + '，有效期 30 天。';
+    } catch {
+        diagnosticMessage.textContent = '请手动复制反馈码 ' + diagnosticCode + '，有效期 30 天。';
+    }
+});
+byId('diagnostic-close').addEventListener('click', () => diagnosticDialog.close());
+diagnosticDialog.addEventListener('cancel', event => { if (diagnosticBusy) event.preventDefault(); });
+diagnosticDialog.addEventListener('close', () => {
+    clearDiagnosticPreview();
+    diagnosticNote.value = diagnosticContact.value = diagnosticMessage.textContent = '';
+    diagnosticCopy.hidden = true;
+    diagnosticCode = null;
+});
 const releaseDetails = byId('release-details');
 let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0, lastReleaseReminder;
 function showRelease(status) {
     releaseSnapshot = status;
-    byId('release-version').textContent = '当前版本 ' + status.currentVersion + (status.currentChannel ? '（' + status.currentChannel + '）' : '');
+    const channel = status.currentChannel === 'beta' ? '内测' : status.currentChannel === 'stable' ? '正式' : '';
+    byId('release-version').textContent = '当前版本 ' + status.currentVersion + (channel ? '（' + channel + '）' : '');
     const reminder = status.remind ? status.newVersion : null;
     if (reminder && reminder !== lastReleaseReminder) releaseDetails.open = true;
     lastReleaseReminder = reminder;

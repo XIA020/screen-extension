@@ -178,7 +178,7 @@ foreach ($fail in $false,$true) {
 }
 
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs',
+$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs',
     'CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs',
     'NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
 $libs = 'System.Drawing','System.Windows.Forms','System.Management','System.Web','System.Web.Extensions','System.Security',

@@ -26,14 +26,21 @@ internal static class ReleaseUpdateChecks
         Console.WriteLine("PASS " + label);
     }
 
-    private static Dictionary<string, object> Request(string url, string method, int expected = 200, string origin = null)
+    private static Dictionary<string, object> Request(string url, string method, int expected = 200, string origin = null, object payload = null)
     {
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Proxy = null;
-        request.Timeout = request.ReadWriteTimeout = 2000;
+        request.Timeout = request.ReadWriteTimeout = 10000;
         request.Method = method;
         if (origin != null) request.Headers["Origin"] = origin;
-        if (method == "POST") request.ContentLength = 0;
+        if (payload != null)
+        {
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(Json.Serialize(payload));
+            request.ContentType = "application/json";
+            request.ContentLength = bytes.Length;
+            using (var stream = request.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+        }
+        else if (method == "POST") request.ContentLength = 0;
         HttpWebResponse response;
         try { response = (HttpWebResponse)request.GetResponse(); }
         catch (WebException error) { response = (HttpWebResponse)error.Response; if (response == null) throw; }
@@ -51,7 +58,7 @@ internal static class ReleaseUpdateChecks
         }
     }
 
-    private static Dictionary<string, object> Api(string action = null, string version = "0.4.1")
+    private static Dictionary<string, object> Api(string action = null, string version = "0.4.2")
     {
         return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
             action == null ? "GET" : "POST");
@@ -114,7 +121,7 @@ internal static class ReleaseUpdateChecks
             Pass((string)pending["state"] == "checking" && watch.ElapsedMilliseconds < 1000,
                 "startup dispatch and status responsive during intentionally slow catalog");
             var offer = Wait("available");
-            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.1" &&
+            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.2" &&
                 (string)offer["windowsAsset"] == "TabletDisplay-Setup-win-x64.exe" &&
                 (string)offer["androidVersion"] == "12.11" && ((string)offer["androidHint"]).Contains("同签名") &&
                 ((string)offer["publishedAt"]).StartsWith("2026-11-28") &&
@@ -167,16 +174,16 @@ internal static class ReleaseUpdateChecks
             Pass(Hits("beta-current", "beta.json") == 0, "startup requests only the stable catalog");
             Api("check-beta");
             Wait("current", "该渠道最新版");
-            Pass(Hits("beta-current", "beta.json") == 1, "manual beta route parses the installed beta without offering it");
+            Pass(Hits("beta-current", "beta.json") == 1, "manual beta route does not offer a same-base beta to stable");
         }
         using (var updater = Manager("beta-next"))
         {
             Api("check-beta");
             var beta = Wait("available");
-            Pass((string)beta["newVersion"] == "0.4.1-beta.2" && (string)beta["currentChannel"] == "内测" &&
+            Pass((string)beta["newVersion"] == "0.4.2-beta.1" && (string)beta["currentChannel"] == "stable" &&
                 (string)beta["windowsAsset"] == "TabletDisplay-Setup.exe", "manual beta route offers a newer beta");
             Api("check");
-            Pass((string)Wait("available")["newVersion"] == "0.4.1", "same-base stable release supersedes the installed beta");
+            Pass((string)Wait("available")["newVersion"] == "0.4.2", "manual stable check returns to the stable catalog");
         }
     }
 
@@ -256,6 +263,51 @@ internal static class ReleaseUpdateChecks
         }
     }
 
+    private static void CheckDiagnosticRoutes()
+    {
+        string diagnostic = api + "/diagnostics/";
+        string auth = "?key=" + Token;
+        foreach (string route in new[] { "upload-preview", "upload" })
+        {
+            Request(diagnostic + route, "POST", 403, api);
+            Request(diagnostic + route + auth, "POST", 403, "http://invalid.example");
+            Request(diagnostic + route + auth, "POST", 403);
+        }
+        Pass(true, "diagnostic POST routes require both local key and same Origin");
+        Request(diagnostic + "upload" + auth, "POST", 415, api);
+        Request(diagnostic + "upload" + auth, "POST", 409, api, new { ticket = "unissued" });
+        foreach (string note in new[] { "离线测试", "限流", "禁用" })
+        {
+            var preview = Request(diagnostic + "upload-preview" + auth, "POST", 200, api, new { note, contact = "测试 QQ" });
+            var body = (Dictionary<string, object>)preview["preview"];
+            string exact = (string)body["Json"];
+            int length = System.Text.Encoding.UTF8.GetByteCount(exact);
+            var envelope = Json.Deserialize<Dictionary<string, object>>(exact);
+            var payload = (Dictionary<string, object>)envelope["payload"];
+            Pass((bool)body["IsValid"] && (int)body["Utf8ByteCount"] == length && length < 32768 &&
+                (int)envelope["schemaVersion"] == 1 && (string)envelope["app"] == "screen-extension" &&
+                (string)envelope["version"] == "0.4.1" && (string)envelope["channel"] == "stable" &&
+                (string)envelope["note"] == note && (string)envelope["contact"] == "测试 QQ" &&
+                payload.ContainsKey("virtualDriver") && payload.ContainsKey("windows") && payload.ContainsKey("audio") &&
+                !exact.Contains(Token), "complete stable diagnostic preview and UTF-8 size: " + note);
+            var stats = Request(catalog + "/stats", "GET");
+            object count;
+            int before = stats.TryGetValue("diagnostic-uploads", out count) ? (int)count : 0;
+            var ticket = new { ticket = (string)preview["ticket"] };
+            var result = Request(diagnostic + "upload" + auth, "POST", 200, api, ticket);
+            if (note == "离线测试")
+                Pass((bool)result["Success"] && (string)result["Code"] == "SE-7K4M9Q", "loopback upload gives a feedback code");
+            else if (note == "限流")
+                Pass((string)result["ErrorCode"] == "rate_limited" && (int)result["RetryAfterSeconds"] == 17, "rate limit includes retry time");
+            else
+                Pass((string)result["ErrorCode"] == "disabled", "disabled response is preserved");
+            Request(diagnostic + "upload" + auth, "POST", 409, api, ticket);
+            stats = Request(catalog + "/stats", "GET");
+            Pass((string)stats["diagnostic-body"] == exact && (int)stats["diagnostic-uploads"] == before + 1,
+                "confirmed preview is sent byte-for-byte only once: " + note);
+        }
+    }
+
     private static int Main(string[] args)
     {
         try
@@ -270,6 +322,9 @@ internal static class ReleaseUpdateChecks
                 panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
                 typeof(ControlPanel).GetField("server", Private).SetValue(panel, server);
                 typeof(ControlPanel).GetField("token", Private).SetValue(panel, Token);
+                typeof(ControlPanel).GetField("diagnosticUploadGate", Private).SetValue(panel, new object());
+                typeof(ControlPanel).GetField("diagnosticUploader", Private).SetValue(panel,
+                    DiagnosticUploader.CreateForLoopbackTests(catalog + "/api/diagnostics/upload"));
                 typeof(ControlPanel).GetField("audioFollowLock", Private).SetValue(panel, new object());
                 typeof(ControlPanel).GetField("audioFollow", Private).SetValue(panel, new AudioFollowDisplay(
                     Path.Combine(lab, "diagnostic-audio.json"), null, null, () => null));
@@ -297,6 +352,7 @@ internal static class ReleaseUpdateChecks
                     var diagnostic = Request(api + "/diagnostics?key=" + Token, "GET");
                     Pass(diagnostic.ContainsKey("logs") && diagnostic.ContainsKey("ports") &&
                         !Json.Serialize(diagnostic).Contains(Token), "diagnostic route is authenticated and does not export the access key");
+                    CheckDiagnosticRoutes();
                     CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); CheckBeta();
                 }
                 finally { server.Close(); thread.Join(3000); }

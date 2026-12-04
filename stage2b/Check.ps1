@@ -42,7 +42,7 @@ Confirm ($LASTEXITCODE -eq 0) 'node --check check-ui.js'
 & node $uiCheck (Join-Path $root 'ControlPanel.html')
 if ($LASTEXITCODE) { throw 'Offline UI checks failed.' }
 
-$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs',
+$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs',
     'ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs',
     'LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
 $refs = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll',
@@ -79,7 +79,7 @@ try {
     $routeExit = $LASTEXITCODE
     $routeResults | Where-Object { $_ -notlike 'STATE_VERSION *' }
     if ($routeExit) { throw "ReleaseUpdateChecks failed ($routeExit)." }
-    Confirm ($routeResults -ccontains 'STATE_VERSION 0.4.1-beta.1') 'GET /state returns version 0.4.1-beta.1'
+    Confirm ($routeResults -ccontains 'STATE_VERSION 0.4.1') 'GET /state returns version 0.4.1'
 } finally { if (!$server.HasExited) { Stop-Process -Id $server.Id } }
 
 # Read the real setup resource without starting the elevated setup entry point.
@@ -92,7 +92,7 @@ try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) 
 $extractedPanel = Join-Path $payload 'app\CameraPreview.exe'
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($extractedPanel).ProductVersion
 $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setupPath).ProductVersion
-Confirm ($version -eq '0.4.1-beta.1' -and $version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
+Confirm ($version -eq '0.4.1' -and $version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
 Confirm (!(Test-Path -LiteralPath (Join-Path $payload 'app\virtual-camera')) -and
     !(Get-ChildItem -LiteralPath $payload -Recurse -File -Filter '*windowsdesktop-runtime*')) 'default setup omits camera component and .NET desktop runtime'
 $setupHash = (Get-FileHash -LiteralPath $setupPath).Hash

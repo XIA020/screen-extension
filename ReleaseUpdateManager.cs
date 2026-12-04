@@ -56,7 +56,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
             return new {
                 state, message, busy, received, total,
                 currentVersion = AppVersion.Number,
-                currentChannel = "内测",
+                currentChannel = AppVersion.Channel,
                 newVersion = release == null ? null : release.Tag,
                 publishedAt = release == null ? null : release.PublishedAt,
                 notes = release == null ? null : release.Notes,

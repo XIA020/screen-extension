@@ -4,7 +4,7 @@
 
 ## 安装和连接
 
-1. 在受支持的 x64 电脑上以管理员身份运行 `TabletDisplay-Setup-v0.4.0.exe`。首次安装虚拟显示驱动（MttVDD）时，若 Windows 安全中心提示发布者为 SignPath Foundation，点击「安装」即可继续。
+1. 在受支持的 x64 电脑上以管理员身份运行 `TabletDisplay-Setup.exe`。首次安装虚拟显示驱动（MttVDD）时，若 Windows 安全中心提示发布者为 SignPath Foundation，点击「安装」即可继续。
 2. 在安卓设备安装 `TabletDisplay-Android-12.11.apk`。
 3. 选择网络连接方式。无线连接时，在 Windows 开启移动热点，让手机或平板加入该热点，然后点「扫描网络上的设备」。有线连接时，用数据线连接电脑，在安卓系统开启「USB 共享网络」（无需开启 Windows 移动热点），稍候片刻待网络就绪，然后点「扫描 USB 设备」。若设备系统无此入口（如 MatePad），请改用无线热点。
 4. 让安卓应用停在首页。在 Windows「屏幕扩展控制台」的「设备」页选择设备并点「连接」。首次请在安卓端确认，再把它显示的配对码输入电脑控制台。
@@ -29,7 +29,7 @@
 | Windows 10 1903/1909（Build 18362–19040），原生 x64 | 默认拦截，可用 `--allow-experimental-win10` 试用基础模式 |
 | Build 低于 18362，或原生 x86、ARM64 | 不支持 |
 
-虚拟摄像头仅支持 Windows 11 x64。Windows v0.4.0 对应安卓 12.11（324），支持隔离主路端口组 `48989/50989/52989`。
+虚拟摄像头仅支持 Windows 11 x64。Windows v0.4.1 对应安卓 12.11（324），支持隔离主路端口组 `48989/50989/52989`。
 
 ## 更新
 
@@ -52,6 +52,8 @@ Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.1`，附带
 - 独立构建摄像头组件需要 .NET 8 SDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-VirtualCameraAddon.ps1 -Destination .\out\camera`，生成 `TabletDisplay-VirtualCamera-win-x64.zip` 和 `SHA256SUMS.txt`。控制台从项目的 GitHub 正式发行版读取这对附件，按包内清单选择兼容版本。若同一发行版同时提供其他安装包，将各附件的 SHA-256 条目合并到同一份校验清单。
 - 虚拟摄像头第三方许可和依赖版本见 [第三方组件](installer/ThirdParty.md)。Android 源码基于 Moonlight Android，许可见 [GPL-3.0](tablet-client/LICENSE.txt)。
 
+
+控制台可导出脱敏诊断，也可点击「上传诊断反馈」查看本次完整请求及大小。说明与联系方式可选，查看并确认上传后会显示有效期 30 天的反馈码。服务不可用时可在本机导出 JSON。
 
 ## 内测版获取与回退
 

@@ -5,7 +5,9 @@ param(
     [string]$Destination,
     [Parameter(Mandatory)]
     [string]$LiveHostRuntime,
-    [string]$Cache
+    [string]$Cache,
+    [string]$VerifiedSetup,
+    [string]$VerifiedSetupSha256
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -19,6 +21,10 @@ $iconArgument = '/win32icon:' + (Join-Path $root 'ScreenExtension.ico')
 try {
     $stageArgs = @{ Destination = $payload; LiveHostRuntime = $LiveHostRuntime }
     if ($Cache) { $stageArgs['Cache'] = $Cache }
+    if ($VerifiedSetup -or $VerifiedSetupSha256) {
+        $stageArgs['VerifiedSetup'] = $VerifiedSetup
+        $stageArgs['VerifiedSetupSha256'] = $VerifiedSetupSha256
+    }
     & (Join-Path $PSScriptRoot 'Stage-Dependencies.ps1') @stageArgs
     $app = Join-Path $payload 'app'
     $null = New-Item -ItemType Directory -Path $app -Force
@@ -39,7 +45,7 @@ try {
         }
     }
     [IO.File]::WriteAllLines((Join-Path $app 'build-info.txt'), @($commit, [DateTime]::UtcNow.ToString('o')), [Text.UTF8Encoding]::new($false))
-    $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
+    $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
     $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
     $panelManifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'panel.manifest')
@@ -48,11 +54,11 @@ try {
     & $compiler @panelArgs @panelSources
     if ($LASTEXITCODE) { throw 'Control panel build failed（控制面板编译失败）。' }
 
-    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
+    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$payload\VirtualAdapterTask.exe" (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'VirtualAdapterTask.cs')
     if ($LASTEXITCODE) { throw 'Virtual adapter task helper build failed' }
 
     $productService = Join-Path $app 'TabletDisplayHostService.exe'
-    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$productService" /r:System.ServiceProcess.dll (Join-Path $PSScriptRoot 'TabletDisplayHostService.cs')
+    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$productService" /r:System.ServiceProcess.dll (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'TabletDisplayHostService.cs')
     if ($LASTEXITCODE) { throw 'Product host service build failed（产品串流服务编译失败）。' }
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ThirdParty.md') -Destination $app

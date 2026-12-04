@@ -475,7 +475,7 @@ namespace TabletDisplay
         {
             Mode[] modes, unused;
             var active = Read(ActivePaths, out modes);
-            var layout = ReadDesktopLayout();
+            var layout = ReadDesktopLayout(true);
             var options = Read(AllPaths, out unused);
             if (!string.IsNullOrEmpty(requiredTarget) && options.Where(path => MatchesTarget(path.Target, requiredTarget))
                 .Select(path => TargetKey(path.Target)).Distinct().Take(2).Count() != 1) return null;

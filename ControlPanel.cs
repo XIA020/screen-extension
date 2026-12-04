@@ -61,7 +61,7 @@ internal sealed class ControlPanel : IDisposable
     private readonly LiveSlotAudioState[] liveSlotStates = new LiveSlotAudioState[2];
     private readonly object connectLifecycle = new object();
     private readonly Dictionary<string, bool> pendingAudioRestore = new Dictionary<string, bool>();
-    private bool audioTransition;
+    private volatile bool audioTransition;
     private readonly Dictionary<string, int> ordinaryRecoverySlots = new Dictionary<string, int>();
     private volatile bool closing;
     private TopologyRecovery topologyRecovery;
@@ -118,9 +118,16 @@ internal sealed class ControlPanel : IDisposable
 
     private readonly ReleaseUpdateManager releaseUpdate;
 
-    public ControlPanel(CameraPreview owner)
+    private readonly DiagnosticUploader diagnosticUploader;
+    private readonly object diagnosticUploadGate = new object();
+    private DiagnosticUploadRequest pendingDiagnosticUpload;
+    private string diagnosticUploadTicket;
+    private DateTime diagnosticUploadExpires;
+
+    public ControlPanel(CameraPreview owner, DiagnosticUploader uploader = null)
     {
         this.owner = owner;
+        diagnosticUploader = uploader ?? new DiagnosticUploader();
         identityCancellation = new EventWaitHandle(false, EventResetMode.ManualReset, identityCancelName);
         if (IsManagedDisplay())
         {
@@ -414,7 +421,8 @@ internal sealed class ControlPanel : IDisposable
             bool isAudioStatus = route == "/audio-mode" && context.Request.HttpMethod == "GET";
             bool isCameraAddon = route == "/camera-addon" || route == "/camera-addon/install";
             bool isReleaseUpdate = route == "/update" || route.StartsWith("/update/", StringComparison.Ordinal);
-            if (isReleaseUpdate || route == "/diagnostics" || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
+            bool isDiagnostic = route == "/diagnostics" || route == "/diagnostics/upload-preview" || route == "/diagnostics/upload";
+            if (isReleaseUpdate || isDiagnostic || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
                  route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
@@ -437,6 +445,85 @@ internal sealed class ControlPanel : IDisposable
         }
 
         internal string Header { get { return string.Join(", ", entries); } }
+    }
+
+    private string CollectDiagnosticJson()
+    {
+        return new JavaScriptSerializer().Serialize(DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
+            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null),
+            hostIsolation, primaryBasePort, secondaryBasePort, DescribeCapture,
+            () => ReadFollow(settings => new {
+                mode = !settings.Enabled ? "off" : settings.IsLiveSwitch ? "live" : "legacy",
+                slot = settings.Enabled ? settings.FollowSlot : 0,
+                transition = audioTransition
+            })));
+    }
+
+    private void HandleDiagnosticUpload(HttpListenerContext context, bool preview)
+    {
+        var request = context.Request;
+        var response = context.Response;
+        var json = new JavaScriptSerializer();
+        if (!string.Equals((request.ContentType ?? "").Split(';')[0].Trim(),
+            "application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            response.StatusCode = 415;
+            return;
+        }
+        if (request.ContentLength64 < 1 || request.ContentLength64 > 8192)
+        {
+            response.StatusCode = request.ContentLength64 > 8192 ? 413 : 400;
+            return;
+        }
+        Dictionary<string, string> fields;
+        try
+        {
+            using (var reader = new StreamReader(request.InputStream, new UTF8Encoding(false, true), false))
+                fields = json.Deserialize<Dictionary<string, string>>(reader.ReadToEnd());
+        }
+        catch (ArgumentException) { response.StatusCode = 400; return; }
+        catch (InvalidOperationException) { response.StatusCode = 400; return; }
+        if (fields == null) { response.StatusCode = 400; return; }
+
+        if (preview)
+        {
+            string note, contact;
+            fields.TryGetValue("note", out note);
+            fields.TryGetValue("contact", out contact);
+            var snapshot = new DiagnosticUploadRequest("screen-extension", AppVersion.Number, AppVersion.Channel,
+                CollectDiagnosticJson(), note, contact);
+            var body = diagnosticUploader.BuildPreviewJson(snapshot);
+            string ticket = null;
+            lock (diagnosticUploadGate)
+            {
+                pendingDiagnosticUpload = body.IsValid ? snapshot : null;
+                diagnosticUploadTicket = ticket = body.IsValid ? Guid.NewGuid().ToString("N") : null;
+                diagnosticUploadExpires = DateTime.UtcNow.AddMinutes(5);
+            }
+            Reply(response, json.Serialize(new { preview = body, ticket }));
+            return;
+        }
+
+        string approved;
+        fields.TryGetValue("ticket", out approved);
+        DiagnosticUploadRequest upload = null;
+        lock (diagnosticUploadGate)
+        {
+            if (approved != null && approved == diagnosticUploadTicket)
+            {
+                if (DateTime.UtcNow < diagnosticUploadExpires) upload = pendingDiagnosticUpload;
+                pendingDiagnosticUpload = null;
+                diagnosticUploadTicket = null;
+            }
+        }
+        if (upload == null)
+        {
+            response.StatusCode = 409;
+            Reply(response, json.Serialize(new { Message = "预览已失效，请重新生成预览。" }));
+            return;
+        }
+        var result = diagnosticUploader.Upload(upload);
+        Reply(response, json.Serialize(result));
     }
 
     private static void FinishAudioTiming(HttpListenerResponse response, AudioTiming timing, long start)
@@ -496,9 +583,7 @@ internal sealed class ControlPanel : IDisposable
                     return;
                 case "/diagnostics":
                     response.Headers["Content-Disposition"] = "attachment; filename=TabletDisplay-diagnostics.json";
-                    Reply(response, new JavaScriptSerializer().Serialize(
-                        DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
-                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null), hostIsolation, primaryBasePort, secondaryBasePort, DescribeCapture)));
+                    Reply(response, CollectDiagnosticJson());
                     return;
                 case "/update":
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
@@ -578,6 +663,15 @@ internal sealed class ControlPanel : IDisposable
         {
             switch (route)
             {
+                case "/diagnostics/upload-preview":
+                case "/diagnostics/upload":
+                    if (request.Headers["Origin"] != Origin)
+                    {
+                        response.StatusCode = 403;
+                        return;
+                    }
+                    HandleDiagnosticUpload(context, route == "/diagnostics/upload-preview");
+                    return;
                 case "/panel-page":
                     ReleasePanelPage(request.QueryString["page"]);
                     response.StatusCode = 204;
@@ -1593,7 +1687,7 @@ internal sealed class ControlPanel : IDisposable
             {
                 if (closing) return;
                 string revision = DisplayPaths.ReadDesktopLayout().Revision;
-                if (!resumed && revision == recoveredTopology) return;
+                if (CanSkipTopologyRecovery(resumed, revision, recoveredTopology, driverRecovery)) return;
                 if (resumed && !audioTransition && !idleCleanupActive &&
                     !DisplayPaths.HasClonedVirtualOutput(true, null, null))
                 {
@@ -1623,10 +1717,17 @@ internal sealed class ControlPanel : IDisposable
             DisplayPaths.EnableVirtual(true, target, excluded);
     }
 
+    internal static bool CanSkipTopologyRecovery(bool resumed, string revision, string previous,
+        TargetRecovery[] recoveries)
+    {
+        return !resumed && revision == previous && !recoveries.Any(recovery => recovery.Waiting);
+    }
+
     internal sealed class TargetRecovery
     {
         internal string Target { get; private set; }
         private bool wasUnavailable;
+        internal bool Waiting { get { return wasUnavailable; } }
 
         internal void Remember(string target)
         {
@@ -3249,6 +3350,7 @@ internal sealed class ControlPanel : IDisposable
                 (diagnostics.IsCompleted ? diagnostics.Result.Trim() : "")).Trim();
             if (launcher.ExitCode != 0 && string.IsNullOrEmpty(error))
                 error = "显示脚本执行失败（退出码 " + launcher.ExitCode + "）。";
+            if (launcher.ExitCode == 0) DisplayPaths.Invalidate();
             return new DisplayScriptResult { status = launcher.ExitCode == 0, error = error };
         }
     }

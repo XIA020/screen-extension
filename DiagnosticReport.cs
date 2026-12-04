@@ -26,7 +26,7 @@ internal static class DiagnosticReport
     [DllImport("kernel32.dll")] private static extern uint GetConsoleOutputCP();
 
     internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989,
-        Func<DisplayPaths.DesktopLayout, object[]> capture = null)
+        Func<DisplayPaths.DesktopLayout, object[]> capture = null, Func<object> audioState = null)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
@@ -37,6 +37,10 @@ internal static class DiagnosticReport
             schemaVersion = 1,
             version = AppVersion.Number,
             releaseTag = AppVersion.Tag,
+            channel = AppVersion.Channel,
+            windows = new { version = WindowsEnvironment.Build() >= 22000 ? "Windows 11" :
+                WindowsEnvironment.Build() >= 10240 ? "Windows 10" : "unknown" },
+            virtualDriver = Safe(ReadVirtualDriver, "unknown"),
             build = ReadBuild(root),
             osBuild = WindowsEnvironment.Build(),
             nativeArchitecture = WindowsEnvironment.NativeArchitecture(),
@@ -52,7 +56,7 @@ internal static class DiagnosticReport
             display = Safe(() => ReadDisplays(capture), null),
             sunshineServices = Safe(ReadServices, new object[0]),
             ports = Safe(() => ReadPorts(primaryPort, secondaryPort), new object[0]),
-            audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable },
+            audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable, follow = audioState == null ? null : Safe(audioState, null) },
             textEncoding = "UTF-8",
             logs = new[] {
                 ReadLog("primary-sunshine", primaryLog),
@@ -83,6 +87,28 @@ internal static class DiagnosticReport
             packagedAtUtc = values.Length == 2 && DateTimeOffset.TryParseExact(values[1], "o", CultureInfo.InvariantCulture,
                 DateTimeStyles.None, out timestamp) ? timestamp.UtcDateTime.ToString("o") : null
         };
+    }
+
+    private static string ReadVirtualDriver()
+    {
+        using (var query = new ManagementObjectSearcher(
+            "SELECT HardwareID, ConfigManagerErrorCode FROM Win32_PnPEntity WHERE PNPClass='Display'"))
+        using (var rows = query.Get())
+        {
+            string status = "missing";
+            foreach (ManagementObject row in rows)
+            {
+                using (row)
+                {
+                    var hardware = row["HardwareID"] as string[];
+                    if (hardware == null || !hardware.Contains(@"Root\MttVDD", StringComparer.OrdinalIgnoreCase)) continue;
+                    if (row["ConfigManagerErrorCode"] != null && Convert.ToUInt32(row["ConfigManagerErrorCode"]) == 0)
+                        return "installed";
+                    status = "device-error";
+                }
+            }
+            return status;
+        }
     }
 
     private static object[] ReadGpuAdapters()
@@ -273,6 +299,7 @@ internal static class DiagnosticReport
     internal static object ReadLog(string source, string path)
     {
         var events = new Queue<object>();
+        var eventCounts = new Dictionary<string, int>();
         string encoding = "unavailable";
         try
         {
@@ -313,6 +340,9 @@ internal static class DiagnosticReport
                     {
                         string code = EventCode(line);
                         if (code == null) continue;
+                        int seen;
+                        eventCounts.TryGetValue(code, out seen);
+                        eventCounts[code] = seen + 1;
                         DateTimeOffset time;
                         int timestampEnd = line.IndexOf(' ');
                         string timestamp = timestampEnd >= 20 && timestampEnd <= 40 &&
@@ -326,7 +356,7 @@ internal static class DiagnosticReport
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        return new { source, encoding, events = events.ToArray() };
+        return new { source, encoding, events = events.ToArray(), eventCounts };
     }
 
     internal static string EventCode(string line)
@@ -350,6 +380,8 @@ internal static class DiagnosticReport
             if (Regex.IsMatch(line, @"\b(found|using|selected|creating|initialized)\b", RegexOptions.IgnoreCase))
                 return "探测到编码器：" + label;
         }
+        if (line.IndexOf("CLIENT CONNECTED", StringComparison.OrdinalIgnoreCase) >= 0) return "串流客户端已连接";
+        if (line.IndexOf("CLIENT DISCONNECTED", StringComparison.OrdinalIgnoreCase) >= 0) return "串流客户端已断开";
         if (line.IndexOf("readiness timed out", StringComparison.OrdinalIgnoreCase) >= 0) return "流或声音就绪超时";
         if (line.IndexOf("old stream released", StringComparison.OrdinalIgnoreCase) >= 0) return "旧串流已释放";
         if (line.IndexOf("stream and audio ready", StringComparison.OrdinalIgnoreCase) >= 0) return "串流与声音已就绪";

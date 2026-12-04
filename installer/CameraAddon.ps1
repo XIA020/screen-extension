@@ -124,7 +124,7 @@ function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256,
             $PanelVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($panel).ProductVersion
         }
     }
-    if ($PanelVersion -cmatch '\A0\.4\.1-beta\.[1-9][0-9]*\z') { $PanelVersion = '0.4.0' }
+    if ($PanelVersion -cmatch '\A0\.4\.1(?:-beta\.[1-9][0-9]*)?\z') { $PanelVersion = '0.4.0' }
     $parsedVersion = $null
     if ($PanelVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
         ![version]::TryParse($PanelVersion, [ref]$parsedVersion)) {

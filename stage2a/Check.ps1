@@ -65,7 +65,7 @@ for ($i = 0; $i -lt $scripts.Count; $i++) {
 & node --check (Join-Path $PSScriptRoot 'release-fixture.js')
 Check ($LASTEXITCODE -eq 0) 'node --check release-fixture.js'
 
-$sources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs',
+$sources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs',
     'AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
 $references = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll','/r:System.Web.Extensions.dll',
     '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
@@ -182,7 +182,7 @@ $rollbackApp = Join-Path $lab 'rollback-app'
 $null = New-Item -ItemType Directory -Path $rollbackApp
 $registrationMarker = Join-Path $rollbackApp 'fixture-registration'
 $panelProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion
-$compatibilityVersion = if ($panelProductVersion -match '^0\.4\.1-beta\.[1-9][0-9]*$') { '0.4.0' } else { $panelProductVersion }
+$compatibilityVersion = if ($panelProductVersion -match '^0\.4\.1(?:-beta\.[1-9][0-9]*)?$') { '0.4.0' } else { $panelProductVersion }
 try {
     Install-CameraAddon $rollbackApp $archive $sha {
         param($dll)

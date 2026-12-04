@@ -10,7 +10,9 @@ const elements = new Map();
 const element = id => {
     if (!elements.has(id)) {
         elements.set(id, {
-            textContent: '', open: false, hidden: false, disabled: false,
+            textContent: '', value: '', open: false, hidden: false, disabled: false,
+            showModal() { this.open = true; },
+            close() { this.open = false; },
             addEventListener(event, action) { this[event] = action; }
         });
     }
@@ -66,13 +68,39 @@ const offered = {
     assert.match(requests.at(-1).url, /update\/apply\?version=0\.4\.1/);
     assert.equal(element('release-apply').textContent, '继续安装');
     assert.match(element('release-status').textContent, /等待串流结束/);
-    pending = {...offered, newVersion: '0.4.1-beta.2', currentVersion: '0.4.1-beta.1', currentChannel: '内测'};
+    pending = {...offered, newVersion: '0.4.1-beta.2', currentVersion: '0.4.1-beta.1', currentChannel: 'beta'};
     await element('release-check-beta').click();
     assert.equal(requests.at(-1).options.method, 'POST');
     assert.match(requests.at(-1).url, /update\/check-beta\?/);
     assert.match(element('release-version').textContent, /0\.4\.1-beta\.1.*内测/);
     assert.match(element('release-target').textContent, /0\.4\.1-beta\.2/);
     console.log('PASS beta check requires a separate button and displays beta channel and version');
+    const previewStart = source.indexOf("const diagnosticDialog =");
+    requests.length = 0;
+    vm.runInContext(source.slice(previewStart, start), context);
+    assert.equal(requests.length, 0);
+    const raw = '{"note":"<b>反馈</b>","payload":{}}';
+    pending = {preview: {IsValid: true, Json: raw, Utf8ByteCount: Buffer.byteLength(raw)}, ticket: 'once'};
+    element('diagnostics-upload').click();
+    await new Promise(setImmediate);
+    assert.equal(element('diagnostic-dialog').open, true);
+    assert.deepEqual(requests.map(request => request.url), ['diagnostics/upload-preview?']);
+    assert.equal(element('diagnostic-json').textContent, raw);
+    assert.match(element('diagnostic-preview-size').textContent, new RegExp('^' + Buffer.byteLength(raw)));
+    element('diagnostic-note').value = '改了';
+    element('diagnostic-note').input();
+    await element('diagnostic-confirm').click();
+    assert.equal(requests.length, 1);
+    element('diagnostic-preview').click();
+    await new Promise(setImmediate);
+    assert.equal(JSON.parse(requests.at(-1).options.body).note, '改了');
+    pending = {Success: true, Code: 'SE-7K4M9Q'};
+    await element('diagnostic-confirm').click();
+    assert.equal(requests.at(-1).url, 'diagnostics/upload?');
+    assert.equal(JSON.parse(requests.at(-1).options.body).ticket, 'once');
+    assert.match(element('diagnostic-message').textContent, /SE-7K4M9Q.*30 天/);
+    assert.equal(element('diagnostic-copy').hidden, false);
+    console.log('PASS diagnostic UI shows the exact preview and requires fresh explicit confirmation');
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
 })().catch(error => {
     console.error(error);

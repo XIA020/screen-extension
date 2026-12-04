@@ -101,3 +101,16 @@
 - CCD 目标以适配器 LUID 与目标 ID 对齐，历史设备路径作为兼容引用。共享桌面源和虚拟克隆组按目标保留。活动受管会话在休眠恢复或检测到驱动目标先不可用再恢复时尝试补挂。Windows 普通切屏及复制优先保留用户当前布局。
 - 正式更新仍走 GitHub，内测需要主动打开个人项目站链接或在内测控制台手动检查。静态清单、对象路径和回退步骤见 README。旧版 Android 12.11 APK、虚拟摄像头 0.2.0 继续适用。
 - 本工单只执行离线验证。安装包、SHA-256、版本信息与离线验证日志放在 `stage1/artifacts/release-v0.4.1-beta.1/`。下一步由主会话验收实机多屏、睡眠唤醒及两台设备并行串流后，再按授权上架内测。普通 v0.4.0 下载入口保留。
+## 2026-12-04 独立诊断手动上传客户端
+
+- 本机 Windows 台式机，分支 `XIA020/diag-upload-module`，基线 `2edfb15`。Orca `run_cafe7068d52f`、`task_a47babedad9d`、`ctx_04708db09f8c`，规则版本 `2026-12-01.1`。
+- 根目录 `DiagnosticUploader.cs` 可独立复制，沿用 .NET Framework 4.8 的 C# 5 编译器、`System.Web.Extensions.dll` 与 `HttpWebRequest`。预览与实际上传共用 UTF-8 无 BOM 的生成路径。生产仅允许白名单 HTTPS 端点，关闭重定向，回环 HTTP 需显式使用测试工厂。
+- `stage2b/Check-DiagnosticUpload.ps1` 共 74 项通过，`/codepage:65001 /warnaserror` 编译 0 警告 0 错误。下一版本按 `docs/diagnostic-upload-integration.md` 接入受保护的本地预览与显式确认路由，再与个人项目站 v1 服务端做联调。本工单仅在隔离分支交付模块、测试和文档。
+- 既有离线回归 265 项通过。Check-P0 23、SyntaxAndShortcut 11、stage1/Check 46、Check-P1 35、stage2b/Check 91、既有 stage2a 0.4.0 兼容检查副本 59。原版 stage2a 脚本针对旧版安装器预期退出码 11，0.4.0 候选包返回 0。沿用已有兼容副本复验，正式脚本未改。
+
+## 2026-12-05 屏幕扩展 v0.4.1 正式版构建
+
+- Windows 台式机，隔离分支 `XIA020/release-v041`，工单 `task_074aea4f7d43`，派发 `ctx_b38b7fcc24f4`。合入克隆与捕获诊断修复和诊断上传模块。
+- 控制台启动检查正式渠道，内测保留手动入口。相同拓扑下，驱动先掉线后重新可用仍可触发恢复。启用虚拟输出重新读取桌面布局，显示脚本成功后刷新缓存。
+- 诊断上传使用 5 分钟有效的单次票据确认同一份脱敏快照。Windows 正式版为 0.4.1，兼容原 Android 12.11 与虚拟摄像头包。离线构建与回归证据位于 `stage1/artifacts/release-v0.4.1/release-verification.md`。
+- 原摄像头 ZIP 的清单上限为 0.4.0，0.4.1 的控制台下载校验和安装脚本都使用 0.4.0 摄像头兼容版本。离线构建复用已验收内测包的显示驱动文件、音频驱动压缩包及宿主运行时。

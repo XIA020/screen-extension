@@ -6,10 +6,13 @@ param(
     [string]$Cache = (Join-Path ([IO.Path]::GetTempPath()) 'TabletDisplay-InstallerReview'),
     [Parameter(Mandatory)]
     [string]$LiveHostRuntime,
-    [switch]$IncludeCameraRuntime
+    [switch]$IncludeCameraRuntime,
+    [string]$VerifiedSetup,
+    [string]$VerifiedSetupSha256
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $expectedLiveHostExeHash = '3C36DF6214CB5A7C055A2BCC7AC954762DF4849DB8041357A026BF22B5BBA814'
 $expectedLiveHostPatchHash = '86211F2626BDE5E5BBB235616C0EA5C269D6DDB4875E8CE5A2CF4B57CCC2116B'
@@ -81,13 +84,24 @@ try { [void]$strictUtf8.GetString($patchBytes) } catch {
     throw 'Live host source patch is not valid UTF-8（同串流源码补丁不是有效的 UTF-8 文本）。'
 }
 
-$null = New-Item -ItemType Directory -Path $Cache -Force
-$archive = Get-VerifiedAsset $assets[0]
-if ($IncludeCameraRuntime) {
-    $runtime = Get-VerifiedAsset $cameraDesktopRuntime
-    Assert-CameraRuntimeSignature $runtime
+$reference = $null
+if ($VerifiedSetup -or $VerifiedSetupSha256) {
+    if (!$VerifiedSetup -or $VerifiedSetupSha256 -notmatch '\A[a-fA-F0-9]{64}\z' -or $IncludeCameraRuntime) {
+        throw 'An offline setup reference requires its SHA-256 and the default dependency set（离线安装包参考需要提供 SHA-256，并使用默认依赖集）。'
+    }
+    $reference = (Resolve-Path -LiteralPath $VerifiedSetup).Path
+    if ((Get-FileHash -LiteralPath $reference -Algorithm SHA256).Hash -ne $VerifiedSetupSha256) {
+        throw 'Offline setup reference SHA-256 mismatch（离线安装包参考的 SHA-256 不匹配）。'
+    }
+} else {
+    $null = New-Item -ItemType Directory -Path $Cache -Force
+    $archive = Get-VerifiedAsset $assets[0]
+    if ($IncludeCameraRuntime) {
+        $runtime = Get-VerifiedAsset $cameraDesktopRuntime
+        Assert-CameraRuntimeSignature $runtime
+    }
+    $cable = Get-VerifiedAsset $cableAsset
 }
-$cable = Get-VerifiedAsset $cableAsset
 
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if (Test-Path -LiteralPath $output) {
@@ -97,13 +111,29 @@ $working = "$output.$([Guid]::NewGuid().ToString('N')).staging"
 $driver = Join-Path $working 'VirtualDisplayDriver'
 $null = New-Item -ItemType Directory -Path $driver -Force
 try {
-    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    if ($reference) {
+        $assembly = [Reflection.Assembly]::LoadFile($reference)
+        $zip = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream('payload.zip'))
+        $driverPrefix = 'VirtualDisplayDriver/'
+    } else {
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        $driverPrefix = 'SignedDrivers/x86/VDD/'
+    }
     try {
         # The upstream folder is called x86, but this INF declares NTamd64.
         foreach ($name in 'MttVDD.inf', 'MttVDD.dll', 'mttvdd.cat', 'vdd_settings.xml') {
-            $entry = $zip.GetEntry("SignedDrivers/x86/VDD/$name")
+            $entry = $zip.GetEntry("$driverPrefix$name")
+            if ($reference -and $null -eq $entry) { $entry = $zip.GetEntry("VirtualDisplayDriver\$name") }
             if ($null -eq $entry) { throw "Missing driver file（缺少驱动文件）: $name" }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $driver $name))
+        }
+        if ($reference) {
+            $entry = $zip.GetEntry($cableAsset.Name)
+            $cable = Join-Path $working $cableAsset.Name
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $cable)
+            if ((Get-FileHash -LiteralPath $cable -Algorithm SHA256).Hash -ne $cableAsset.Hash) {
+                throw 'Offline audio driver SHA-256 mismatch（离线音频驱动哈希不匹配）。'
+            }
         }
     } finally {
         $zip.Dispose()
@@ -115,7 +145,7 @@ try {
         Copy-Item -LiteralPath $_.FullName -Destination $liveDest -Recurse
     }
     Confirm-Signature (Join-Path $driver 'mttvdd.cat')
-    Copy-Item -LiteralPath $cable -Destination $working
+    if (!$reference) { Copy-Item -LiteralPath $cable -Destination $working }
     if ($IncludeCameraRuntime) { Copy-Item -LiteralPath $runtime -Destination $working }
     [IO.Directory]::Move($working, $output)
     Write-Output "安装组件已准备：$output"

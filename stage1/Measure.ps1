@@ -5,7 +5,7 @@ $null = New-Item -ItemType Directory -Path $lab -Force
 Set-Location $Sources
 $src = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs'
 if (Test-Path -LiteralPath (Join-Path $Sources 'CameraAddonManager.cs')) { $src += 'CameraAddonManager.cs' }
-foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','ReleaseUpdateManager.cs') {
+foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs') {
     $candidate = Join-Path $Sources $name
     if (Test-Path -LiteralPath $candidate) { $src += $name }
 }

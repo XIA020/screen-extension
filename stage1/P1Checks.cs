@@ -76,6 +76,12 @@ internal static class P1Checks
         Check(!driver.ObserveAvailability(true) && driver.Target == null,
             "available but disabled target is treated as a user topology change");
         driver.Remember(first.Key);
+        var driverSlots = new[] { new ControlPanel.TargetRecovery(), driver };
+        Check(ControlPanel.CanSkipTopologyRecovery(false, "same", "same", driverSlots),
+            "an unchanged non-resume topology skips recovery when neither slot waits");
+        driver.ObserveAvailability(false);
+        Check(driver.Waiting && !ControlPanel.CanSkipTopologyRecovery(false, "same", "same", driverSlots),
+            "an unavailable target bypasses the unchanged topology fast path on non-resume events");
         Check(!driver.ObserveAvailability(false) && driver.Target == first.Key && driver.ObserveAvailability(true) &&
             !driver.ObserveAvailability(true), "driver disconnect and return grants only one recovery attempt");
         first.CloneGroup = null;

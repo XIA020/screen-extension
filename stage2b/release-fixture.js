@@ -16,13 +16,27 @@ const hits = new Map();
 
 const server = http.createServer((request, response) => {
     const [scenario, route] = request.url.split('/').slice(1);
+    if (request.url === '/api/diagnostics/upload') {
+        const chunks = [];
+        request.on('data', data => chunks.push(data));
+        return request.on('end', () => {
+            const body = Buffer.concat(chunks).toString('utf8');
+            hits.set('diagnostic-body', body);
+            hits.set('diagnostic-uploads', (hits.get('diagnostic-uploads') || 0) + 1);
+            const {note} = JSON.parse(body);
+            if (note === '限流') response.writeHead(429, {'Retry-After': '17'});
+            else if (note === '禁用') response.writeHead(503);
+            else response.writeHead(201);
+            response.end(JSON.stringify({ok: true, schemaVersion: 1, code: 'SE-7K4M9Q'}));
+        });
+    }
     if (scenario === 'stats') return response.end(JSON.stringify(Object.fromEntries(hits)));
     hits.set(request.url, (hits.get(request.url) || 0) + 1);
     const base = 'http://127.0.0.1:' + server.address().port + '/' + scenario;
     if (route === 'beta.json') {
         response.setHeader('Content-Type', 'application/json');
         return response.end(JSON.stringify({
-            schemaVersion: 1, version: scenario === 'beta-current' ? 'v0.4.1-beta.1' : 'v0.4.1-beta.2',
+            schemaVersion: 1, version: scenario === 'beta-current' ? 'v0.4.1-beta.1' : 'v0.4.2-beta.1',
             publishedAt: '2026-12-04T00:00:00Z', notes: 'Beta test'
         }));
     }
@@ -47,7 +61,7 @@ const server = http.createServer((request, response) => {
             row('v8.0.0', {draft: true}),
             row('v0.4.1-beta.1', {prerelease: true}),
             row('v9.0.0-beta.2'),
-            row('v0.4.1'),
+            row('v0.4.2'),
             row('0.4.0')
         ];
         if (scenario === '503' || scenario === '404') {
@@ -57,7 +71,7 @@ const server = http.createServer((request, response) => {
         if (scenario === 'current') catalog = [row('v0.4.0'), row('0.2.9')];
         if (scenario === 'only-test') catalog = catalog.slice(0, 3);
         if (scenario === 'empty') catalog = [];
-        if (scenario === 'wrong-version') catalog = [row('v0.4.2')];
+        if (scenario === 'wrong-version') catalog = [row('v0.4.3')];
         if (scenario === 'timeout') return;
         const send = () => response.end(JSON.stringify(catalog));
         return scenario === 'slow' ? setTimeout(send, 1400) : send();
