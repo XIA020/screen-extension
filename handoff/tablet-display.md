@@ -93,3 +93,10 @@
 - Build 18362–19040 默认拦截，可用 --allow-experimental-win10 试用。更早的版本及原生 x86、ARM64 均拦截。虚拟摄像头继续要求 Windows 11 x64。
 - 首次安装 MttVDD，若 Windows 安全中心显示发布者 SignPath Foundation，点击「安装」继续。安装器不会写入受信任发布者证书库。
 - Windows 0.4.0 搭配安卓 12.11（324），主路端口组 48989/50989/52989。候选产物和离线验收日志位于 stage1/artifacts/release-v0.4.0/。正式发布前核查候选包与清单，安卓覆盖更新须与上一个正式包签名一致。
+
+## 2026-12-04 独立诊断手动上传客户端
+
+- 本机 Windows 台式机，分支 `XIA020/diag-upload-module`，基线 `2edfb15`。Orca `run_cafe7068d52f`、`task_a47babedad9d`、`ctx_04708db09f8c`，规则版本 `2026-12-01.1`。
+- 根目录 `DiagnosticUploader.cs` 可独立复制，沿用 .NET Framework 4.8 的 C# 5 编译器、`System.Web.Extensions.dll` 与 `HttpWebRequest`。预览与实际上传共用 UTF-8 无 BOM 的生成路径。生产仅允许白名单 HTTPS 端点，关闭重定向，回环 HTTP 需显式使用测试工厂。
+- `stage2b/Check-DiagnosticUpload.ps1` 共 74 项通过，`/codepage:65001 /warnaserror` 编译 0 警告 0 错误。下一版本按 `docs/diagnostic-upload-integration.md` 接入受保护的本地预览与显式确认路由，再与个人项目站 v1 服务端做联调。本工单仅在隔离分支交付模块、测试和文档。
+- 既有离线回归 265 项通过。Check-P0 23、SyntaxAndShortcut 11、stage1/Check 46、Check-P1 35、stage2b/Check 91、既有 stage2a 0.4.0 兼容检查副本 59。原版 stage2a 脚本针对旧版安装器预期退出码 11，0.4.0 候选包返回 0。沿用已有兼容副本复验，正式脚本未改。
