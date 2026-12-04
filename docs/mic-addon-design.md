@@ -2,12 +2,19 @@
 
 基线为 v0.4.1（`a81612c04038f8b08a30121002134c4276919694`），工作树 `addon-mic-micyou`，本机 Windows 11 专业版 x64 Build 26100。规则版本 `2026-12-05.1`，目标 `screen-ext:mic-addon-design`，工单 `task_f4d5de5f9c38`，派发 `ctx_cffb972d7a6c`。本阶段只做读取与设计。实机音频路径、时延及 Win10 尚待验收。
 
-## 1. 结论与待拍板
+## 1. 结论与已拍板需求
 
-采用路线 A。现有 Android 应用通过 `AudioRecord` 发送单声道 PCM，控制台在现有伴随端口接收独立加密连接，按需加载小型 Windows 插件，用 WASAPI 写入用户明确指定、与声音跟随隔离的虚拟设备。先支持已经安装且通过检测的设备，同时覆盖 Win10 基础模式的「已有设备」路径。预计 Windows 插件 ZIP 0.1–0.5 MiB，Android APK 增量 30–120 KiB，驱动另计。
+采用路线 A。现有 Android 应用通过 `AudioRecord` 采集 48 kHz / 16-bit / 单声道 PCM，经独立 TLS 1.2+ 连接发送到控制台现有伴随 TCP 端口（`TDM1` 魔数分流），控制台按需加载小型 Windows 插件 `TabletDisplay.MicAddon.dll`，通过 WASAPI 写入与声音跟随严格隔离的独立虚拟麦克风设备。预计 Windows 插件 ZIP 约 20–100 KiB，Android APK 增量约 30–120 KiB，驱动不随插件违规打包。
 
-1. 首版是否接受「用户自行准备兼容虚拟设备」？建议接受，先用现有 Steam Streaming Microphone 或用户自行安装的独立 Cable A/B 做验收，缺设备时保留屏幕功能。若必须开箱即用且支持并发，先确定可合法分发的独立驱动及 Win10/11 验收条件。
-2. 首版是否接受每次从 Windows 生成一次性配对信息、在 Android 前台手动开始？建议接受，完成安全闭环之后再优化扫码或复用现有 Sunshine 身份材料与交互。
+1. **驱动与安装策略（已拍板：优先自动识别已有独立设备 → 缺失时合规引导/复用本机官方驱动）**：
+   - 经复核本机 `MicYou 2.2.3` 安装目录 `resources/LICENSE-SteamAudio.txt` 与 `resources/steam-audio/README.md`，MicYou 开源仓库虽内置 Valve `SteamStreamingMicrophone.{inf,sys,cat}` 并通过 `pnputil /add-driver <inf> /install` 部署，但 `LICENSE-SteamAudio.txt` 明文注明 *"Valve has not granted MicYou a separate redistribution license for these binaries... This notice is not a grant of rights from Valve."*
+   - 同步核查开源 Windows 虚拟音频驱动现状：`VirtualDrivers/Virtual-Audio-Driver`（MIT + MS-PL）依赖社区 SignPath 签名而非 Microsoft WHQL，且以扬声器+麦克风整套虚拟卡形式存在、再分发二进制不自动继承第三方签名信任；`Scream` 与 Microsoft WDK MSVAD 示例均需测试签名或自购 EV 证书签名；VB-Audio 标准 VB-CABLE 须保留给声音跟随防回声，而 VB-Audio Cable A+B / C+D 许可禁止随产品打包。因此目前**不存在可直接随本插件无条件合法打包且具备 Microsoft WHQL 签名的开源独立虚拟麦克风驱动**。
+   - 本项目插件包（`TabletDisplay-VirtualMic-win-x64.zip`）严格不含未授权第三方驱动二进制，采用两级开箱策略：
+     1. **自动识别已有独立虚拟麦克风**：优先探测本机已安装且通过隔离校验的独立虚拟麦克风端点对（如 `Steam Streaming Microphone`、独立 `VB-Audio Cable A/B/C/D` 等），绝不触碰标准 `VB-Audio Virtual Cable` 与 `Steam Streaming Speakers`；
+     2. **缺失时合规安装与引导**：若本机尚无合格独立设备，安装脚本 `Install-VirtualMicAddon.ps1` / `MicAddon.ps1` 先检查用户本机是否已安装官方 Steam 客户端自带的 WHQL 签名驱动目录（`%CommonProgramFiles(x86)%\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf`，严格校验 Valve Corporation 数字签名后经用户确认以 `pnputil` 安装，零再分发）；若未装 Steam，则在安装向导与控制台清晰展示官方可信获取入口（VB-Audio Cable A+B 官网 / Steam 官方客户端）与状态进度，并支持一键重新检测。
+2. **极简交互与零手工配对码授权（已拍板）**：
+   - **电脑控制台**：安装麦克风插件后展示独立的「麦克风」图标按钮及旁侧下拉箭头（支持切换已连接设备与独立虚拟麦克风端点，默认记住并使用常用/默认麦克风设备）。常规状态下麦克风关闭，必须由用户主动点击开启；开启或等待确认期间图标高亮提示，再次点击立即停止采集。
+   - **手机/平板端零手输配对码**：复用现有伴随 TCP 端口（基址 + 7）的已连接控制通道（`TDC9` 新增命令 `9` 请求麦克风 / 命令 `10` 停止麦克风，旧 `TDC1–TDC8` 100% 兼容）。电脑点击开启后，控制台将 128 位 TLS 证书 SHA-256 指纹与单次 128 位随机令牌（90 秒有效）随请求下发到已连接设备，无需用户复制粘贴 52 位配对码；Android 端在前台弹出清晰确认框「是否允许电脑使用此设备的麦克风？」（首次无 `RECORD_AUDIO` 权限时联动系统权限弹窗），用户点「允许」后立即以 `TDM1` 魔数 + 证书指纹固定 TLS 1.2+ 回传 PCM 并显示采集中提示；点「拒绝」、退后台/锁屏、断连或电脑端再次点击关闭即立刻释放麦克风。
 
 ## 2. MicYou 2.2.3 实探
 

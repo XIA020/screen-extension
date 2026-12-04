@@ -42,7 +42,7 @@ Confirm ($LASTEXITCODE -eq 0) 'node --check check-ui.js'
 & node $uiCheck (Join-Path $root 'ControlPanel.html')
 if ($LASTEXITCODE) { throw 'Offline UI checks failed.' }
 
-$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs',
+$files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','MicAddonManager.cs','MicReturnSession.cs','ControlPanel.cs',
     'ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs',
     'LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
 $refs = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll','/r:System.Web.dll',

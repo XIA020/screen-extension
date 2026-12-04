@@ -135,6 +135,40 @@ internal sealed class AudioFollowDisplay
     internal string FollowEndpoint { get { return AvailableEndpoint(); } }
     internal string LiveFollowEndpoint { get { return AvailableLiveEndpoint(); } }
 
+    internal string[] ReservedRenderEndpoints()
+    {
+        var reserved = new List<string>();
+        foreach (string candidate in new[] { Endpoint, AvailableEndpoint(), AvailableLiveEndpoint() })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) &&
+                !reserved.Any(existing => Same(existing, candidate)))
+                reserved.Add(candidate);
+        }
+        return reserved.ToArray();
+    }
+
+    internal bool ConflictsWithMicEndpoint(string renderEndpointId, string deviceKey, IEnumerable<AudioDefaultEndpoints.Endpoint> activeEndpoints = null)
+    {
+        if (string.IsNullOrWhiteSpace(renderEndpointId)) return true;
+        var reserved = ReservedRenderEndpoints();
+        if (reserved.Any(id => Same(id, renderEndpointId))) return true;
+        if (activeEndpoints != null)
+        {
+            foreach (var endpoint in activeEndpoints)
+            {
+                if (endpoint == null) continue;
+                if (Same(endpoint.Id, renderEndpointId) &&
+                    (AudioDefaultEndpoints.IsCable(endpoint) || AudioDefaultEndpoints.IsSteamSpeakers(endpoint)))
+                    return true;
+                if (!string.IsNullOrWhiteSpace(deviceKey) &&
+                    reserved.Any(id => Same(id, endpoint.Id)) &&
+                    Same(AudioDefaultEndpoints.DeviceIdentityKey(endpoint), deviceKey))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private string AvailableEndpoint()
     {
         return storageFailed ? null : endpointProvider();

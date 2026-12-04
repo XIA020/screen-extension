@@ -106,6 +106,21 @@ p{color:#bbbdc2;margin-bottom:12px}
 #release-details { margin-top: 6px; max-width: 68ch; }
 #release-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 #release-summary, #release-time { font-size: .9em; }
+.mic-control-group { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+.mic-split { display: inline-flex; align-items: stretch; }
+.mic-split #mic-toggle-btn { display: inline-flex; align-items: center; gap: 6px; border-top-right-radius: 0; border-bottom-right-radius: 0; padding: 8px 12px; transition: background .15s, border-color .15s, box-shadow .15s; }
+.mic-split #mic-toggle-btn svg { width: 16px; height: 16px; fill: currentColor; flex-shrink: 0; }
+.mic-split #mic-toggle-btn.mic-active { background: #136f52; border-color: #44e5a5; color: #fff; box-shadow: 0 0 0 2px rgba(68,229,165,.35); }
+.mic-split #mic-toggle-btn.mic-waiting { background: #6f5213; border-color: #f2c14e; color: #fff; box-shadow: 0 0 0 2px rgba(242,193,78,.3); }
+.mic-split #mic-menu-toggle { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; padding: 8px 10px; line-height: 1; }
+#mic-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: min(320px, 86vw); background: #222427; border: 1px solid #45474b; border-radius: 10px; padding: 14px; box-shadow: 0 10px 28px rgba(0,0,0,.45); display: grid; gap: 10px; }
+#mic-menu label { display: grid; gap: 4px; font-size: 13px; color: #c1c8d2; }
+#mic-menu select { width: 100%; background: #171a20; color: #f4f6fa; border-color: #363e49; padding: 6px 8px; }
+#mic-menu .mic-menu-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+#mic-driver-guide { font-size: 12px; color: #e7bf81; line-height: 1.5; background: #191b1d; border-radius: 6px; padding: 8px 10px; }
+#mic-driver-guide a { color: #79c3fb; }
+#mic-status-bar { margin: -8px 0 12px; font-size: 13px; color: #9bd0fa; }
+#mic-status-bar.mic-error { color: #f29b9b; }
 </style>
 </head>
 <body>
@@ -148,11 +163,42 @@ p{color:#bbbdc2;margin-bottom:12px}
 <div class="device-heading">
 <h2>设备</h2>
 <div class="actions">
+<span id="mic-install-wrap" class="mic-control-group">
+<button id="mic-install-btn" type="button">安装麦克风插件</button>
+</span>
+<span id="mic-toolbar" class="mic-control-group" hidden>
+<span class="mic-split">
+<button id="mic-toggle-btn" type="button" aria-pressed="false" title="点击开启或关闭设备麦克风">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.93V20h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-2.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0z"/></svg>
+<span id="mic-toggle-label">麦克风</span>
+</button>
+<button id="mic-menu-toggle" type="button" aria-expanded="false" aria-controls="mic-menu" aria-label="选择麦克风与设备">▾</button>
+</span>
+<div id="mic-menu" hidden>
+<label>采集设备（默认记住常用设备）
+<select id="mic-source-select" aria-label="选择麦克风采集设备"></select>
+</label>
+<label>虚拟麦克风通道（与声音跟随隔离）
+<select id="mic-endpoint-select" aria-label="选择虚拟麦克风通道"></select>
+</label>
+<label>输入增益 <span id="mic-gain-value">0 dB</span>
+<input id="mic-gain" type="range" min="-12" max="12" step="1" value="0">
+</label>
+<div id="mic-driver-guide" hidden>
+未检测到独立虚拟麦克风驱动。可安装官方 <a id="mic-vbcable-link" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener noreferrer">VB-Audio Cable A+B</a> 或通过 <a id="mic-steam-link" href="https://store.steampowered.com/" target="_blank" rel="noopener noreferrer">Steam</a> 获取 Steam Streaming Microphone（标准 VB-CABLE 保留给声音跟随，避免回声）。
+</div>
+<div class="mic-menu-actions">
+<button id="mic-mute-btn" type="button" disabled>静音停止</button>
+<button id="mic-uninstall-btn" type="button">卸载插件</button>
+</div>
+</div>
+</span>
 <button id="scan-devices" type="button">扫描网络上的设备</button>
 <button id="scan-usb" type="button">扫描 USB 设备</button>
 <button id="paired-toggle" type="button" aria-expanded="false" aria-controls="paired-panel">已配对设备</button>
 </div>
 </div>
+<p id="mic-status-bar" role="status" hidden></p>
 <details id="connection-guide" class="connection-guide">
 <summary>首次连接指引</summary>
 <ul>
@@ -452,6 +498,223 @@ readRelease();
 setInterval(readRelease, 1500);
 readAudioMode();
 setInterval(readAudioMode, 3000);
+const micInstallWrap = byId('mic-install-wrap');
+const micInstallBtn = byId('mic-install-btn');
+const micToolbar = byId('mic-toolbar');
+const micToggleBtn = byId('mic-toggle-btn');
+const micToggleLabel = byId('mic-toggle-label');
+const micMenuToggle = byId('mic-menu-toggle');
+const micMenu = byId('mic-menu');
+const micSourceSelect = byId('mic-source-select');
+const micEndpointSelect = byId('mic-endpoint-select');
+const micGain = byId('mic-gain');
+const micGainValue = byId('mic-gain-value');
+const micMuteBtn = byId('mic-mute-btn');
+const micUninstallBtn = byId('mic-uninstall-btn');
+const micDriverGuide = byId('mic-driver-guide');
+const micStatusBar = byId('mic-status-bar');
+let micBusy = false, micFeedback = '', micFeedbackError = false;
+
+function setMicMenuOpen(open) {
+    micMenu.hidden = !open;
+    micMenuToggle.setAttribute('aria-expanded', String(open));
+}
+
+function updateMicControls(snapshot) {
+    const addon = snapshot?.micAddon || null;
+    const mic = snapshot?.mic || null;
+    const installed = addon?.state === 'installed';
+    micInstallWrap.hidden = installed;
+    micToolbar.hidden = !installed;
+    if (!installed) {
+        setMicMenuOpen(false);
+        micInstallBtn.disabled = Boolean(!addon || addon.busy || micBusy);
+        const progress = addon?.state === 'downloading' && addon.total > 0
+            ? ' ' + Math.floor(100 * addon.received / addon.total) + '%' : '';
+        const installText = micFeedback || (addon && addon.state !== 'not-installed' ? (addon.message || '') + progress : '');
+        micStatusBar.classList.toggle('mic-error', addon?.state === 'error' || micFeedbackError);
+        showStatus(micStatusBar, installText);
+        return;
+    }
+
+    const active = Boolean(mic?.active);
+    const waiting = Boolean(mic?.waiting);
+    micToggleBtn.classList.toggle('mic-active', active);
+    micToggleBtn.classList.toggle('mic-waiting', waiting && !active);
+    micToggleBtn.setAttribute('aria-pressed', String(active || waiting));
+    micToggleLabel.textContent = active ? '采集中' : waiting ? '等待确认…' : '麦克风';
+    micToggleBtn.disabled = Boolean(micBusy || addon?.busy);
+    micMuteBtn.disabled = Boolean(micBusy || (!active && !waiting));
+    micUninstallBtn.disabled = Boolean(micBusy || addon?.busy || active || waiting);
+
+    const connectedSources = [];
+    for (const slot of [1, 2]) {
+        const s = slot === 1 ? snapshot : snapshot?.secondary;
+        if (s?.available && s.deviceId) {
+            connectedSources.push({
+                value: slot + ':' + s.deviceId,
+                slot,
+                deviceId: s.deviceId,
+                label: (readableDeviceName(s.device) || ('扩展设备 ' + slot)) + (s.canMic === false ? '（需更新安卓端）' : '')
+            });
+        }
+    }
+    const sourceSignature = JSON.stringify(connectedSources.map(item => [item.value, item.label]));
+    if (micSourceSelect.dataset.sig !== sourceSignature) {
+        micSourceSelect.dataset.sig = sourceSignature;
+        const options = connectedSources.length
+            ? connectedSources.map(item => new Option(item.label, item.value))
+            : [new Option('未连接扩展设备', '')];
+        micSourceSelect.replaceChildren(...options);
+    }
+    if (connectedSources.length) {
+        const preferred = connectedSources.find(item => item.deviceId === mic?.preferredSourceDeviceId)
+            || connectedSources.find(item => item.slot === mic?.preferredSlot)
+            || connectedSources[0];
+        if (!micSourceSelect.value || !connectedSources.some(item => item.value === micSourceSelect.value)) {
+            micSourceSelect.value = preferred.value;
+        }
+    } else {
+        micSourceSelect.value = '';
+    }
+
+    const endpoints = Array.isArray(mic?.endpoints) ? mic.endpoints : [];
+    const endpointSignature = JSON.stringify(endpoints.map(item => [item.id, item.label, item.usable]));
+    if (micEndpointSelect.dataset.sig !== endpointSignature) {
+        micEndpointSelect.dataset.sig = endpointSignature;
+        const options = endpoints.length
+            ? endpoints.map(item => new Option(item.label + (item.usable ? '' : '（冲突不可用）'), item.id))
+            : [new Option('未检测到独立虚拟麦克风', '')];
+        micEndpointSelect.replaceChildren(...options);
+    }
+    if (mic?.selectedEndpointId && endpoints.some(item => item.id === mic.selectedEndpointId)) {
+        micEndpointSelect.value = mic.selectedEndpointId;
+    } else if (endpoints.length && !micEndpointSelect.value) {
+        micEndpointSelect.value = endpoints[0].id;
+    }
+    micDriverGuide.hidden = endpoints.length > 0;
+
+    if (typeof mic?.gainDb === 'number' && !micBusy) {
+        micGain.value = String(mic.gainDb);
+        micGainValue.textContent = (mic.gainDb > 0 ? '+' : '') + mic.gainDb + ' dB';
+    }
+
+    const statusMsg = micFeedback || (active || waiting || mic?.lastErrorCode || !mic?.hasUsableEndpoint ? (mic?.statusMessage || '') : '');
+    micStatusBar.classList.toggle('mic-error', micFeedbackError || Boolean(mic?.lastErrorCode));
+    showStatus(micStatusBar, statusMsg);
+}
+
+async function postMicSession(params) {
+    micBusy = true;
+    micFeedback = '';
+    micFeedbackError = false;
+    try {
+        const response = await fetch(endpoint('mic/session', params), {method: 'POST'});
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.accepted === false) {
+            micFeedback = result.message || '麦克风操作失败，请重试。';
+            micFeedbackError = true;
+        } else if (result.message) {
+            micFeedback = result.message;
+        }
+        if (result.mic && state) {
+            state.mic = result.mic;
+            updateMicControls(state);
+        }
+    } catch (_) {
+        micFeedback = '无法连接控制台麦克风接口，请重试。';
+        micFeedbackError = true;
+    } finally {
+        micBusy = false;
+        if (state) updateMicControls(state);
+    }
+}
+
+micInstallBtn.addEventListener('click', async () => {
+    micBusy = true;
+    micFeedback = '';
+    micFeedbackError = false;
+    try {
+        const response = await fetch(endpoint('mic-addon/install'), {method: 'POST'});
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            micFeedback = result.message || '无法提交麦克风插件安装请求。';
+            micFeedbackError = true;
+        }
+    } catch (_) {
+        micFeedback = '无法提交麦克风插件安装请求，请重试。';
+        micFeedbackError = true;
+    } finally {
+        micBusy = false;
+    }
+});
+
+micUninstallBtn.addEventListener('click', async () => {
+    micBusy = true;
+    micFeedback = '';
+    micFeedbackError = false;
+    try {
+        const response = await fetch(endpoint('mic-addon/uninstall'), {method: 'POST'});
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            micFeedback = result.message || '无法卸载麦克风插件。';
+            micFeedbackError = true;
+        } else {
+            setMicMenuOpen(false);
+        }
+    } catch (_) {
+        micFeedback = '无法提交麦克风插件卸载请求，请重试。';
+        micFeedbackError = true;
+    } finally {
+        micBusy = false;
+    }
+});
+
+micToggleBtn.addEventListener('click', async () => {
+    if (micBusy) return;
+    const isRunning = Boolean(state?.mic?.active || state?.mic?.waiting);
+    if (isRunning) {
+        await postMicSession({action: 'stop'});
+        return;
+    }
+    const [screen, deviceId] = (micSourceSelect.value || '').split(':');
+    const params = {action: 'start'};
+    if (screen) params.screen = screen;
+    if (deviceId) params.deviceId = deviceId;
+    if (micEndpointSelect.value) params.endpoint = micEndpointSelect.value;
+    await postMicSession(params);
+});
+
+micMenuToggle.addEventListener('click', () => setMicMenuOpen(micMenu.hidden));
+
+micSourceSelect.addEventListener('change', async () => {
+    const [screen, deviceId] = (micSourceSelect.value || '').split(':');
+    const params = {action: 'select'};
+    if (screen) params.screen = screen;
+    if (deviceId) params.deviceId = deviceId;
+    if (micEndpointSelect.value) params.endpoint = micEndpointSelect.value;
+    await postMicSession(params);
+});
+
+micEndpointSelect.addEventListener('change', async () => {
+    const params = {action: 'select', endpoint: micEndpointSelect.value || ''};
+    const [screen, deviceId] = (micSourceSelect.value || '').split(':');
+    if (screen) params.screen = screen;
+    if (deviceId) params.deviceId = deviceId;
+    await postMicSession(params);
+});
+
+micGain.addEventListener('input', () => {
+    const val = Number(micGain.value) || 0;
+    micGainValue.textContent = (val > 0 ? '+' : '') + val + ' dB';
+});
+micGain.addEventListener('change', async () => {
+    await postMicSession({action: 'gain', gainDb: micGain.value});
+});
+
+micMuteBtn.addEventListener('click', async () => {
+    await postMicSession({action: 'mute'});
+});
 const trackpad = byId('trackpad'), touchMode = byId('touch-mode');
 const diagram = byId('diagram');
 let state, drag, transform;
@@ -1254,6 +1517,7 @@ async function refresh() {
                     '，声音跟随已关闭，需 Windows 11 24H2 或更新版本'
                 : state.supportLevel === 'full' ? '完整模式' : '';
         updateTouchMode();
+        updateMicControls(state);
         for (const control of pairControls) control.poll();
         updateCards();
         if (openPairedOnLoad) {

@@ -102,6 +102,101 @@ const offered = {
     assert.equal(element('diagnostic-copy').hidden, false);
     console.log('PASS diagnostic UI shows the exact preview and requires fresh explicit confirmation');
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
+
+    // Verify Microphone toolbar UI: icon toggle, dropdown arrow, highlight state, remembered default device
+    const micStart = source.indexOf("const micInstallWrap = byId('mic-install-wrap');");
+    const micStop = source.indexOf("const trackpad = byId('trackpad')", micStart);
+    assert.ok(micStart > 0 && micStop > micStart, 'mic UI block present in ControlPanel.html');
+    const micElements = new Map();
+    const makeMicEl = id => {
+        if (!micElements.has(id)) {
+            const classes = new Set();
+            const attrs = {};
+            const el = {
+                id, textContent: '', value: '', hidden: false, disabled: false,
+                dataset: {}, options: [],
+                classList: {
+                    toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+                    contains(name) { return classes.has(name); }
+                },
+                setAttribute(name, val) { attrs[name] = String(val); },
+                getAttribute(name) { return attrs[name]; },
+                replaceChildren(...items) { this.options = items; },
+                addEventListener(event, fn) { this[event] = fn; }
+            };
+            micElements.set(id, el);
+        }
+        return micElements.get(id);
+    };
+    const micRequests = [];
+    let micReply = {accepted: true, message: '等待设备确认', mic: {active: false, waiting: true, hasUsableEndpoint: true, endpoints: [{id: 'steam-mic:1', label: 'Steam Streaming Microphone', usable: true}], selectedEndpointId: 'steam-mic:1', gainDb: 0}};
+    const micContext = vm.createContext({
+        byId: makeMicEl,
+        Option: function(text, value) { return {text, value}; },
+        readableDeviceName: n => n,
+        state: null,
+        endpoint: (route, data) => route + '?' + new URLSearchParams(data || {}),
+        showStatus: (node, text) => { node.textContent = text || ''; node.hidden = !text; },
+        async fetch(url, options) {
+            micRequests.push({url, options});
+            return {ok: true, async json() { return micReply; }};
+        }
+    });
+    vm.runInContext(source.slice(micStart, micStop), micContext);
+
+    // 1. Not installed -> shows install button, hides mic split toolbar
+    micContext.state = {micAddon: {state: 'not-installed', busy: false}, mic: {installed: false}};
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-install-wrap').hidden, false);
+    assert.equal(makeMicEl('mic-toolbar').hidden, true);
+
+    // 2. Installed & OFF -> shows mic button + dropdown arrow, NOT highlighted, remembers preferred default device
+    const installedIdle = {
+        available: true, device: 'MatePad', deviceId: 'dev-1', canMic: true,
+        secondary: {available: true, device: 'GT6', deviceId: 'dev-2', canMic: true},
+        micAddon: {state: 'installed', busy: false},
+        mic: {
+            installed: true, active: false, waiting: false, hasUsableEndpoint: true,
+            preferredSourceDeviceId: 'dev-2', preferredSlot: 2,
+            selectedEndpointId: 'vb-cable-a:2', gainDb: 3,
+            endpoints: [
+                {id: 'steam-mic:1', label: 'Steam Streaming Microphone', usable: true},
+                {id: 'vb-cable-a:2', label: 'VB-Audio Cable A', usable: true}
+            ]
+        }
+    };
+    micContext.state = installedIdle;
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-install-wrap').hidden, true);
+    assert.equal(makeMicEl('mic-toolbar').hidden, false);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
+    assert.equal(makeMicEl('mic-toggle-btn').getAttribute('aria-pressed'), 'false');
+    assert.equal(makeMicEl('mic-source-select').value, '2:dev-2');
+    assert.equal(makeMicEl('mic-endpoint-select').value, 'vb-cable-a:2');
+
+    // 3. Dropdown arrow toggles menu visibility
+    makeMicEl('mic-menu').hidden = true;
+    makeMicEl('mic-menu-toggle').click();
+    assert.equal(makeMicEl('mic-menu').hidden, false);
+    assert.equal(makeMicEl('mic-menu-toggle').getAttribute('aria-expanded'), 'true');
+
+    // 4. Click mic icon -> starts session with remembered device & highlights button
+    await makeMicEl('mic-toggle-btn').click();
+    assert.equal(micRequests.at(-1).options.method, 'POST');
+    assert.match(micRequests.at(-1).url, /mic\/session\?.*action=start/);
+    assert.match(micRequests.at(-1).url, /screen=2/);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-waiting'), true);
+
+    // 5. Active state highlights button green (.mic-active) and clicking again stops immediately
+    micContext.state = {...installedIdle, mic: {...installedIdle.mic, active: true, waiting: false}};
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), true);
+    assert.equal(makeMicEl('mic-toggle-label').textContent, '采集中');
+    micReply = {ok: true, mic: {...installedIdle.mic, active: false, waiting: false}};
+    await makeMicEl('mic-toggle-btn').click();
+    assert.match(micRequests.at(-1).url, /mic\/session\?.*action=stop/);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
+    console.log('PASS mic UI supports icon toggle, dropdown device memory, highlight state, and stop');
 })().catch(error => {
     console.error(error);
     process.exitCode = 1;

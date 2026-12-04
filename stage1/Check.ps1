@@ -17,7 +17,7 @@ $src = 'CameraPreview.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe
     ForEach-Object { Join-Path $Sources $_ }
 $addonSource = Join-Path $Sources 'CameraAddonManager.cs'
 if (Test-Path -LiteralPath $addonSource) { $src += $addonSource }
-foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs') {
+foreach ($name in 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','MicAddonManager.cs','MicReturnSession.cs') {
     $candidate = Join-Path $Sources $name
     if (Test-Path -LiteralPath $candidate) { $src += $candidate }
 }

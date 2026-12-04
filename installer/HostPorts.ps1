@@ -8,6 +8,7 @@ function Get-StreamPorts([int]$Base, [string]$Protocol) {
 }
 
 function Get-ProductPortNumbers([int]$Primary) {
+    # Companion (Primary + 7) is shared by TDC1-TDC9 control and TDM1 TLS microphone return (no extra port).
     [pscustomobject]@{ Primary=$Primary; Secondary=($Primary + $script:SecondaryOffset)
         Companion=($Primary + 7); Camera=($Primary + 8); Panel=($Primary + 9) }
 }

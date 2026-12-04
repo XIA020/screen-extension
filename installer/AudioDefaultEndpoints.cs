@@ -79,13 +79,71 @@ public static class AudioDefaultEndpoints
         public int Flow { get; private set; }
         public string Adapter { get; private set; }
         public string Description { get; private set; }
+        public string InstanceId { get; private set; }
+        public string ContainerId { get; private set; }
+        public string FriendlyName { get; private set; }
 
         public Endpoint(string id, int flow, string adapter, string description)
+            : this(id, flow, adapter, description, null, null, null)
+        {
+        }
+
+        public Endpoint(string id, int flow, string adapter, string description,
+            string instanceId, string containerId, string friendlyName)
         {
             Id = id;
             Flow = flow;
             Adapter = adapter;
             Description = description;
+            InstanceId = instanceId;
+            ContainerId = containerId;
+            FriendlyName = friendlyName;
+        }
+    }
+
+    public sealed class VirtualMicPair
+    {
+        public string PairId { get; private set; }
+        public string Kind { get; private set; }
+        public string DisplayLabel { get; private set; }
+        public string RenderEndpointId { get; private set; }
+        public string CaptureEndpointId { get; private set; }
+        public string DeviceKey { get; private set; }
+        public bool DefaultRenderConflict { get; private set; }
+        public bool FollowConflict { get; private set; }
+        public bool Usable { get { return !DefaultRenderConflict && !FollowConflict; } }
+
+        public VirtualMicPair(string pairId, string kind, string displayLabel,
+            string renderEndpointId, string captureEndpointId, string deviceKey,
+            bool defaultRenderConflict, bool followConflict)
+        {
+            PairId = pairId;
+            Kind = kind;
+            DisplayLabel = displayLabel;
+            RenderEndpointId = renderEndpointId;
+            CaptureEndpointId = captureEndpointId;
+            DeviceKey = deviceKey;
+            DefaultRenderConflict = defaultRenderConflict;
+            FollowConflict = followConflict;
+        }
+    }
+
+    public sealed class VirtualMicEvaluation
+    {
+        public VirtualMicPair[] Pairs { get; private set; }
+        public VirtualMicPair Selected { get; private set; }
+        public bool DefaultRenderConflict { get; private set; }
+        public bool FollowConflict { get; private set; }
+        public string ErrorCode { get; private set; }
+
+        public VirtualMicEvaluation(VirtualMicPair[] pairs, VirtualMicPair selected,
+            bool defaultRenderConflict, bool followConflict, string errorCode)
+        {
+            Pairs = pairs ?? new VirtualMicPair[0];
+            Selected = selected;
+            DefaultRenderConflict = defaultRenderConflict;
+            FollowConflict = followConflict;
+            ErrorCode = errorCode;
         }
     }
 
@@ -94,7 +152,13 @@ public static class AudioDefaultEndpoints
         var key = new PropertyKey { Format = new Guid(format), Id = id };
         PropertyValue value;
         store.GetValue(ref key, out value);
-        try { return value.Type == 31 ? Marshal.PtrToStringUni(value.Pointer) : null; }
+        try
+        {
+            if (value.Type == 31 && value.Pointer != IntPtr.Zero) return Marshal.PtrToStringUni(value.Pointer);
+            if (value.Type == 72 && value.Pointer != IntPtr.Zero)
+                return ((Guid)Marshal.PtrToStructure(value.Pointer, typeof(Guid))).ToString("B");
+            return null;
+        }
         finally { PropVariantClear(ref value); }
     }
 
@@ -127,7 +191,10 @@ public static class AudioDefaultEndpoints
                                 // Adapter friendly name and immutable endpoint description.
                                 string adapter = ReadString(store, "026e516e-b814-414b-83cd-856d6fef4822", 2);
                                 string description = ReadString(store, "a45c254e-df1c-4efd-8020-67d146a850e0", 2);
-                                endpoints.Add(new Endpoint(id, flow, adapter, description));
+                                string instanceId = ReadString(store, "78c34fc8-104a-4aca-9ea4-524d52996e57", 256);
+                                string containerId = ReadString(store, "8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c", 2);
+                                string friendlyName = ReadString(store, "a45c254e-df1c-4efd-8020-67d146a850e0", 14);
+                                endpoints.Add(new Endpoint(id, flow, adapter, description, instanceId, containerId, friendlyName));
                             }
                             finally { Marshal.ReleaseComObject(store); }
                         }
@@ -145,7 +212,164 @@ public static class AudioDefaultEndpoints
     {
         // Pack45 INF DeviceName matches the adapter property. The renameable
         // endpoint display name can be arbitrary and is not attribution evidence.
-        return string.Equals(endpoint.Adapter, "VB-Audio Virtual Cable", StringComparison.OrdinalIgnoreCase);
+        return endpoint != null && string.Equals(endpoint.Adapter, "VB-Audio Virtual Cable", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsSteamSpeakers(Endpoint endpoint)
+    {
+        return endpoint != null && string.Equals(endpoint.Adapter, "Steam Streaming Speakers", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string VirtualMicKind(Endpoint endpoint)
+    {
+        if (endpoint == null || string.IsNullOrWhiteSpace(endpoint.Adapter)) return null;
+        if (IsCable(endpoint) || IsSteamSpeakers(endpoint)) return null;
+        string adapter = endpoint.Adapter.Trim();
+        if (string.Equals(adapter, "Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase))
+            return "steam-streaming-microphone";
+        if (string.Equals(adapter, "VB-Audio Cable A", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(adapter, "VB-Audio Virtual Cable A", StringComparison.OrdinalIgnoreCase))
+            return "vb-cable-a";
+        if (string.Equals(adapter, "VB-Audio Cable B", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(adapter, "VB-Audio Virtual Cable B", StringComparison.OrdinalIgnoreCase))
+            return "vb-cable-b";
+        if (string.Equals(adapter, "VB-Audio Cable C", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(adapter, "VB-Audio Virtual Cable C", StringComparison.OrdinalIgnoreCase))
+            return "vb-cable-c";
+        if (string.Equals(adapter, "VB-Audio Cable D", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(adapter, "VB-Audio Virtual Cable D", StringComparison.OrdinalIgnoreCase))
+            return "vb-cable-d";
+        return null;
+    }
+
+    public static string VirtualMicDisplayLabel(string kind)
+    {
+        switch (kind)
+        {
+            case "steam-streaming-microphone": return "Steam Streaming Microphone";
+            case "vb-cable-a": return "VB-Audio Cable A";
+            case "vb-cable-b": return "VB-Audio Cable B";
+            case "vb-cable-c": return "VB-Audio Cable C";
+            case "vb-cable-d": return "VB-Audio Cable D";
+            default: return "独立虚拟麦克风";
+        }
+    }
+
+    public static string DeviceIdentityKey(Endpoint endpoint)
+    {
+        if (endpoint == null) return null;
+        string adapter = (endpoint.Adapter ?? "").Trim().ToLowerInvariant();
+        string container = (endpoint.ContainerId ?? "").Trim().ToLowerInvariant();
+        if (container.Length != 0) return adapter + "|" + container;
+        if (adapter.Length != 0) return adapter;
+        return (endpoint.Id ?? "").Trim().ToLowerInvariant();
+    }
+
+    public static VirtualMicEvaluation EvaluateVirtualMicPairs(
+        IEnumerable<Endpoint> endpoints,
+        string[] defaultEndpoints,
+        IEnumerable<string> reservedRenderEndpointIds,
+        IEnumerable<string> reservedDeviceKeys,
+        string preferredPairId = null)
+    {
+        var all = endpoints == null ? new Endpoint[0] : endpoints.Where(item => item != null && !string.IsNullOrWhiteSpace(item.Id)).ToArray();
+        var defaultRender = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (defaultEndpoints != null)
+        {
+            for (int i = 0; i < Math.Min(3, defaultEndpoints.Length); i++)
+                if (!string.IsNullOrWhiteSpace(defaultEndpoints[i])) defaultRender.Add(defaultEndpoints[i]);
+        }
+        var reservedIds = new HashSet<string>(
+            (reservedRenderEndpointIds ?? new string[0]).Where(id => !string.IsNullOrWhiteSpace(id)),
+            StringComparer.OrdinalIgnoreCase);
+        var reservedKeys = new HashSet<string>(
+            (reservedDeviceKeys ?? new string[0]).Where(key => !string.IsNullOrWhiteSpace(key)),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var endpoint in all)
+        {
+            if (reservedIds.Contains(endpoint.Id))
+            {
+                string key = DeviceIdentityKey(endpoint);
+                if (!string.IsNullOrWhiteSpace(key)) reservedKeys.Add(key);
+            }
+        }
+
+        var pairs = new List<VirtualMicPair>();
+        var grouped = all
+            .Select(endpoint => new { Endpoint = endpoint, Kind = VirtualMicKind(endpoint) })
+            .Where(item => item.Kind != null)
+            .GroupBy(item => item.Kind + "|" + (item.Endpoint.ContainerId ?? "").Trim().ToLowerInvariant(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var group in grouped)
+        {
+            var renders = group.Where(item => item.Endpoint.Flow == 0).Select(item => item.Endpoint).ToArray();
+            var captures = group.Where(item => item.Endpoint.Flow == 1).Select(item => item.Endpoint).ToArray();
+            // Reject incomplete or ambiguous render/capture mapping.
+            if (renders.Length != 1 || captures.Length != 1) continue;
+            var render = renders[0];
+            var capture = captures[0];
+            string kind = group.First().Kind;
+            string deviceKey = DeviceIdentityKey(render);
+            bool defaultConflict = defaultRender.Contains(render.Id);
+            bool followConflict = reservedIds.Contains(render.Id) ||
+                (!string.IsNullOrWhiteSpace(deviceKey) && reservedKeys.Contains(deviceKey));
+            string pairId = kind + ":" + ((render.ContainerId ?? "").Trim().Length > 0
+                ? render.ContainerId.Trim().ToLowerInvariant()
+                : render.Id.Trim().ToLowerInvariant());
+            pairs.Add(new VirtualMicPair(
+                pairId,
+                kind,
+                VirtualMicDisplayLabel(kind),
+                render.Id,
+                capture.Id,
+                deviceKey,
+                defaultConflict,
+                followConflict));
+        }
+
+        var ordered = pairs
+            .OrderBy(item => VirtualMicKindRank(item.Kind))
+            .ThenBy(item => item.PairId, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (ordered.Length == 0)
+            return new VirtualMicEvaluation(ordered, null, false, false, "driver_missing");
+
+        VirtualMicPair preferred = null;
+        if (!string.IsNullOrWhiteSpace(preferredPairId))
+        {
+            preferred = ordered.FirstOrDefault(item =>
+                string.Equals(item.PairId, preferredPairId, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(item.RenderEndpointId, preferredPairId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (preferred != null)
+        {
+            if (preferred.Usable)
+                return new VirtualMicEvaluation(ordered, preferred, false, false, null);
+            return new VirtualMicEvaluation(ordered, preferred, preferred.DefaultRenderConflict, preferred.FollowConflict, "route_conflict");
+        }
+
+        var firstUsable = ordered.FirstOrDefault(item => item.Usable);
+        if (firstUsable != null)
+            return new VirtualMicEvaluation(ordered, firstUsable, false, false, null);
+
+        bool anyDefaultConflict = ordered.Any(item => item.DefaultRenderConflict);
+        bool anyFollowConflict = ordered.Any(item => item.FollowConflict);
+        return new VirtualMicEvaluation(ordered, ordered[0], anyDefaultConflict, anyFollowConflict, "route_conflict");
+    }
+
+    private static int VirtualMicKindRank(string kind)
+    {
+        switch (kind)
+        {
+            case "steam-streaming-microphone": return 0;
+            case "vb-cable-a": return 1;
+            case "vb-cable-b": return 2;
+            case "vb-cable-c": return 3;
+            case "vb-cable-d": return 4;
+            default: return 9;
+        }
     }
 
     public static IEnumerable<Endpoint> RoutingCandidates(IEnumerable<Endpoint> endpoints)
