@@ -100,7 +100,11 @@ public static class ScreenArrangement
             var requested = candidate;
             requested.Fields &= modeFields;
             if (ChangeDisplaySettingsEx(display, ref requested, IntPtr.Zero, test, IntPtr.Zero) == 0)
-                return ChangeDisplaySettingsEx(display, ref requested, IntPtr.Zero, updateRegistry, IntPtr.Zero);
+            {
+                int result = ChangeDisplaySettingsEx(display, ref requested, IntPtr.Zero, updateRegistry, IntPtr.Zero);
+                if (result == 0) DisplayPaths.Invalidate();
+                return result;
+            }
         }
         return -2;
     }
@@ -162,7 +166,7 @@ public static class ScreenArrangement
 
     public static bool PreservePositions(DisplayPaths.DesktopLayout previous, string added)
     {
-        var current = DisplayPaths.ReadDesktopLayout();
+        var current = DisplayPaths.ReadDesktopLayout(true);
         var rectangles = current.Sources.Select(source => {
             var old = previous.Sources.FirstOrDefault(item => item.Identity == source.Identity);
             return new Rectangle(old == null ? source.X : old.X, old == null ? source.Y : old.Y,

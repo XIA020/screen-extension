@@ -361,7 +361,7 @@ function Set-AppUninstallRegistration([string]$AppDir) {
     $cameraExe = Join-Path $AppDir 'CameraPreview.exe'
     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($cameraExe)
     $Version = $versionInfo.ProductVersion
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    if (!(ConvertTo-ReleasePanelVersion $Version)) {
         throw 'Missing application version（控制台载荷缺少有效的应用版本）。'
     }
     $uninstallCmd = '"{0}" --uninstall' -f $setupExe
@@ -1686,9 +1686,14 @@ function Update-OwnedLegacyShortcut([string]$Target, [string]$DesktopPath) {
 }
 
 function ConvertTo-ReleasePanelVersion([string]$Text) {
-    $parsed = $null
-    if ($Text -match '\A[0-9]+\.[0-9]+\.[0-9]+\z' -and [version]::TryParse($Text, [ref]$parsed)) {
-        return $parsed
+    if ($Text -cmatch '\A((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-beta\.([1-9][0-9]*))?\z') {
+        $number = $Matches[1]
+        $revision = [int]::MaxValue
+        if ($Matches[2]) {
+            if (![int]::TryParse($Matches[2], [ref]$revision) -or $revision -eq [int]::MaxValue) { return }
+        }
+        $parsed = $null
+        if ([version]::TryParse("$number.$revision", [ref]$parsed)) { return $parsed }
     }
 }
 

@@ -122,7 +122,7 @@ internal static class ReleaseUpdateChecks
                 !((string)offer["notes"]).Contains("example") && !((string)offer["notes"]).Contains("<b>"),
                 "stable selection, safe notes, publication date and Android guidance");
             Request(api + "/update", "GET", 403);
-            foreach (string action in new[] { "check", "defer", "apply" })
+            foreach (string action in new[] { "check", "check-beta", "defer", "apply" })
             {
                 Request(api + "/update/" + action, "POST", 403);
                 Request(api + "/update/" + action + "?key=" + Token, "POST", 403, "http://invalid.example");
@@ -149,6 +149,34 @@ internal static class ReleaseUpdateChecks
             Api("check");
             Pass((bool)Wait("available")["remind"] && (bool)Api()["canApply"] && Hits("slow", "package") == 0,
                 "manual check restores the reminder and update action");
+        }
+    }
+
+    private static void CheckBeta()
+    {
+        Version parsed;
+        int revision;
+        Pass(ReleaseUpdateManager.TryBetaVersion("v0.4.1-beta.1", out parsed, out revision) &&
+             parsed == new Version(0, 4, 1) && revision == 1 &&
+             !ReleaseUpdateManager.TryStableVersion("v0.4.1-beta.1", out parsed),
+             "beta.1 parses only through the explicit beta parser");
+        using (var updater = Manager("beta-current"))
+        {
+            updater.BeginCheck(false);
+            Wait("available");
+            Pass(Hits("beta-current", "beta.json") == 0, "startup requests only the stable catalog");
+            Api("check-beta");
+            Wait("current", "该渠道最新版");
+            Pass(Hits("beta-current", "beta.json") == 1, "manual beta route parses the installed beta without offering it");
+        }
+        using (var updater = Manager("beta-next"))
+        {
+            Api("check-beta");
+            var beta = Wait("available");
+            Pass((string)beta["newVersion"] == "0.4.1-beta.2" && (string)beta["currentChannel"] == "内测" &&
+                (string)beta["windowsAsset"] == "TabletDisplay-Setup.exe", "manual beta route offers a newer beta");
+            Api("check");
+            Pass((string)Wait("available")["newVersion"] == "0.4.1", "same-base stable release supersedes the installed beta");
         }
     }
 
@@ -245,6 +273,12 @@ internal static class ReleaseUpdateChecks
                 typeof(ControlPanel).GetField("audioFollowLock", Private).SetValue(panel, new object());
                 typeof(ControlPanel).GetField("audioFollow", Private).SetValue(panel, new AudioFollowDisplay(
                     Path.Combine(lab, "diagnostic-audio.json"), null, null, () => null));
+                var recoveries = typeof(ControlPanel).GetField("recoveries", Private);
+                var recoveryType = recoveries.FieldType.GetElementType();
+                var recoverySlots = Array.CreateInstance(recoveryType, 2);
+                for (int slot = 0; slot < 2; slot++)
+                    recoverySlots.SetValue(Activator.CreateInstance(recoveryType, true), slot);
+                recoveries.SetValue(panel, recoverySlots);
                 var owner = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
                 typeof(CameraPreview).GetField("controlLock", Private).SetValue(owner, new object());
                 var sessionField = typeof(CameraPreview).GetField("sessions", Private);
@@ -263,7 +297,7 @@ internal static class ReleaseUpdateChecks
                     var diagnostic = Request(api + "/diagnostics?key=" + Token, "GET");
                     Pass(diagnostic.ContainsKey("logs") && diagnostic.ContainsKey("ports") &&
                         !Json.Serialize(diagnostic).Contains(Token), "diagnostic route is authenticated and does not export the access key");
-                    CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting();
+                    CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); CheckBeta();
                 }
                 finally { server.Close(); thread.Join(3000); }
             }

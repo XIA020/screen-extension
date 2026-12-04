@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $lab = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ("artifacts\check-" + [guid]::NewGuid().ToString('N')))).FullName
+$env:TEMP = $env:TMP = $lab
 $installer = Join-Path (Resolve-Path -LiteralPath $Payload) 'Install.ps1'
 $archive = Join-Path (Resolve-Path -LiteralPath $Addon) 'TabletDisplay-VirtualCamera-win-x64.zip'
 $sums = Join-Path $Addon 'SHA256SUMS.txt'
@@ -158,7 +159,7 @@ foreach ($branch in 'managed','prototype') {
         faultInjection = @{}
     }
     $before = Hashes (Join-Path $app 'virtual-camera')
-    Run-Installer $box @('-InstallerSource',$setup) 11
+    Run-Installer $box @('-InstallerSource',$setup,'-LegacyFixture')
     $after = Read-State $box
     Check ((Hashes (Join-Path $app 'virtual-camera')) -eq $before -and $after.comRegistrations -contains $dll -and
         !($after.history -match 'Unregister-Com') -and (Test-Path -LiteralPath (Join-Path $app 'Install-VirtualCameraAddon.ps1'))) "$branch upgrade preserves legacy camera bytes and COM"
@@ -181,6 +182,7 @@ $rollbackApp = Join-Path $lab 'rollback-app'
 $null = New-Item -ItemType Directory -Path $rollbackApp
 $registrationMarker = Join-Path $rollbackApp 'fixture-registration'
 $panelProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion
+$compatibilityVersion = if ($panelProductVersion -match '^0\.4\.1-beta\.[1-9][0-9]*$') { '0.4.0' } else { $panelProductVersion }
 try {
     Install-CameraAddon $rollbackApp $archive $sha {
         param($dll)
@@ -205,7 +207,7 @@ try {
     $reader = [IO.StreamReader]::new($entry.Open())
     try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
     Check ($manifest.minPanelVersion -eq '0.2.0' -and
-        $manifest.maxPanelVersion -eq $panelProductVersion) 'component manifest spans 0.2.0 through the deployed panel version'
+        $manifest.maxPanelVersion -eq $compatibilityVersion) 'component manifest spans 0.2.0 through the deployed panel version'
     $originalManifestHash = $manifest.files[0].sha256
     $manifest.files[0].sha256 = '0' * 64
     $entry.Delete()
@@ -242,7 +244,7 @@ try {
 $legacySha = (Get-FileHash -LiteralPath $tamperedManifestArchive).Hash
 $legacyStage = Join-Path $lab 'legacy-stage'
 $null = New-Item -ItemType Directory -Path $legacyStage
-Check ((Expand-VerifiedCameraArchive $tamperedManifestArchive $legacySha $legacyStage ([version]$panelProductVersion)) -eq '0.2.0') 'current panel accepts legacy 0.2.0-only camera archive'
+Check ((Expand-VerifiedCameraArchive $tamperedManifestArchive $legacySha $legacyStage ([version]'0.3.0')) -eq '0.2.0') '0.3 panel accepts legacy 0.2.0-only camera archive'
 
 $redirectedApp = Join-Path $lab 'linked-app'
 $null = New-Item -ItemType Junction -Path $redirectedApp -Target $rollbackApp

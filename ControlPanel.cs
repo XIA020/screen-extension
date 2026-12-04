@@ -41,6 +41,8 @@ internal sealed class ControlPanel : IDisposable
     private readonly IdleDisplayRetry[] idleDisplayRetries = { new IdleDisplayRetry(), new IdleDisplayRetry() };
     private bool idleCleanupQueued, idleCleanupActive;
     private readonly object audioFollowLock = new object();
+    private readonly string[] captureBackends = new string[2];
+    private readonly int[] observedCaptureRebuilds = new int[2];
     private readonly DateTime[] captureChecked = new DateTime[2];
     private readonly Rectangle[] lastCapture = new Rectangle[2];
     private readonly object captureLock = new object();
@@ -64,6 +66,7 @@ internal sealed class ControlPanel : IDisposable
     private volatile bool closing;
     private TopologyRecovery topologyRecovery;
     private volatile string lastActivePrimaryTarget, lastActiveSecondaryTarget;
+    private readonly TargetRecovery[] driverRecovery = { new TargetRecovery(), new TargetRecovery() };
     private volatile string recoveredTopology;
     private volatile bool topologySuspended;
     private readonly string identityCancelName = @"Local\TabletDisplay-IdentityCancel-" + Guid.NewGuid().ToString("N");
@@ -495,7 +498,7 @@ internal sealed class ControlPanel : IDisposable
                     response.Headers["Content-Disposition"] = "attachment; filename=TabletDisplay-diagnostics.json";
                     Reply(response, new JavaScriptSerializer().Serialize(
                         DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
-                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null), hostIsolation, primaryBasePort, secondaryBasePort)));
+                            ReadFollow(settings => settings.FollowEndpoint != null || settings.LiveFollowEndpoint != null), hostIsolation, primaryBasePort, secondaryBasePort, DescribeCapture)));
                     return;
                 case "/update":
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
@@ -516,8 +519,10 @@ internal sealed class ControlPanel : IDisposable
                     if (secondaryDevice.Available) nearby.OnConnected(2, secondaryDevice.Id, ReadAudioBinding() == null);
                     var state = DeviceProperties(primaryDevice);
                     var state2 = DeviceProperties(secondaryDevice);
-                    state["displayMode"] = ReadDisplayMode(1, primaryDevice, display, secondaryDisplay, main);
-                    state2["displayMode"] = ReadDisplayMode(2, secondaryDevice, secondaryDisplay, secondaryDisplay, main);
+                    state["displayMode"] = ReadDisplayMode(1, primaryDevice, display, main);
+                    state2["displayMode"] = ReadDisplayMode(2, secondaryDevice, secondaryDisplay, main);
+                    state["captureBinding"] = recoveries[0].Status;
+                    state2["captureBinding"] = recoveries[1].Status;
                     state["secondary"] = state2;
                     state["address"] = owner.LocalAddress;
                     state["version"] = AppVersion.Number;
@@ -704,9 +709,11 @@ internal sealed class ControlPanel : IDisposable
                     }), secondDisplay: secondDisplay);
                     return;
                 case "/update/check":
+                case "/update/check-beta":
                 case "/update/defer":
                 case "/update/apply":
-                    if (route == "/update/check") releaseUpdate.BeginCheck(true);
+                    if (route == "/update/check" || route == "/update/check-beta")
+                        releaseUpdate.BeginCheck(true, route == "/update/check-beta");
                     else if (route == "/update/defer") releaseUpdate.Defer(request.QueryString["version"]);
                     else releaseUpdate.BeginApply(request.QueryString["version"]);
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
@@ -855,9 +862,10 @@ internal sealed class ControlPanel : IDisposable
         string target = primaryTarget;
         if (target != null)
         {
-            string primary = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(target);
-            return secondaryDisplay != null && string.Equals(primary, secondaryDisplay, StringComparison.OrdinalIgnoreCase)
-                ? null : primary;
+            var secondary = ReadSecondaryRuntime();
+            if (secondary != null && string.Equals(DisplayPaths.CanonicalTarget(target),
+                DisplayPaths.CanonicalTarget(secondary.target), StringComparison.OrdinalIgnoreCase)) return null;
+            return DisplayPaths.ActiveVirtualDisplay(target);
         }
         string display = ScreenArrangement.FindExtendedDisplay();
         if (secondaryDisplay == null || !string.Equals(display, secondaryDisplay, StringComparison.OrdinalIgnoreCase))
@@ -879,6 +887,8 @@ internal sealed class ControlPanel : IDisposable
         if (now - captureChecked[index] < TimeSpan.FromSeconds(1)) return lastCapture[index];
         captureChecked[index] = now;
         lastCapture[index] = Rectangle.Empty;
+        captureBackends[index] = null;
+        observedCaptureRebuilds[index] = 0;
         string log = slot == 1 ? primaryLog : Path.Combine(
             ReadAudioBinding() == null ? SecondaryRuntimeDirectory : AudioCaptureData, "sunshine.log");
         if (string.IsNullOrEmpty(log)) return Rectangle.Empty;
@@ -892,12 +902,15 @@ internal sealed class ControlPanel : IDisposable
                 int connected = tail.LastIndexOf("CLIENT CONNECTED", StringComparison.Ordinal);
                 int disconnected = tail.LastIndexOf("CLIENT DISCONNECTED", StringComparison.Ordinal);
                 if (connected < 0 || disconnected > connected) return Rectangle.Empty;
-                var captures = Regex.Matches(tail.Substring(connected),
-                    @"Capture size\s*:\s*(\d+)x(\d+)\s+Offset\s*:\s*(-?\d+)x(-?\d+)");
-                if (captures.Count == 0) return Rectangle.Empty;
-                var values = captures[captures.Count - 1].Groups;
-                lastCapture[index] = new Rectangle(int.Parse(values[3].Value), int.Parse(values[4].Value),
-                    int.Parse(values[1].Value), int.Parse(values[2].Value));
+                var capture = DiagnosticReport.ParseCapture(tail.Substring(connected));
+                captureBackends[index] = capture.Backend;
+                observedCaptureRebuilds[index] = capture.Rebuilds;
+                if (!capture.Bounds.IsEmpty)
+                {
+                    var desktop = SystemInformation.VirtualScreen;
+                    lastCapture[index] = new Rectangle(capture.Bounds.X + desktop.X, capture.Bounds.Y + desktop.Y,
+                        capture.Bounds.Width, capture.Bounds.Height);
+                }
             }
         }
         catch (IOException) { }
@@ -905,7 +918,28 @@ internal sealed class ControlPanel : IDisposable
         return lastCapture[index];
     }
 
-    private string ReadDisplayMode(int slot, CameraPreview.DeviceState device, string source, string second, Rectangle main)
+    private object[] DescribeCapture(DisplayPaths.DesktopLayout layout)
+    {
+        var secondary = ReadSecondaryRuntime();
+        string executable = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "live-audio-host", "sunshine.exe");
+        return Enumerable.Range(1, 2).Select(slot => {
+            Rectangle capture;
+            string backend;
+            int rebuilds;
+            lock (captureLock)
+            {
+                capture = ReadStreamCaptureCore(slot);
+                backend = captureBackends[slot - 1];
+                rebuilds = observedCaptureRebuilds[slot - 1];
+            }
+            return DiagnosticReport.DescribeCapture(slot, layout, capture, backend, rebuilds,
+                layout.FindTarget(ReadSlotTarget(slot)), recoveries[slot - 1].Status,
+                recoveries[slot - 1].Rebuilds, DiagnosticReport.HostGeneration(executable, slot,
+                    secondary == null ? (int?)null : secondary.processId, secondary == null ? 0 : secondary.started));
+        }).ToArray();
+    }
+
+    private string ReadDisplayMode(int slot, CameraPreview.DeviceState device, string source, Rectangle main)
     {
         if (!device.Available && !device.Legacy)
             return null;
@@ -913,17 +947,24 @@ internal sealed class ControlPanel : IDisposable
         bool extended = !independent.IsEmpty && !independent.IntersectsWith(main) &&
             ScreenArrangement.MovableDisplays().Contains(source);
         Rectangle capture = ReadStreamCapture(slot);
-        if (!extended)
-        {
-            bool mtt = slot == 2 || IsManagedDisplay();
-            bool borrowedPrimary = slot == 2 && IsPrimaryTargetBorrowed();
-            string required = slot == 1 || borrowedPrimary ? primaryTarget : null;
-            string excluded = slot == 1 ? DisplayPaths.VirtualTarget(second, true) : borrowedPrimary ? null : primaryTarget;
-            if (DisplayPaths.HasClonedVirtualOutput(mtt, required, excluded)) return "duplicate";
-        }
+        string target = ReadSlotTarget(slot);
+        if (target != null && DisplayPaths.HasClonedVirtualOutput(slot == 2 || IsManagedDisplay(), target, null))
+            return "duplicate";
         if (!capture.IsEmpty && capture == main) return "primary";
         if (extended && (capture.IsEmpty || capture == independent)) return "extended";
         return capture.IsEmpty ? "unknown" : "other";
+    }
+
+    private string ReadSlotTarget(int slot)
+    {
+        if (slot == 1) return IsPrimaryTargetBorrowed() ? null : primaryTarget;
+        var runtime = ReadSecondaryRuntime();
+        return runtime == null ? null : runtime.target;
+    }
+
+    internal static bool ShouldRestoreTarget(bool resumed, bool occupied, bool wasIndependent, bool isMissing)
+    {
+        return resumed && occupied && wasIndependent && isMissing;
     }
 
     private static Dictionary<string, object> DeviceProperties(CameraPreview.DeviceState device)
@@ -1513,9 +1554,25 @@ internal sealed class ControlPanel : IDisposable
     private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args)
     {
         if (closing) return;
-        if (args.Mode == Microsoft.Win32.PowerModes.Suspend) topologySuspended = true;
+        if (args.Mode == Microsoft.Win32.PowerModes.Suspend)
+        {
+            lock (displayLifecycle)
+            {
+                topologySuspended = true;
+                DisplayPaths.Invalidate();
+                lastActivePrimaryTarget = lastActiveSecondaryTarget = null;
+                try
+                {
+                    var layout = DisplayPaths.ReadDesktopLayout();
+                    for (int slot = 1; slot <= 2; slot++)
+                        RememberIndependentTarget(slot, layout);
+                }
+                catch (System.ComponentModel.Win32Exception ex) { Trace.TraceWarning(ex.Message); }
+            }
+        }
         if (args.Mode == Microsoft.Win32.PowerModes.Resume)
         {
+            DisplayPaths.Invalidate();
             topologySuspended = false;
             topologyRecovery.Schedule(true);
         }
@@ -1523,6 +1580,7 @@ internal sealed class ControlPanel : IDisposable
 
     private void OnDisplaySettingsChanged(object sender, EventArgs args)
     {
+        DisplayPaths.Invalidate();
         if (!closing && !topologySuspended) topologyRecovery.Schedule(false);
     }
 
@@ -1536,8 +1594,13 @@ internal sealed class ControlPanel : IDisposable
                 if (closing) return;
                 string revision = DisplayPaths.ReadDesktopLayout().Revision;
                 if (!resumed && revision == recoveredTopology) return;
-                RestoreMissingTarget(lastActivePrimaryTarget, lastActiveSecondaryTarget);
-                RestoreMissingTarget(lastActiveSecondaryTarget, lastActivePrimaryTarget);
+                if (resumed && !audioTransition && !idleCleanupActive &&
+                    !DisplayPaths.HasClonedVirtualOutput(true, null, null))
+                {
+                    RestoreMissingTarget(1, true, lastActivePrimaryTarget, lastActiveSecondaryTarget);
+                    RestoreMissingTarget(2, true, lastActiveSecondaryTarget, lastActivePrimaryTarget);
+                }
+                CheckDriverRecovery(DisplayPaths.ReadDesktopLayout());
                 recoveredTopology = DisplayPaths.ReadDesktopLayout().Revision;
                 for (int slot = 0; slot < 2; slot++) liveSlotStates[slot] = null;
                 AudioFollowDisplay.InvalidateEndpointCache();
@@ -1553,11 +1616,74 @@ internal sealed class ControlPanel : IDisposable
         catch (Exception) { NearbyDevices.LogReconnect("topology recovery: failed"); }
     }
 
-    private static void RestoreMissingTarget(string target, string excluded)
+    private void RestoreMissingTarget(int slot, bool resumed, string target, string excluded)
     {
-        if (target != null && !string.Equals(target, excluded, StringComparison.OrdinalIgnoreCase) &&
-            DisplayPaths.ActiveVirtualDisplay(target) == null)
+        if (target == null || string.Equals(target, excluded, StringComparison.OrdinalIgnoreCase)) return;
+        if (ShouldRestoreTarget(resumed, IsSlotOccupied(slot), true, DisplayPaths.ActiveVirtualDisplay(target) == null))
             DisplayPaths.EnableVirtual(true, target, excluded);
+    }
+
+    internal sealed class TargetRecovery
+    {
+        internal string Target { get; private set; }
+        private bool wasUnavailable;
+
+        internal void Remember(string target)
+        {
+            Target = target;
+            wasUnavailable = false;
+        }
+
+        internal bool ObserveAvailability(bool available)
+        {
+            if (Target == null) return false;
+            if (!available)
+            {
+                wasUnavailable = true;
+                return false;
+            }
+            bool restore = wasUnavailable;
+            Remember(null);
+            return restore;
+        }
+    }
+
+    private void CheckDriverRecovery(DisplayPaths.DesktopLayout layout)
+    {
+        if (idleCleanupActive || audioTransition) return;
+        var candidates = new string[2];
+        for (int slot = 1; slot <= 2; slot++)
+        {
+            var recovery = driverRecovery[slot - 1];
+            string target = ReadSlotTarget(slot);
+            if (!IsSlotOccupied(slot) || !string.Equals(target, recovery.Target, StringComparison.OrdinalIgnoreCase))
+            {
+                recovery.Remember(null);
+                continue;
+            }
+            var active = layout.FindTarget(target);
+            if (active == null) candidates[slot - 1] = target;
+            else if (active.PrimarySource || active.CloneGroup != null) recovery.Remember(null);
+        }
+        if (candidates.All(target => target == null)) return;
+        var available = DisplayPaths.AvailableTargets(candidates);
+        for (int slot = 1; slot <= 2; slot++)
+        {
+            string target = candidates[slot - 1];
+            if (target != null && driverRecovery[slot - 1].ObserveAvailability(available.Contains(target)) &&
+                !DisplayPaths.HasClonedVirtualOutput(true, null, null))
+                DisplayPaths.EnableVirtual(true, target, ReadSlotTarget(3 - slot));
+        }
+    }
+
+    private void RememberIndependentTarget(int slot, DisplayPaths.DesktopLayout layout)
+    {
+        string id = ReadSlotTarget(slot);
+        var target = layout.FindTarget(id);
+        string value = target != null && !target.PrimarySource && target.CloneGroup == null && IsSlotOccupied(slot)
+            ? id : null;
+        if (slot == 1) lastActivePrimaryTarget = value;
+        else lastActiveSecondaryTarget = value;
     }
 
     internal sealed class TopologyRecovery : IDisposable
@@ -1670,17 +1796,16 @@ internal sealed class ControlPanel : IDisposable
                         else owner.SetAudioMode(slot, savedAudio, device.Session);
                     }
                 }
-                string slotDisplay = slot == 1 ? ReadPrimaryDisplay(second) : second;
-                if (managed && !topologySuspended && (device.Available || device.Legacy))
+                if (managed && !topologySuspended)
                 {
-                    string activeTarget = DisplayPaths.VirtualTarget(slotDisplay, true);
-                    if (activeTarget != null)
-                    {
-                        if (slot == 1) lastActivePrimaryTarget = activeTarget;
-                        else lastActiveSecondaryTarget = activeTarget;
-                    }
+                    string ownedTarget = ReadSlotTarget(slot);
+                    var active = DisplayPaths.ReadDesktopLayout().FindTarget(ownedTarget);
+                    if (!device.Available && !device.Legacy) driverRecovery[slot - 1].Remember(null);
+                    else if (active != null)
+                        driverRecovery[slot - 1].Remember(active.PrimarySource || active.CloneGroup != null ? null : ownedTarget);
                 }
-                CheckCaptureRecovery(slot, device, slotDisplay, managed);
+                string slotDisplay = slot == 1 ? ReadPrimaryDisplay(second) : second;
+                CheckCaptureRecovery(slot, device, slotDisplay);
                 var retry = idleDisplayRetries[slot - 1];
                 if (!CanCleanIdleDisplay(slot, second, managed))
                 {
@@ -1732,7 +1857,7 @@ internal sealed class ControlPanel : IDisposable
                     if (slot == 1 && managed)
                     {
                         FindPrimaryTarget();
-                        primary = ReadPrimaryDisplay(second);
+                        primary = primaryTarget;
                     }
                     attempted = true;
                 }
@@ -1764,7 +1889,11 @@ internal sealed class ControlPanel : IDisposable
                 else if (attempted)
                 {
                     retry.Complete(DateTime.UtcNow, success);
-                    if (success && slot == 1 && !managed) primaryTarget = null;
+                    if (success)
+                    {
+                        DisplayPaths.Invalidate();
+                        if (slot == 1 && !managed) primaryTarget = null;
+                    }
                 }
             }
         }
@@ -1778,48 +1907,94 @@ internal sealed class ControlPanel : IDisposable
 
     private sealed class CaptureRecovery
     {
-        public string DeviceId, Display;
+        public string DeviceId, Display, Target;
+        public volatile string Status;
         public Rectangle Bounds;
         public DateTime NextAttempt;
-        public int Attempts;
+        public int Attempts, Rebuilds;
+        public string Revision;
+        public object Session;
+        public bool Pending;
     }
 
-    private void CheckCaptureRecovery(int slot, CameraPreview.DeviceState device, string display, bool managed)
+    private void CheckCaptureRecovery(int slot, CameraPreview.DeviceState device, string display)
     {
         var recovery = recoveries[slot - 1];
-        Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
-        Rectangle bounds = ScreenArrangement.Read(display);
-        if (!device.CanSelectDisplay || string.IsNullOrEmpty(device.Id) || bounds.IsEmpty || main.IsEmpty ||
-            bounds.IntersectsWith(main) || !ScreenArrangement.MovableDisplays().Contains(display) ||
-            ReadStreamCapture(slot) != main)
+        var topology = DisplayPaths.ReadDesktopLayout();
+        var target = topology.FindTarget(ReadSlotTarget(slot));
+        var source = topology.Sources.FirstOrDefault(candidate => candidate.Name == display);
+        Rectangle bounds = source == null ? Rectangle.Empty : new Rectangle(source.X, source.Y, source.Width, source.Height);
+        string status = !device.Available && !device.Legacy ? null :
+            target == null ? "target-missing" : target.CloneGroup != null || target.PrimarySource ? "target-shared" :
+            source == null || target.SourceName != display ? "source-mismatch" : null;
+        Rectangle capture = ReadStreamCapture(slot);
+        bool mismatch = status == null && target != null && !capture.IsEmpty && capture != bounds;
+        if (mismatch) status = "capture-mismatch";
+        if (recovery.Status != status && status != null)
+            NearbyDevices.LogReconnect("capture binding: " + status);
+        recovery.Status = status;
+        if (!mismatch || !device.CanSelectDisplay || string.IsNullOrEmpty(device.Id))
         {
             recovery.DeviceId = null;
             return;
         }
         DateTime now = DateTime.UtcNow;
-        if (recovery.DeviceId != device.Id || recovery.Display != display || recovery.Bounds != bounds)
+        if (recovery.DeviceId != device.Id || recovery.Target != target.Key ||
+            recovery.Display != display || recovery.Bounds != bounds || recovery.Revision != topology.Revision ||
+            recovery.Session != device.Session)
         {
             recovery.DeviceId = device.Id;
             recovery.Display = display;
+            recovery.Target = target.Key;
             recovery.Bounds = bounds;
+            recovery.Revision = topology.Revision;
+            recovery.Session = device.Session;
             recovery.NextAttempt = now.AddSeconds(1);
             recovery.Attempts = 0;
-            return;
         }
-        if (recovery.Attempts >= 2 || now < recovery.NextAttempt) return;
+        if (recovery.Pending || recovery.Attempts >= 2 || now < recovery.NextAttempt) return;
+        recovery.Pending = true;
         recovery.Attempts++;
         recovery.NextAttempt = now.AddSeconds(5);
-        int index = FindCaptureIndex(display);
-        if (index >= 0 && ScreenArrangement.Read(display) == bounds)
-            owner.SelectDisplay(slot, device.Id, index);
+        string expectedTarget = target.Key;
+        QueueCaptureProbe(displayLifecycle, () => FindCaptureIndex(display, topology), index => {
+            recovery.Pending = false;
+            if (closing || topologySuspended || index < 0) return;
+            var current = owner.GetDeviceState(slot);
+            // Refresh even if the notification has not arrived yet.
+            var currentLayout = DisplayPaths.ReadDesktopLayout(true);
+            var currentTarget = currentLayout.FindTarget(ReadSlotTarget(slot));
+            if (CanCommitCapture(topology.Generation, currentLayout.Generation, expectedTarget, display,
+                currentTarget) && current.Session == device.Session && current.Id == device.Id &&
+                recovery.Status == "capture-mismatch" && recovery.DeviceId == device.Id &&
+                owner.SelectDisplay(slot, device.Id, index, device.Session))
+                recovery.Rebuilds++;
+        });
     }
 
-    private static int FindCaptureIndex(string display)
+    internal static void QueueCaptureProbe(object lifecycle, Func<int> probe, Action<int> commit)
+    {
+        ThreadPool.QueueUserWorkItem(_ => {
+            int index = -1;
+            try { index = probe(); }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+            try { lock (lifecycle) commit(index); }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+        });
+    }
+
+    internal static bool CanCommitCapture(long generation, long currentGeneration, string target, string source,
+        DisplayPaths.DesktopTarget actual)
+    {
+        return generation == currentGeneration && actual != null && actual.Key == target &&
+            actual.SourceName == source && actual.CloneGroup == null && !actual.PrimarySource;
+    }
+
+    private static int FindCaptureIndex(string display, DisplayPaths.DesktopLayout topology)
     {
         string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "live-audio-host");
         string program = Path.Combine(root, "tools", "dxgi-info.exe");
         if (!File.Exists(program)) return -1;
-        var topology = DisplayPaths.ReadDesktopLayout();
         using (var probe = Process.Start(new ProcessStartInfo(program) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
             StandardOutputEncoding = new UTF8Encoding(false)
@@ -1836,8 +2011,7 @@ internal sealed class ControlPanel : IDisposable
                 .Cast<Match>().Select(match => match.Groups[1].Value).ToArray();
             // Only use the enumeration if all current desktop sources are present exactly once.
             var expected = new HashSet<string>(topology.Sources.Select(source => source.Name), StringComparer.OrdinalIgnoreCase);
-            if (names.Length != expected.Count || !expected.SetEquals(names) ||
-                topology.Revision != DisplayPaths.ReadDesktopLayout().Revision) return -1;
+            if (names.Length != expected.Count || !expected.SetEquals(names)) return -1;
             int index = Array.FindIndex(names, name => string.Equals(name, display, StringComparison.OrdinalIgnoreCase));
             return index <= 12 ? index : -1;
         }
@@ -2789,10 +2963,11 @@ internal sealed class ControlPanel : IDisposable
                 throw new InvalidOperationException("专用捕获进程未通过端点核验。");
             string currentSecond = ReadSecondaryDisplay();
             string first = ReadPrimaryDisplay(currentSecond);
-            if (slot == 1 && (first == null || !ScreenArrangement.MovableDisplays().Contains(first)))
+            if (slot == 1 && (first == null || !ScreenArrangement.MovableDisplays().Contains(first) ||
+                primaryTarget != null && DisplayPaths.HasClonedVirtualOutput(IsManagedDisplay(), primaryTarget, null)))
             {
                 bool managed = IsManagedDisplay();
-                string excluded = DisplayPaths.VirtualTarget(currentSecond, true);
+                string excluded = ReadSlotTarget(2) ?? DisplayPaths.VirtualTarget(currentSecond, true);
                 string display = TabletDisplay.DisplayPaths.EnableVirtual(managed, FindPrimaryTarget(), excluded);
                 if (display == null && !managed)
                 {
@@ -2807,7 +2982,9 @@ internal sealed class ControlPanel : IDisposable
             string targetDisplay = slot == 1 ? ReadPrimaryDisplay(ReadSecondaryDisplay()) : ReadSecondaryDisplay();
             Rectangle bounds = ScreenArrangement.Read(targetDisplay);
             Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
+            string expectedTarget = ReadSlotTarget(slot);
             if (bounds.IsEmpty || main.IsEmpty || bounds.IntersectsWith(main) ||
+                expectedTarget != null && DisplayPaths.HasClonedVirtualOutput(slot == 2 || IsManagedDisplay(), expectedTarget, null) ||
                 !ScreenArrangement.MovableDisplays().Contains(targetDisplay) ||
                 (slot == 2 && borrowedPrimaryTarget != null &&
                     !string.Equals(DisplayPaths.VirtualTarget(targetDisplay, true), borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase)) ||
@@ -2830,8 +3007,9 @@ internal sealed class ControlPanel : IDisposable
             string display = slot == 1 ? ReadPrimaryDisplay(second) : second;
             var device = owner.GetDeviceState(slot);
             var layout = DisplayPaths.ReadDesktopLayout();
+            var target = layout.FindTarget(ReadSlotTarget(slot));
             if (!device.Available || string.IsNullOrEmpty(device.Id) || device.Id != request.QueryString["id"] ||
-                string.IsNullOrEmpty(display) || !string.Equals(display, request.QueryString["display"], StringComparison.OrdinalIgnoreCase) ||
+                (target != null && target.CloneGroup != null) || string.IsNullOrEmpty(display) || !string.Equals(display, request.QueryString["display"], StringComparison.OrdinalIgnoreCase) ||
                 !ScreenArrangement.MovableDisplays().Contains(display) ||
                 !layout.Sources.Any(source => !source.Primary && source.Name == display))
             {

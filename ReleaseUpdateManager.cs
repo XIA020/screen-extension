@@ -18,6 +18,8 @@ internal sealed class ReleaseUpdateManager : IDisposable
     private const string DownloadPrefix = "TabletDisplay-Update-";
     private const int PackageLimit = 512 * 1024 * 1024;
     private static readonly Uri Official = new Uri("https://api.github.com/repos" + Repository + "?per_page=100");
+    private const string BetaPath = "/files/screen-extension/";
+    private static readonly Uri BetaCatalog = new Uri("https://dl.xcbkyd.top" + BetaPath + "beta.json");
     private static readonly Regex PackageName = new Regex(
         @"^TabletDisplay-Setup(?:-(?:win(?:dows)?-)?(?:x64|amd64))?\.exe$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -29,7 +31,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
     private readonly bool fixture;
     private bool busy, disposed;
     private string state = "idle", message = "等待检查更新";
-    private Version deferred;
+    private string deferred;
     private Release release;
     private Download staged;
     private long received, total;
@@ -54,30 +56,32 @@ internal sealed class ReleaseUpdateManager : IDisposable
             return new {
                 state, message, busy, received, total,
                 currentVersion = AppVersion.Number,
-                newVersion = release == null ? null : release.Version.ToString(),
+                currentChannel = "内测",
+                newVersion = release == null ? null : release.Tag,
                 publishedAt = release == null ? null : release.PublishedAt,
                 notes = release == null ? null : release.Notes,
                 windowsAsset = release == null ? null : release.Package.name,
                 androidVersion = release == null ? null : release.AndroidVersion,
                 androidHint = release == null || release.AndroidVersion == null ? null :
                     "在 Android 设备上覆盖安装同签名 APK，以保留配对和数据。",
-                remind = release != null && deferred != release.Version && state != "installing",
+                remind = release != null && deferred != release.Tag && state != "installing",
                 canApply = !busy && release != null && state != "installing" && state != "complete"
             };
     }
 
-    internal void BeginCheck(bool manual)
+    internal void BeginCheck(bool manual, bool beta = false)
     {
+        beta = manual && beta;
         lock (gate)
         {
             if (disposed || (state == "installing" || state == "complete")) return;
             if (manual) deferred = null;
             if (busy) return;
             busy = true;
-            SetStatus("checking", "正在检查正式发布渠道…");
+            SetStatus("checking", beta ? "正在检查内测发布渠道…" : "正在检查正式发布渠道…");
             ThreadPool.QueueUserWorkItem(_ => {
                 if (!manual && !fixture) CleanExpiredDownloads();
-                Check();
+                Check(beta);
             });
         }
     }
@@ -87,7 +91,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
         lock (gate)
         {
             if (!MatchesRelease(version) || busy || (state == "installing" || state == "complete")) return;
-            deferred = release.Version;
+            deferred = release.Tag;
         }
     }
 
@@ -107,10 +111,10 @@ internal sealed class ReleaseUpdateManager : IDisposable
 
     private bool MatchesRelease(string version)
     {
-        return release != null && release.Version.ToString() == version;
+        return release != null && release.Tag == version;
     }
 
-    private void Check()
+    private void Check(bool beta)
     {
         Release found = null;
         string result, detail;
@@ -118,41 +122,45 @@ internal sealed class ReleaseUpdateManager : IDisposable
         try
         {
             var serializer = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-            var rows = serializer.Deserialize<ReleaseRow[]>(ReadText(catalog, RequestKind.Catalog, 8 * 1024 * 1024, 5000));
+            var rows = beta ? new[] { ReadBeta(serializer) } :
+                serializer.Deserialize<ReleaseRow[]>(ReadText(catalog, RequestKind.Catalog, 8 * 1024 * 1024, 5000));
             if (rows == null) throw new InvalidDataException();
             bool supportsWindowsX64 = Environment.Is64BitProcess &&
                 SupportsUpdates(WindowsEnvironment.NativeArchitecture(), WindowsEnvironment.Build());
             foreach (var row in rows)
             {
                 Version version;
-                if (row == null || row.draft != false || row.prerelease != false ||
-                    !TryStableVersion(row.tag_name, out version)) continue;
+                int betaNumber = 0;
+                if (row == null || row.draft != false || row.prerelease != beta ||
+                    !(beta ? TryBetaVersion(row.tag_name, out version, out betaNumber) :
+                        TryStableVersion(row.tag_name, out version))) continue;
                 stable = true;
                 var assets = (row.assets ?? new Asset[0]).Where(asset => asset != null && asset.name != null).ToArray();
                 var installers = assets.Where(asset => PackageName.IsMatch(asset.name)).ToArray();
                 if (installers.Length != 1 || !supportsWindowsX64) continue;
                 compatible = true;
-                if (version <= AppVersion.Current || found != null && version <= found.Version) continue;
+                if (!IsNewer(version, betaNumber) || found != null && version <= found.Version) continue;
                 var android = assets.FirstOrDefault(asset => asset.name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase));
                 var androidTag = android == null ? Match.Empty : Regex.Match(android.name, @"(?:^|[-_v])([0-9]+(?:\.[0-9]+){1,2})(?=[-_.])");
                 DateTimeOffset published;
                 found = new Release {
-                    Version = version, Notes = CleanNotes(row.body), Package = installers[0],
+                    Version = version, Tag = beta ? row.tag_name.TrimStart('v') : version.ToString(), Notes = CleanNotes(row.body), Package = installers[0],
                     Checksum = assets.SingleOrDefault(asset => asset.name == SumsName),
                     PublishedAt = DateTimeOffset.TryParse(row.published_at, out published) ? published.ToString("o") : null,
                     AndroidVersion = android == null ? null : androidTag.Success ? androidTag.Groups[1].Value : version.ToString()
                 };
             }
             result = found != null ? "available" : compatible ? "current" : "no-release";
-            detail = found != null ? "有可用的正式更新" : compatible ? "当前已是最新版" :
-                stable ? "暂无适用于 Windows x64 的正式安装包" : "暂无已发布的正式版";
+            string channel = beta ? "内测" : "正式";
+            detail = found != null ? "有可用的" + channel + "更新" : compatible ? (beta ? "当前已是该渠道最新版" : "当前已是最新版") :
+                stable ? "暂无适用于 Windows x64 的" + channel + "安装包" : "暂无已发布的" + channel + "版";
         }
         catch (WebException error)
         {
             var response = error.Response as HttpWebResponse;
             if (response != null)
             {
-                using (response) detail = "正式发布渠道暂不可用（HTTP " + (int)response.StatusCode + "）";
+                using (response) detail = (beta ? "内测" : "正式") + "发布渠道暂不可用（HTTP " + (int)response.StatusCode + "）";
                 result = "unavailable";
             }
             else
@@ -164,7 +172,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
         catch (Exception)
         {
             result = "unavailable";
-            detail = "正式发布渠道暂不可用，无法读取发布信息";
+            detail = (beta ? "内测" : "正式") + "发布渠道暂不可用，无法读取发布信息";
         }
         Download old = null;
         lock (gate)
@@ -194,7 +202,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
             lock (gate) { download = staged; staged = null; }
             if (download == null)
             {
-                if (release.Checksum == null) throw new UpdateError("正式发布缺少 SHA256SUMS.txt 校验清单");
+                if (release.Checksum == null) throw new UpdateError("发布缺少 SHA256SUMS.txt 校验清单");
                 Uri sums = AssetUri(release.Checksum);
                 Uri package = AssetUri(release.Package);
                 download = new Download(tempRoot, release.Package.name);
@@ -212,7 +220,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
                     if (!string.Equals(actual, download.ExpectedHash, StringComparison.OrdinalIgnoreCase))
                         throw new UpdateError("安装包 SHA-256 校验失败，已取消安装");
                 }
-                bool hasEmbeddedSignature = VerifyPackage(file, download.PackagePath, release.Version);
+                bool hasEmbeddedSignature = VerifyPackage(file, download.PackagePath, release.Tag);
                 VerifySignature(download.PackagePath, hasEmbeddedSignature);
                 if (streaming())
                 {
@@ -271,6 +279,48 @@ internal sealed class ReleaseUpdateManager : IDisposable
         return WindowsEnvironment.SupportLevel(architecture, build, false) != "blocked";
     }
 
+    private ReleaseRow ReadBeta(JavaScriptSerializer serializer)
+    {
+        var uri = fixture ? new Uri(catalog, "beta.json") : BetaCatalog;
+        var manifest = serializer.Deserialize<BetaManifest>(ReadText(uri, RequestKind.Catalog, 32 * 1024, 5000));
+        Version version;
+        int betaNumber;
+        if (manifest == null || manifest.schemaVersion != 1 ||
+            !TryBetaVersion(manifest.version, out version, out betaNumber) || !manifest.version.StartsWith("v", StringComparison.Ordinal))
+            throw new InvalidDataException();
+        var directory = new Uri(uri, manifest.version + "/");
+        return new ReleaseRow {
+            draft = false, prerelease = true, tag_name = manifest.version, body = manifest.notes,
+            published_at = manifest.publishedAt,
+            assets = new[] {
+                BetaAsset(directory, "TabletDisplay-Setup.exe"), BetaAsset(directory, SumsName)
+            }
+        };
+    }
+
+    private static Asset BetaAsset(Uri directory, string name)
+    {
+        return new Asset { name = name, browser_download_url = new Uri(directory, name).AbsoluteUri };
+    }
+
+    internal static bool TryBetaVersion(string tag, out Version version, out int betaNumber)
+    {
+        version = null;
+        betaNumber = 0;
+        Match match = Regex.Match(tag ?? "", @"^v?([0-9]+\.[0-9]+\.[0-9]+)-beta\.([1-9][0-9]*)\z");
+        return match.Success && TryStableVersion(match.Groups[1].Value, out version) &&
+            int.TryParse(match.Groups[2].Value, out betaNumber) && betaNumber < int.MaxValue;
+    }
+
+    private static bool IsNewer(Version version, int betaNumber)
+    {
+        if (version != AppVersion.Current) return version > AppVersion.Current;
+        Version current;
+        int currentBeta;
+        return TryBetaVersion(AppVersion.Number, out current, out currentBeta) &&
+            (betaNumber == 0 || betaNumber > currentBeta);
+    }
+
     internal static bool TryStableVersion(string tag, out Version version)
     {
         version = null;
@@ -297,7 +347,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
         if (!Uri.TryCreate(asset.browser_download_url, UriKind.Absolute, out uri) ||
             !Allowed(uri, RequestKind.Asset, 0) ||
             !fixture && !uri.AbsolutePath.EndsWith("/" + asset.name, StringComparison.Ordinal))
-            throw new UpdateError("正式发布的下载地址不受信任");
+            throw new UpdateError("发布文件的下载地址不受信任");
         return uri;
     }
 
@@ -312,7 +362,10 @@ internal sealed class ReleaseUpdateManager : IDisposable
         if (fixture) return IsLoopback(uri) && uri.Port == catalog.Port;
         if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
             return false;
-        if (kind == RequestKind.Catalog) return Official.Equals(uri);
+        if (kind == RequestKind.Catalog) return Official.Equals(uri) || BetaCatalog.Equals(uri);
+        if (uri.Host == BetaCatalog.Host && redirect == 0 && uri.Query.Length == 0)
+            return Regex.IsMatch(uri.AbsolutePath, @"^" + Regex.Escape(BetaPath) +
+                @"v[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*/(?:TabletDisplay-Setup\.exe|SHA256SUMS\.txt)\z");
         if (uri.Host == "github.com")
             return uri.AbsolutePath.StartsWith(Repository + "/download/", StringComparison.OrdinalIgnoreCase);
         return redirect > 0 && (uri.Host == "release-assets.githubusercontent.com" || uri.Host == "objects.githubusercontent.com");
@@ -397,7 +450,7 @@ internal sealed class ReleaseUpdateManager : IDisposable
         return hash;
     }
 
-    private static bool VerifyPackage(Stream file, string path, Version expected)
+    private static bool VerifyPackage(Stream file, string path, string expected)
     {
         bool signed;
         using (var reader = new BinaryReader(file, Encoding.UTF8, true))
@@ -434,9 +487,12 @@ internal sealed class ReleaseUpdateManager : IDisposable
             uint certificateOffset = reader.ReadUInt32(), certificateSize = reader.ReadUInt32();
             signed = certificateOffset != 0 || certificateSize != 0;
         }
-        Version embedded;
-        if (!TryStableVersion(FileVersionInfo.GetVersionInfo(path).ProductVersion, out embedded) || embedded != expected)
-            throw new UpdateError("安装包版本与正式发布版本不一致");
+        string product = FileVersionInfo.GetVersionInfo(path).ProductVersion;
+        Version embedded, expectedStable;
+        bool valid = TryStableVersion(expected, out expectedStable)
+            ? TryStableVersion(product, out embedded) && embedded == expectedStable
+            : string.Equals(product, expected, StringComparison.Ordinal);
+        if (!valid) throw new UpdateError("安装包版本与" + (expected.Contains("-beta.") ? "内测" : "正式") + "发布版本不一致");
         return signed;
     }
 
@@ -530,16 +586,24 @@ internal sealed class ReleaseUpdateManager : IDisposable
     private sealed class Release
     {
         internal Version Version;
-        internal string Notes, PublishedAt, AndroidVersion;
+        internal string Tag, Notes, PublishedAt, AndroidVersion;
         internal Asset Package, Checksum;
 
         internal bool SameAssets(Release other)
         {
-            return Version == other.Version && Package.name == other.Package.name &&
+            return Tag == other.Tag && Package.name == other.Package.name &&
                 Package.browser_download_url == other.Package.browser_download_url &&
                 Checksum != null && other.Checksum != null &&
                 Checksum.browser_download_url == other.Checksum.browser_download_url;
         }
+    }
+
+    private sealed class BetaManifest
+    {
+        public int schemaVersion { get; set; }
+        public string version { get; set; }
+        public string notes { get; set; }
+        public string publishedAt { get; set; }
     }
 
     private sealed class ReleaseRow

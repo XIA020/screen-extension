@@ -914,11 +914,11 @@ try {
         $profile = Get-TabletText $profilePath | ConvertFrom-Json
         if (!$firstTarget) { $firstTarget = $profile.primaryTarget }
         $mainLog = Join-Path (Split-Path -LiteralPath $profile.sunshineConfig) 'sunshine.log'
-        $displays | Where-Object {
-            if ($firstTarget) { [TabletDisplay.DisplayPaths]::VirtualTarget($_, $true) -eq $firstTarget }
-            else { $profile.primaryDisplayId -and (Read-CaptureId $mainLog $_) -eq $profile.primaryDisplayId }
-        } |
-            Select-Object -First 1
+        if ($firstTarget) { [TabletDisplay.DisplayPaths]::ActiveVirtualDisplay($firstTarget) }
+        else {
+            $displays | Where-Object { $profile.primaryDisplayId -and (Read-CaptureId $mainLog $_) -eq $profile.primaryDisplayId } |
+                Select-Object -First 1
+        }
     } else {
         [TabletDisplay.MonitorProbe]::FindExtendedParsec()
     }
@@ -1007,12 +1007,16 @@ try {
             exit 0
         }
         $attached = $displays | Where-Object {
-            if ($saved.target) { [TabletDisplay.DisplayPaths]::VirtualTarget($_, $true) -eq $saved.target }
-            else { $_ -eq $saved.display -and (Read-CaptureId $streamLog $_) -eq $saved.displayId }
+            !$saved.target -and $_ -eq $saved.display -and (Read-CaptureId $streamLog $_) -eq $saved.displayId
         } | Select-Object -First 1
         $removed = !$managed -and (Set-SecondAdapter $false)
-        if (!$removed -and $attached -and $attached -ne $first) {
-            if (![TabletDisplay.DisplayPaths]::DisableMtt($attached)) {
+        $detachTarget = if ($saved.target) { [TabletDisplay.DisplayPaths]::CanonicalTarget($saved.target) }
+            elseif ($attached -and $attached -ne $first) { [TabletDisplay.DisplayPaths]::VirtualTarget($attached, $true) }
+        if (!$removed -and $detachTarget -and [TabletDisplay.DisplayPaths]::ActiveVirtualDisplay($detachTarget)) {
+            if ($firstTarget -and $detachTarget -eq [TabletDisplay.DisplayPaths]::CanonicalTarget($firstTarget)) {
+                throw 'Capture target ownership mismatch（串流记录与主路目标重合）'
+            }
+            if (![TabletDisplay.DisplayPaths]::DisableVirtual($detachTarget, $true)) {
                 throw 'Second display did not detach（第二副屏未能停用）'
             }
         }
@@ -1034,7 +1038,7 @@ try {
         }
         if (!$second) {
             $second = [TabletDisplay.DisplayPaths]::EnableVirtual($true, $null, $firstTarget)
-            $activated = $second
+            $activated = if ($second) { [TabletDisplay.DisplayPaths]::VirtualTarget($second, $true) }
         }
         if (!$second) { throw 'Second display unavailable（无法启用第二路虚拟屏，请检查驱动）' }
         $desktopMode = [ScreenArrangement]::Read($second)
@@ -1089,6 +1093,9 @@ try {
         Write-TabletText $secretFile ([Convert]::ToBase64String($secured))
     }
     $targetId = [TabletDisplay.DisplayPaths]::VirtualTarget($second, $true)
+    if ($targetId -and [TabletDisplay.DisplayPaths]::HasClonedVirtualOutput($true, $targetId, $null)) {
+        throw 'Capture target is cloned（串流目标与其他屏幕复制）'
+    }
     if ($borrowedTarget -and $targetId -ne $borrowedTarget) {
         throw 'Borrowed display target changed（借用的显示目标已变化）'
     }
@@ -1098,7 +1105,10 @@ try {
     $candidate = [guid]::Empty
     $useCache = !$borrowedTarget -and $targetId -and $cached -and $cached.target -eq $targetId -and
         [guid]::TryParse([string]$cached.displayId, [ref]$candidate)
-    $offset = "(?m)^\s*Offset\s*:\s*$($target.Bounds.X)x$($target.Bounds.Y)\s*$"
+    $desktopBounds = [Windows.Forms.SystemInformation]::VirtualScreen
+    $captureX = $target.Bounds.X - $desktopBounds.X
+    $captureY = $target.Bounds.Y - $desktopBounds.Y
+    $offset = "(?m)^\s*Offset\s*:\s*$($captureX)x$($captureY)\s*$"
     $plans = if ($useCache) { 'cached', 'probe' } else { 'probe' }
     foreach ($plan in $plans) {
         $displayId = if ($plan -eq 'cached') { $candidate.ToString('B') } else { $null }
@@ -1132,6 +1142,11 @@ try {
                 $observed = Read-CaptureId $streamLog $second
                 if ($observed -and $observed -ne $displayId) { break }
                 if ($observed -and (Select-String -LiteralPath $streamLog -Pattern $offset -Quiet)) {
+                    [TabletDisplay.DisplayPaths]::Invalidate()
+                    if ($targetId -and ([TabletDisplay.DisplayPaths]::ActiveVirtualDisplay($targetId) -ne $second -or
+                        [TabletDisplay.DisplayPaths]::HasClonedVirtualOutput($true, $targetId, $null))) {
+                        throw 'Capture source changed（串流目标已停用或合并到复制屏）'
+                    }
                     if ($borrowedTarget) {
                         $refresh = 0
                         if ([TabletDisplay.DisplayPaths]::ActiveVirtualDisplay($borrowedTarget) -ne $second -or
@@ -1173,7 +1188,7 @@ try {
         } finally { $process.Dispose() }
     }
     if ($activated) {
-        try { $null = [TabletDisplay.DisplayPaths]::DisableMtt($activated) } catch {}
+        try { $null = [TabletDisplay.DisplayPaths]::DisableVirtual($activated, $true) } catch {}
     }
     if ($enabledAdapter) {
         try { $null = Set-SecondAdapter $false } catch {}

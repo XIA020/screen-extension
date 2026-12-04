@@ -141,12 +141,12 @@ internal sealed class CameraPreview : Form
         }
     }
 
-    public bool SelectDisplay(int slot, string deviceId, int index)
+    public bool SelectDisplay(int slot, string deviceId, int index, object expectedSession = null)
     {
         lock (controlLock)
         {
             var session = sessions[slot - 1];
-            return session != null && session.CanSelectDisplay && session.Id == deviceId &&
+            return session != null && (expectedSession == null || ReferenceEquals(session, expectedSession)) && session.CanSelectDisplay && session.Id == deviceId &&
                 index >= 0 && index <= 12 && Send(session, writer => {
                     writer.Write((byte)8);
                     writer.Write((byte)index);

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Management;
@@ -23,7 +25,8 @@ internal static class DiagnosticReport
     [DllImport("kernel32.dll")] private static extern uint GetConsoleCP();
     [DllImport("kernel32.dll")] private static extern uint GetConsoleOutputCP();
 
-    internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989)
+    internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989,
+        Func<DisplayPaths.DesktopLayout, object[]> capture = null)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
@@ -33,6 +36,7 @@ internal static class DiagnosticReport
         {
             schemaVersion = 1,
             version = AppVersion.Number,
+            releaseTag = AppVersion.Tag,
             build = ReadBuild(root),
             osBuild = WindowsEnvironment.Build(),
             nativeArchitecture = WindowsEnvironment.NativeArchitecture(),
@@ -45,7 +49,7 @@ internal static class DiagnosticReport
             userCulture = CultureInfo.CurrentCulture.Name,
             codePages = new { ansi = GetACP(), oem = GetOEMCP(), consoleInput = GetConsoleCP(), consoleOutput = GetConsoleOutputCP() },
             gpuAdapters = Safe(ReadGpuAdapters, new object[0]),
-            display = Safe(ReadDisplays, null),
+            display = Safe(() => ReadDisplays(capture), null),
             sunshineServices = Safe(ReadServices, new object[0]),
             ports = Safe(() => ReadPorts(primaryPort, secondaryPort), new object[0]),
             audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable },
@@ -100,13 +104,16 @@ internal static class DiagnosticReport
         }
     }
 
-    private static object ReadDisplays()
+    private static object ReadDisplays(Func<DisplayPaths.DesktopLayout, object[]> capture)
     {
         var layout = DisplayPaths.ReadDesktopLayout();
         return new
         {
             mttAvailable = DisplayPaths.AvailableMttCount(),
             otherVirtualAvailable = DisplayPaths.AvailableVirtualCount(false),
+            topologyGeneration = layout.Generation,
+            targets = DescribeTargets(layout.Targets),
+            capture = capture == null ? new object[0] : Safe(() => capture(layout), new object[0]),
             paths = layout.Sources.Select((source, index) => {
                 string model = DisplayPaths.AdapterPciModel(source.AdapterLuid);
                 return new {
@@ -115,11 +122,106 @@ internal static class DiagnosticReport
                 adapterPciModel = model,
                 adapterName = AdapterVendor(model),
                 source.Width, source.Height, source.X, source.Y, source.Primary,
-                virtualDisplay = DisplayPaths.VirtualTarget(source.Name, true) != null ||
-                    DisplayPaths.VirtualTarget(source.Name, false) != null
+                virtualDisplay = layout.Targets.Any(target => target.SourceName == source.Name &&
+                    (target.Mtt || target.OtherVirtual))
                 };
             }).ToArray()
         };
+    }
+
+    internal static object[] DescribeTargets(IEnumerable<DisplayPaths.DesktopTarget> targets)
+    {
+        var cloneGroups = targets.Where(target => target.CloneGroup != null).Select(target => target.CloneGroup)
+            .Distinct().ToList();
+        return targets.Select((target, index) => (object)new {
+            device = "TARGET-" + (index + 1),
+            adapterLuid = target.AdapterLuid.ToString("X16", CultureInfo.InvariantCulture),
+            targetId = target.TargetId,
+            gdiSource = SafeGdiSource(target.SourceName),
+            cloneGroup = target.CloneGroup == null ? (int?)null : cloneGroups.IndexOf(target.CloneGroup) + 1,
+            width = target.Width, height = target.Height, refreshHz = target.RefreshHz, hdrEnabled = target.HdrEnabled,
+            virtualDisplay = target.Mtt || target.OtherVirtual
+        }).ToArray();
+    }
+
+    private static string SafeGdiSource(string name)
+    {
+        return Regex.IsMatch(name ?? "", @"\A\\\\\.\\DISPLAY[0-9]+\z", RegexOptions.IgnoreCase) ? name : null;
+    }
+
+    internal static object DescribeCapture(int slot, DisplayPaths.DesktopLayout layout, Rectangle bounds,
+        string backend, int rebuilds, DisplayPaths.DesktopTarget expected, string binding, int requests, long? hostGeneration)
+    {
+        var sources = layout.Sources.Where(source => !bounds.IsEmpty &&
+            bounds == new Rectangle(source.X, source.Y, source.Width, source.Height)).Take(2).ToArray();
+        string actual = sources.Length == 1 ? sources[0].Name : null;
+        return new {
+            slot, backend, outputSource = SafeGdiSource(actual),
+            outputTargets = layout.Targets.Where(target => actual != null && target.SourceName == actual)
+                .Select(target => target.Key).ToArray(),
+            expectedTarget = expected == null ? null : expected.Key,
+            binding, rebuilds, rebuildRequests = requests, hostGeneration
+        };
+    }
+
+    internal static long? HostGeneration(string executable, int slot, int? secondaryId, long secondaryStart)
+    {
+        if (slot == 2 && !secondaryId.HasValue) return null;
+        long? generation = null;
+        bool ambiguous = false;
+        foreach (var process in Process.GetProcessesByName("sunshine"))
+        {
+            using (process)
+            {
+                try
+                {
+                    if (!string.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase)) continue;
+                    long started = process.StartTime.ToUniversalTime().Ticks;
+                    bool secondary = process.Id == secondaryId && (secondaryStart == 0 || started == secondaryStart);
+                    if (secondary != (slot == 2)) continue;
+                    if (generation.HasValue) ambiguous = true;
+                    generation = started;
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+        return ambiguous ? null : generation;
+    }
+
+    internal sealed class CaptureObservation
+    {
+        internal Rectangle Bounds;
+        internal string Backend;
+        internal int Rebuilds;
+    }
+
+    internal static CaptureObservation ParseCapture(string text)
+    {
+        var result = new CaptureObservation();
+        var captures = Regex.Matches(text,
+            @"Capture size\s*:\s*(\d+)x(\d+)\s+Offset\s*:\s*(-?\d+)x(-?\d+)");
+        int initialized = 0;
+        for (int i = 0; i < captures.Count; i++)
+        {
+            var capture = captures[i];
+            int end = i + 1 == captures.Count ? text.Length : captures[i + 1].Index;
+            string following = text.Substring(capture.Index + capture.Length, end - capture.Index - capture.Length);
+            bool duplication = following.Contains("Desktop resolution [");
+            bool frame = following.Contains("Capture format [");
+            if (!duplication && !frame && i + 1 != captures.Count) continue;
+            var values = capture.Groups;
+            int x, y, width, height;
+            if (int.TryParse(values[3].Value, out x) && int.TryParse(values[4].Value, out y) &&
+                int.TryParse(values[1].Value, out width) && int.TryParse(values[2].Value, out height))
+            {
+                result.Bounds = new Rectangle(x, y, width, height);
+                result.Backend = duplication ? "DXGI" : frame ? "WGC" : null;
+                if (duplication || frame) initialized++;
+            }
+        }
+        result.Rebuilds = Math.Max(0, initialized - 1);
+        return result;
     }
 
     private static string AdapterVendor(string model)
@@ -229,6 +331,10 @@ internal static class DiagnosticReport
 
     internal static string EventCode(string line)
     {
+        if (line.Contains("capture binding: target-missing")) return "串流目标已停用或断开";
+        if (line.Contains("capture binding: target-shared")) return "串流目标与其他屏幕复制";
+        if (line.Contains("capture binding: source-mismatch")) return "串流目标的桌面源已变化";
+        if (line.Contains("capture binding: capture-mismatch")) return "串流捕获位置与目标不符";
         if (line.Contains("topology recovery: host online")) return "拓扑重建后宿主在线";
         if (line.Contains("topology recovery: host pending")) return "拓扑重建后等待宿主";
         if (line.Contains("topology recovery: failed")) return "拓扑恢复失败";

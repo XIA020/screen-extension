@@ -109,7 +109,8 @@ p{color:#bbbdc2;margin-bottom:12px}
   <span id="release-version"></span>
   <span id="platform-support" role="status"></span>
   <small id="stream-address" hidden></small>
-  <button id="release-check" type="button">检查更新</button>
+  <button id="release-check" type="button">检查正式版</button>
+  <button id="release-check-beta" type="button">手动检查内测版</button>
   <button id="diagnostics-download" type="button">导出脱敏诊断</button>
   <span id="diagnostics-status" role="status"></span>
   <details id="release-details">
@@ -268,7 +269,7 @@ const releaseDetails = byId('release-details');
 let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0, lastReleaseReminder;
 function showRelease(status) {
     releaseSnapshot = status;
-    byId('release-version').textContent = '当前版本 ' + status.currentVersion;
+    byId('release-version').textContent = '当前版本 ' + status.currentVersion + (status.currentChannel ? '（' + status.currentChannel + '）' : '');
     const reminder = status.remind ? status.newVersion : null;
     if (reminder && reminder !== lastReleaseReminder) releaseDetails.open = true;
     lastReleaseReminder = reminder;
@@ -286,6 +287,7 @@ function showRelease(status) {
     showStatus(byId('release-notes'), status.notes);
     showStatus(byId('release-android'), status.androidHint ? 'Android ' + status.androidVersion + '。' + status.androidHint : '');
     byId('release-check').disabled = status.busy || status.state === 'complete';
+    byId('release-check-beta').disabled = byId('release-check').disabled;
     byId('release-apply').disabled = !status.canApply;
     byId('release-apply').textContent = status.state === 'waiting-stream' ? '继续安装' :
         status.state === 'error' ? '重试更新' : '更新';
@@ -304,7 +306,7 @@ async function readRelease(action) {
         const status = await response.json();
         if (revision !== releaseRevision) return;
         showRelease(status);
-        if (action === 'check' || action === 'apply') releaseDetails.open = true;
+        if (action === 'check' || action === 'check-beta' || action === 'apply') releaseDetails.open = true;
         if (action === 'defer') releaseDetails.open = false;
     } catch (_) {
         if (revision === releaseRevision && (action || releaseDetails.open)) {
@@ -316,7 +318,7 @@ async function readRelease(action) {
         else releasePoll = false;
     }
 }
-for (const action of ['check', 'apply', 'defer']) {
+for (const action of ['check', 'check-beta', 'apply', 'defer']) {
     byId('release-' + action).addEventListener('click', () => readRelease(action));
 }
 readRelease();
@@ -632,10 +634,14 @@ function updateCards() {
         const mode = session.displayMode || (screen ? 'extended' : 'unknown');
         const modeNames = {extended:'扩展',duplicate:'复制',primary:'主屏串流',other:'串流来源异常',unknown:'等待确认'};
         card.querySelector('[data-display-mode]').textContent = modeNames[mode] || modeNames.unknown;
-        showStatus(card.querySelector('[data-display-mode-note]'), session.available && mode !== 'extended'
-            ? mode === 'duplicate' || mode === 'primary'
-                ? '需要独立副屏时，请断开后从本页重新连接。'
-                : '暂时无法确认独立副屏。可从本页断开后重新连接。'
+        const bindingNotes = {
+            'target-missing':'扩展目标已停用或断开。需要独立副屏时，可重新连接。',
+            'target-shared':'当前目标与其他屏复制。需要独立副屏时，可重新连接。',
+            'source-mismatch':'扩展目标的桌面源已变化。可重新连接。',
+            'capture-mismatch':'捕获位置与目标不符。画面未恢复时，可重新连接。'
+        };
+        showStatus(card.querySelector('[data-display-mode-note]'), session.available
+            ? bindingNotes[session.captureBinding] || (mode === 'extended' ? '' : '需要独立副屏时，可重新连接。')
             : '');
         card.querySelector('[data-device-status]').textContent = session.available
             ? session.usesUsbNetwork ? 'USB 已连接' : '已连接'
@@ -1142,7 +1148,7 @@ async function refresh() {
             control.refreshFrame({});
         }
     }
-    setTimeout(refresh, 300);
+    setTimeout(refresh, 750);
 }
 
 function layoutScreens() {

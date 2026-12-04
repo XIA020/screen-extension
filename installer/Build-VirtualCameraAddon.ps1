@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $versionSource = [IO.File]::ReadAllText((Join-Path $root 'AppVersion.cs'), [Text.Encoding]::UTF8)
-$match = [regex]::Match($versionSource, 'internal const string Number = "([0-9]+\.[0-9]+\.[0-9]+)";')
+$match = [regex]::Match($versionSource, 'internal const string CameraCompatibilityNumber = "([0-9]+\.[0-9]+\.[0-9]+)";')
 if (!$match.Success) { throw 'Invalid AppVersion（无法读取控制台版本）。' }
 $maximumPanelVersion = [version]$match.Groups[1].Value
 if ($MinimumPanelVersion -gt $maximumPanelVersion) { throw 'Invalid panel version range（控制台兼容版本范围无效）。' }

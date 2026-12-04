@@ -72,8 +72,16 @@ Assert-PanelShortcut
 'PASS Unicode migration replaces the Chinese legacy link in place and persists all four fields'
 
 function Invoke-FixtureUninstall {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'installer/Install.ps1') -IsolatedRoot $box -Uninstall
-    if ($LASTEXITCODE) { throw "Fixture uninstall failed: $LASTEXITCODE" }
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    try {
+        $env:TEMP = $env:TMP = $artifact
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'installer/Install.ps1') -IsolatedRoot $box -Uninstall
+        if ($LASTEXITCODE) { throw "Fixture uninstall failed: $LASTEXITCODE" }
+    } finally {
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
+    }
 }
 Invoke-FixtureUninstall
 if (Test-Path -LiteralPath $shortcut) { throw 'Migrated shortcut survived uninstall' }

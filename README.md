@@ -51,3 +51,23 @@ Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.1`，附带
 - 桌面控制台是已验收的连接入口。直接从安卓端点主机的流程尚无独立副屏准备检查。
 - 独立构建摄像头组件需要 .NET 8 SDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-VirtualCameraAddon.ps1 -Destination .\out\camera`，生成 `TabletDisplay-VirtualCamera-win-x64.zip` 和 `SHA256SUMS.txt`。控制台从项目的 GitHub 正式发行版读取这对附件，按包内清单选择兼容版本。若同一发行版同时提供其他安装包，将各附件的 SHA-256 条目合并到同一份校验清单。
 - 虚拟摄像头第三方许可和依赖版本见 [第三方组件](installer/ThirdParty.md)。Android 源码基于 Moonlight Android，许可见 [GPL-3.0](tablet-client/LICENSE.txt)。
+
+
+## 内测版获取与回退
+
+已安装 v0.4.0 的用户若要参加内测，从个人项目站的内测链接主动下载安装。v0.4.0 的内置「检查更新」只查询 GitHub Release 渠道，只接受正式版本。内测包使用版本号 v0.4.1-beta.1，沿用原版 Android 12.11 APK 和虚拟摄像头组件。
+
+内测控制台启动后仍检查正式版。展开更新状态，点击「手动检查内测版」可读取内测渠道。当前版本和发行渠道会显示在更新区。正式 v0.4.1 发布后可直接通过「检查正式版」覆盖升级。需要提前回退时，结束串流并手动运行原 v0.4.0 安装包覆盖安装。
+
+个人项目站在 `/files/screen-extension/beta.json` 发布 UTF-8 JSON 清单。客户端从同一站点的 `/files/screen-extension/<version>/` 读取 `TabletDisplay-Setup.exe` 和 `SHA256SUMS.txt`。先上传版本目录，再更新清单。二进制使用固定版本路径，清单使用重新验证缓存。个人项目站的安全头规则可保持原样。
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "v0.4.1-beta.1",
+  "publishedAt": "2026-12-04T05:30:00Z",
+  "notes": "修复共享显示源时的目标识别和恢复行为，增强捕获诊断。"
+}
+```
+
+上架时将 `publishedAt` 替换为实际发布时间。若同步到 GitHub，发布标签保持 `v0.4.1-beta.1`，勾选 Pre-release，并保留已有正式版本和正式下载入口。站点只在主动访问的内测链接展示该安装包。

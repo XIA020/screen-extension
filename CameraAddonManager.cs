@@ -12,6 +12,7 @@ using System.Web.Script.Serialization;
 
 internal sealed class CameraAddonManager
 {
+    private static readonly Version PanelCompatibility = new Version(AppVersion.CameraCompatibilityNumber);
     internal const string HostPath = @"virtual-camera\Host\bin\Release\net8.0-windows\TabletCameraHost.exe";
     internal const string ComPath = @"virtual-camera\Source\VCamNetSampleSource.comhost.dll";
     internal const string ArchiveName = "TabletDisplay-VirtualCamera-win-x64.zip";
@@ -275,8 +276,8 @@ internal sealed class CameraAddonManager
                     !Version.TryParse(manifest.maxPanelVersion, out upper) || lower > upper)
                     throw new InvalidDataException("摄像头组件版本清单无效。");
                 return manifest.architecture == "win-x64" &&
-                    (lower <= AppVersion.Current && AppVersion.Current <= upper ||
-                     AppVersion.Current.Major == 0 && AppVersion.Current.Minor == 3 &&
+                    (lower <= PanelCompatibility && PanelCompatibility <= upper ||
+                     PanelCompatibility.Major == 0 && PanelCompatibility.Minor == 3 &&
                      lower <= LegacyCameraContract && LegacyCameraContract <= upper);
             }
         }
@@ -290,7 +291,7 @@ internal sealed class CameraAddonManager
         {
             FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script +
-                "\" -AddonArchive \"" + archive + "\" -ExpectedSha256 " + sha256 + " -PanelVersion " + AppVersion.Number + " -FromOfficialRelease",
+                "\" -AddonArchive \"" + archive + "\" -ExpectedSha256 " + sha256 + " -PanelVersion " + AppVersion.CameraCompatibilityNumber + " -FromOfficialRelease",
             UseShellExecute = true,
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden

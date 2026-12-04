@@ -39,6 +39,10 @@ namespace TabletDisplay
             [FieldOffset(8)] public long Adapter;
             // DISPLAYCONFIG_SOURCE_MODE overlays the union starting at offset 16.
             [FieldOffset(16)] public int Width;
+            [FieldOffset(32)] public uint VSyncNumerator;
+            [FieldOffset(36)] public uint VSyncDenominator;
+            [FieldOffset(40)] public int TargetWidth;
+            [FieldOffset(44)] public int TargetHeight;
             [FieldOffset(20)] public int Height;
             [FieldOffset(28)] public int X;
             [FieldOffset(32)] public int Y;
@@ -108,6 +112,102 @@ namespace TabletDisplay
         [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
         private static extern int GetSourceName(ref SourceName name);
 
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct ColorInfo
+        {
+            public Header Header;
+            public uint Flags, Encoding, BitsPerChannel;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct ColorInfo2
+        {
+            public ColorInfo Color;
+            public uint Mode;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+        private static extern int GetColorInfo2(ref ColorInfo2 info);
+
+        [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+        private static extern int GetColorInfo(ref ColorInfo info);
+
+        private static bool? ReadHdr(Target target)
+        {
+            var color = new ColorInfo { Header = new Header {
+                Type = 15, Size = (uint)Marshal.SizeOf(typeof(ColorInfo2)), Adapter = target.Adapter, Id = target.Id
+            }};
+            var current = new ColorInfo2 { Color = color };
+            if (GetColorInfo2(ref current) == 0) return current.Mode == 2;
+            color.Header.Type = 9;
+            color.Header.Size = (uint)Marshal.SizeOf(typeof(ColorInfo));
+            if (GetColorInfo(ref color) != 0) return null;
+            // The legacy API cannot distinguish WCG from HDR when advanced color is enabled.
+            return (color.Flags & 2) == 0 ? (bool?)false : null;
+        }
+
+        private const uint VirtualPath = 8, QueryVirtual = 16, SetVirtual = 0x8000;
+        private static readonly object snapshotGate = new object();
+        private static readonly TopologyCache topologyCache = new TopologyCache();
+        private static readonly int[] availableCounts = new int[2];
+        private static readonly long[] availableGenerations = { -1, -1 };
+        private static readonly long[] availableTimes = new long[2];
+
+        public static void Invalidate()
+        {
+            lock (snapshotGate) topologyCache.Invalidate();
+        }
+
+        internal sealed class TopologyCache
+        {
+            private DesktopLayout snapshot;
+            private long lastRead;
+            internal long Generation { get; private set; }
+
+            internal void Invalidate()
+            {
+                snapshot = null;
+                Generation++;
+            }
+
+            internal DesktopLayout Read(long now, long lifetime, bool refresh, Func<DesktopLayout> query)
+            {
+                if (!refresh && snapshot != null && now - lastRead < lifetime) return snapshot;
+                var current = query();
+                if (snapshot == null || snapshot.Revision != current.Revision) Generation++;
+                current.Generation = Generation;
+                lastRead = now;
+                return snapshot = current;
+            }
+        }
+
+        private static uint SourceIndex(DisplayPath path)
+        {
+            return (path.Flags & VirtualPath) == 0 ? path.Source.Mode : path.Source.Mode >> 16;
+        }
+
+        private static uint TargetIndex(DisplayPath path)
+        {
+            return (path.Flags & VirtualPath) == 0 ? path.Target.Mode : path.Target.Mode >> 16;
+        }
+
+        private static string TargetKey(Target target)
+        {
+            return target.Adapter.ToString("X16") + ":" + target.Id;
+        }
+
+        public sealed class DesktopTarget
+        {
+            public long AdapterLuid;
+            public uint TargetId;
+            public string Key, SourceName, CloneGroup;
+            internal string DevicePath;
+            public bool Mtt, OtherVirtual, PrimarySource;
+            public int Width, Height;
+            public double? RefreshHz;
+            public bool? HdrEnabled;
+        }
+
         private const int InsufficientBuffer = 122;
         private const uint Active = 1, AllPaths = 1, ActivePaths = 2, InvalidMode = uint.MaxValue;
         private const uint Supplied = 0x20, Validate = 0x40, Apply = 0x80, AllowChanges = 0x400;
@@ -126,61 +226,134 @@ namespace TabletDisplay
         {
             private readonly DisplayPath[] paths;
             private readonly Mode[] modes;
-            private readonly Dictionary<string, int> sourceModes =
-                new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, List<uint>> sourceModes =
+                new Dictionary<string, List<uint>>(StringComparer.OrdinalIgnoreCase);
 
             public DesktopSource[] Sources { get; private set; }
+            public DesktopTarget[] Targets { get; private set; }
+            public long Generation { get; internal set; }
+
+            internal DesktopTarget FindTarget(string target)
+            {
+                if (string.IsNullOrEmpty(target)) return null;
+                return Targets.SingleOrDefault(candidate => string.Equals(candidate.Key, target, StringComparison.OrdinalIgnoreCase)) ??
+                    Unique(Targets.Where(candidate => string.Equals(candidate.DevicePath, target, StringComparison.OrdinalIgnoreCase)));
+            }
             public string Revision { get; private set; }
+
+            internal DesktopLayout(DesktopSource[] sources, DesktopTarget[] targets, string revision)
+            {
+                Sources = sources;
+                Targets = targets;
+                Revision = revision;
+            }
 
             internal DesktopLayout()
             {
                 paths = Read(ActivePaths, out modes);
                 var sources = new List<DesktopSource>();
-                foreach (var group in paths.GroupBy(path => path.Source.Mode))
+                var targets = new List<DesktopTarget>();
+                foreach (var group in paths.GroupBy(path => new { path.Source.Adapter, path.Source.Id }))
                 {
-                    if (group.Key >= modes.Length || modes[group.Key].Type != SourceMode)
-                        throw new Win32Exception(1610);
-                    int index = (int)group.Key;
-                    var mode = modes[index];
-                    string name = DisplayName(group.First().Source);
-                    if (string.IsNullOrEmpty(name) || mode.Width <= 0 || mode.Height <= 0)
-                        throw new Win32Exception(1610);
-                    sourceModes.Add(name, index);
-                    string identity = string.Join(",", group.Select(path =>
-                        path.Target.Adapter + ":" + path.Target.Id).OrderBy(value => value, StringComparer.Ordinal));
-                    sources.Add(new DesktopSource {
-                        Name = name, Identity = mode.Adapter + ":" + mode.Id + ":" + identity,
-                        AdapterLuid = mode.Adapter,
-                        X = mode.X, Y = mode.Y, Width = mode.Width, Height = mode.Height
-                    });
+                    var first = group.First();
+                    uint index = SourceIndex(first);
+                    bool hasSourceMode = index < modes.Length && modes[index].Type == SourceMode;
+                    var mode = hasSourceMode ? modes[index] : new Mode();
+                    string name = DisplayName(first.Source);
+                    if (hasSourceMode && !string.IsNullOrEmpty(name) && mode.Width > 0 && mode.Height > 0)
+                    {
+                        List<uint> indexes;
+                        if (!sourceModes.TryGetValue(name, out indexes))
+                            sourceModes.Add(name, indexes = new List<uint>());
+                        indexes.Add(index);
+                        string identity = string.Join(",", group.Select(path => TargetKey(path.Target))
+                            .OrderBy(value => value, StringComparer.Ordinal));
+                        sources.Add(new DesktopSource {
+                            Name = name, Identity = mode.Adapter + ":" + mode.Id + ":" + identity,
+                            AdapterLuid = mode.Adapter, X = mode.X, Y = mode.Y, Width = mode.Width, Height = mode.Height
+                        });
+                    }
+                    foreach (var path in group)
+                    {
+                        var info = ReadTargetName(path.Target);
+                        uint targetIndex = TargetIndex(path);
+                        bool hasMode = targetIndex < modes.Length && modes[targetIndex].Type == 2;
+                        var targetMode = hasMode ? modes[targetIndex] : new Mode();
+                        uint numerator = targetMode.VSyncDenominator == 0 ? path.Target.RefreshNumerator : targetMode.VSyncNumerator;
+                        uint denominator = targetMode.VSyncDenominator == 0 ? path.Target.RefreshDenominator : targetMode.VSyncDenominator;
+                        string clone = hasSourceMode ? "position:" + mode.X + ":" + mode.Y :
+                            "source:" + first.Source.Adapter + ":" + first.Source.Id;
+                        if ((path.Flags & VirtualPath) != 0)
+                        {
+                            uint cloneId = path.Source.Mode & 0xffff;
+                            // Full source modes represent virtual clones by a shared desktop position.
+                            clone = cloneId != 0xffff && SourceIndex(path) == 0xffff
+                                ? "group:" + cloneId : clone;
+                        }
+                        targets.Add(new DesktopTarget {
+                            AdapterLuid = path.Target.Adapter, TargetId = path.Target.Id, Key = TargetKey(path.Target),
+                            SourceName = name, CloneGroup = clone, DevicePath = info.DevicePath,
+                            Mtt = string.Equals(info.FriendlyName, "VDD by MTT", StringComparison.OrdinalIgnoreCase),
+                            OtherVirtual = IsOtherVirtual(info.DevicePath), PrimarySource = hasSourceMode && mode.X == 0 && mode.Y == 0,
+                            Width = hasMode ? targetMode.TargetWidth : mode.Width,
+                            Height = hasMode ? targetMode.TargetHeight : mode.Height,
+                            RefreshHz = denominator == 0 ? (double?)null : (double)numerator / denominator,
+                            HdrEnabled = ReadHdr(path.Target)
+                        });
+                    }
                 }
-                Sources = sources.OrderByDescending(source => source.Primary)
+                NormalizeCloneGroups(targets);
+                Targets = targets.OrderBy(target => target.Key, StringComparer.Ordinal).ToArray();
+                Sources = sources.GroupBy(source => new { source.X, source.Y }).Select(group => {
+                    var source = group.First();
+                    if (group.Count() > 1)
+                    {
+                        var aliases = group.Skip(1).Where(alias => alias.Name != source.Name).ToArray();
+                        sourceModes[source.Name].AddRange(aliases.SelectMany(alias => sourceModes[alias.Name]));
+                        source.Identity = string.Join("+", group.Select(alias => alias.Identity).OrderBy(key => key, StringComparer.Ordinal));
+                    }
+                    return source;
+                }).OrderByDescending(source => source.Primary)
                     .ThenBy(source => source.Name, StringComparer.OrdinalIgnoreCase).ToArray();
                 Revision = string.Join("|", Sources.Select(source => string.Join("/", new object[] {
                     source.Name, source.Identity, source.X, source.Y, source.Width, source.Height
-                })));
+                })).Concat(Targets.Select(target => string.Join("/", new object[] {
+                    target.Key, target.SourceName, target.CloneGroup, target.Width, target.Height, target.RefreshHz, target.HdrEnabled
+                }))));
             }
 
             public int ApplyPositions(IDictionary<string, Tuple<int, int>> positions)
             {
                 if (positions.Count == 0) return 0;
+                if (ReadDesktopLayout(true).Generation != Generation) return InsufficientBuffer;
                 var updated = (Mode[])modes.Clone();
                 foreach (var position in positions)
                 {
-                    int index = sourceModes[position.Key];
-                    updated[index].X = position.Value.Item1;
-                    updated[index].Y = position.Value.Item2;
+                    foreach (uint index in sourceModes[position.Key])
+                    {
+                        updated[index].X = position.Value.Item1;
+                        updated[index].Y = position.Value.Item2;
+                    }
                 }
                 uint pathCount = (uint)paths.Length, modeCount = (uint)updated.Length;
-                int result = SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Validate);
-                return result != 0 ? result :
-                    SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Apply | SaveToDatabase);
+                int result = SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Validate | SetVirtual);
+                result = result != 0 ? result :
+                    SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Apply | SaveToDatabase | SetVirtual);
+                Invalidate();
+                return result;
             }
         }
 
         public static DesktopLayout ReadDesktopLayout()
         {
-            return new DesktopLayout();
+            return ReadDesktopLayout(false);
+        }
+
+        internal static DesktopLayout ReadDesktopLayout(bool refresh)
+        {
+            lock (snapshotGate)
+                return topologyCache.Read(System.Diagnostics.Stopwatch.GetTimestamp(),
+                    System.Diagnostics.Stopwatch.Frequency, refresh, () => new DesktopLayout());
         }
 
         private static void Check(int result)
@@ -190,6 +363,7 @@ namespace TabletDisplay
 
         private static DisplayPath[] Read(uint flags, out Mode[] modes)
         {
+            flags |= QueryVirtual;
             for (int retry = 0; retry < 4; retry++)
             {
                 uint pathCount, modeCount;
@@ -222,44 +396,74 @@ namespace TabletDisplay
             return GetTargetName(ref value) == 0 ? value : new TargetName();
         }
 
-        private static bool IsMtt(Target target)
+        internal static void NormalizeCloneGroups(IEnumerable<DesktopTarget> targets)
         {
-            return string.Equals(ReadTargetName(target).FriendlyName, "VDD by MTT", StringComparison.OrdinalIgnoreCase);
+            foreach (var group in targets.GroupBy(target => target.CloneGroup).Where(group => group.Count() == 1))
+                group.First().CloneGroup = null;
+        }
+
+        internal static T[] WithoutTarget<T>(IEnumerable<T> paths, Func<T, string> key, string removed)
+        {
+            return paths.Where(path => key(path) != removed).ToArray();
+        }
+
+        private static T Unique<T>(IEnumerable<T> values) where T : class
+        {
+            var matches = values.Take(2).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
         }
 
         public static string VirtualTarget(string display, bool mtt)
         {
-            Mode[] modes;
-            foreach (var path in Read(ActivePaths, out modes))
-                if (MatchesVirtualTarget(path.Target, mtt) &&
-                    string.Equals(DisplayName(path.Source), display, StringComparison.OrdinalIgnoreCase))
-                    return ReadTargetName(path.Target).DevicePath;
-            return null;
+            var layout = ReadDesktopLayout();
+            var target = Unique(layout.Targets.Where(candidate =>
+                (mtt ? candidate.Mtt : candidate.OtherVirtual) &&
+                string.Equals(candidate.SourceName, display, StringComparison.OrdinalIgnoreCase)));
+            if (target == null) return null;
+            // Retain the existing persisted identifier across adapter re-enumeration.
+            // Resolve it to the CCD key each time it is used with a topology snapshot.
+            return !string.IsNullOrEmpty(target.DevicePath) &&
+                layout.Targets.Count(candidate => string.Equals(candidate.DevicePath,
+                    target.DevicePath, StringComparison.OrdinalIgnoreCase)) == 1 ? target.DevicePath : target.Key;
         }
 
         public static string ActiveVirtualDisplay(string target)
         {
-            if (string.IsNullOrEmpty(target)) return null;
-            Mode[] modes;
-            foreach (var path in Read(ActivePaths, out modes))
-                if (string.Equals(ReadTargetName(path.Target).DevicePath, target, StringComparison.OrdinalIgnoreCase))
-                    return DisplayName(path.Source);
-            return null;
+            var resolved = ReadDesktopLayout().FindTarget(target);
+            return resolved == null ? null : resolved.SourceName;
+        }
+
+        public static string CanonicalTarget(string target)
+        {
+            var resolved = ReadDesktopLayout().FindTarget(target);
+            return resolved == null ? target : resolved.Key;
+        }
+
+        private static bool IsOtherVirtual(string path)
+        {
+            return path != null && path.IndexOf(@"DISPLAY#PSCCDD", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static bool MatchesVirtualTarget(Target target, bool mtt)
         {
-            if (mtt) return IsMtt(target);
-            string devicePath = ReadTargetName(target).DevicePath;
-            return devicePath != null && devicePath.IndexOf(@"DISPLAY#PSCCDD", StringComparison.OrdinalIgnoreCase) >= 0;
+            var name = ReadTargetName(target);
+            return mtt ? string.Equals(name.FriendlyName, "VDD by MTT", StringComparison.OrdinalIgnoreCase) :
+                IsOtherVirtual(name.DevicePath);
+        }
+
+        private static bool MatchesTarget(Target target, string key)
+        {
+            return string.Equals(TargetKey(target), key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ReadTargetName(target).DevicePath, key, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void Change(IList<DisplayPath> paths, Mode[] modes)
         {
             var copy = paths.ToArray();
             uint count = (uint)copy.Length, modeCount = (uint)modes.Length;
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Validate | AllowChanges));
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Apply | AllowChanges));
+            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Validate | AllowChanges | SetVirtual));
+            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Apply | AllowChanges | SetVirtual));
+            Invalidate();
         }
 
         public static string EnableUnusedMtt()
@@ -271,18 +475,20 @@ namespace TabletDisplay
         {
             Mode[] modes, unused;
             var active = Read(ActivePaths, out modes);
-            foreach (var option in Read(AllPaths, out unused))
+            var layout = ReadDesktopLayout();
+            var options = Read(AllPaths, out unused);
+            if (!string.IsNullOrEmpty(requiredTarget) && options.Where(path => MatchesTarget(path.Target, requiredTarget))
+                .Select(path => TargetKey(path.Target)).Distinct().Take(2).Count() != 1) return null;
+            foreach (var option in options)
             {
                 if (option.Target.Available == 0 || !MatchesVirtualTarget(option.Target, mtt)) continue;
-                string target = ReadTargetName(option.Target).DevicePath;
-                if ((!string.IsNullOrEmpty(requiredTarget) && !string.Equals(target, requiredTarget, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrEmpty(excludedTarget) && string.Equals(target, excludedTarget, StringComparison.OrdinalIgnoreCase))) continue;
+                if ((!string.IsNullOrEmpty(requiredTarget) && !MatchesTarget(option.Target, requiredTarget)) ||
+                    (!string.IsNullOrEmpty(excludedTarget) && MatchesTarget(option.Target, excludedTarget))) continue;
                 var connected = active.FirstOrDefault(path => SameTarget(path.Target, option.Target));
                 var retained = active;
                 if ((connected.Flags & Active) != 0)
                 {
-                    if (!active.Any(path => !SameTarget(path.Target, connected.Target) &&
-                        path.Source.Adapter == connected.Source.Adapter && path.Source.Id == connected.Source.Id))
+                    if (!layout.Targets.Any(target => target.Key == TargetKey(connected.Target) && target.CloneGroup != null))
                     {
                         if (!string.IsNullOrEmpty(requiredTarget)) return DisplayName(connected.Source);
                         continue;
@@ -308,15 +514,21 @@ namespace TabletDisplay
 
         public static bool HasClonedVirtualOutput(bool mtt, string requiredTarget, string excludedTarget)
         {
+            var layout = ReadDesktopLayout();
+            var required = layout.FindTarget(requiredTarget);
+            var excluded = layout.FindTarget(excludedTarget);
+            return layout.Targets.Any(target => target.CloneGroup != null &&
+                (mtt ? target.Mtt : target.OtherVirtual) &&
+                (string.IsNullOrEmpty(requiredTarget) || target == required) && target != excluded);
+        }
+
+        internal static HashSet<string> AvailableTargets(IEnumerable<string> targets)
+        {
             Mode[] modes;
-            var active = Read(ActivePaths, out modes);
-            return active.GroupBy(path => new { path.Source.Adapter, path.Source.Id }).Any(group =>
-                group.Count() > 1 && group.Any(path => {
-                    if (!MatchesVirtualTarget(path.Target, mtt)) return false;
-                    string name = ReadTargetName(path.Target).DevicePath;
-                    return (string.IsNullOrEmpty(requiredTarget) || string.Equals(name, requiredTarget, StringComparison.OrdinalIgnoreCase)) &&
-                        (string.IsNullOrEmpty(excludedTarget) || !string.Equals(name, excludedTarget, StringComparison.OrdinalIgnoreCase));
-                }));
+            var options = Read(AllPaths, out modes).Where(path => path.Target.Available != 0)
+                .GroupBy(path => TargetKey(path.Target)).Select(group => group.First()).ToArray();
+            return new HashSet<string>(targets.Where(target => !string.IsNullOrEmpty(target) &&
+                options.Count(path => MatchesTarget(path.Target, target)) == 1), StringComparer.OrdinalIgnoreCase);
         }
 
         public static int AvailableMttCount()
@@ -326,25 +538,47 @@ namespace TabletDisplay
 
         public static int AvailableVirtualCount(bool mtt)
         {
-            Mode[] modes;
-            return Read(AllPaths, out modes).Where(path => path.Target.Available != 0 && MatchesVirtualTarget(path.Target, mtt))
-                .Select(path => new { path.Target.Adapter, path.Target.Id }).Distinct().Count();
+            lock (snapshotGate)
+            {
+                int index = mtt ? 1 : 0;
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (availableGenerations[index] == topologyCache.Generation &&
+                    now - availableTimes[index] < 3 * System.Diagnostics.Stopwatch.Frequency)
+                    return availableCounts[index];
+                Mode[] modes;
+                availableCounts[index] = Read(AllPaths, out modes).Where(path => path.Target.Available != 0)
+                    .GroupBy(path => TargetKey(path.Target)).Count(group => MatchesVirtualTarget(group.First().Target, mtt));
+                availableTimes[index] = now;
+                availableGenerations[index] = topologyCache.Generation;
+                return availableCounts[index];
+            }
         }
 
         public static bool DisableMtt(string display)
         {
-            return DisableVirtual(display, true);
+            return DisableVirtual(VirtualTarget(display, true), true);
         }
 
-        public static bool DisableVirtual(string display, bool mtt)
+        public static bool DisableVirtual(string target, bool mtt)
         {
             Mode[] modes;
             var active = Read(ActivePaths, out modes);
-            var remaining = active.Where(path => !MatchesVirtualTarget(path.Target, mtt) ||
-                !string.Equals(DisplayName(path.Source), display, StringComparison.OrdinalIgnoreCase) ||
-                (path.Source.Mode < modes.Length && modes[path.Source.Mode].X == 0 && modes[path.Source.Mode].Y == 0)).ToArray();
-            if (remaining.Length == active.Length || remaining.Length == 0) return false;
-            Change(remaining, modes);
+            var matches = active.Where(path => !string.IsNullOrEmpty(target) &&
+                MatchesTarget(path.Target, target) && MatchesVirtualTarget(path.Target, mtt)).ToArray();
+            if (matches.Length != 1 || active.Length < 2) return false;
+            return DisableTarget(active, modes, matches[0]);
+        }
+
+        private static bool DisableTarget(DisplayPath[] active, Mode[] modes, DisplayPath removed)
+        {
+            var retained = WithoutTarget(active, path => TargetKey(path.Target), TargetKey(removed.Target));
+            uint index = SourceIndex(removed);
+            if (index >= modes.Length || modes[index].Type != SourceMode) return false;
+            if (modes[index].X == 0 && modes[index].Y == 0 &&
+                !retained.Any(path => SourceIndex(path) < modes.Length && modes[SourceIndex(path)].Type == SourceMode &&
+                    modes[SourceIndex(path)].X == 0 && modes[SourceIndex(path)].Y == 0))
+                return false;
+            Change(retained, modes);
             return true;
         }
 

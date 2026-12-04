@@ -66,6 +66,13 @@ const offered = {
     assert.match(requests.at(-1).url, /update\/apply\?version=0\.4\.1/);
     assert.equal(element('release-apply').textContent, '继续安装');
     assert.match(element('release-status').textContent, /等待串流结束/);
+    pending = {...offered, newVersion: '0.4.1-beta.2', currentVersion: '0.4.1-beta.1', currentChannel: '内测'};
+    await element('release-check-beta').click();
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(requests.at(-1).url, /update\/check-beta\?/);
+    assert.match(element('release-version').textContent, /0\.4\.1-beta\.1.*内测/);
+    assert.match(element('release-target').textContent, /0\.4\.1-beta\.2/);
+    console.log('PASS beta check requires a separate button and displays beta channel and version');
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
 })().catch(error => {
     console.error(error);

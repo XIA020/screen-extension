@@ -19,6 +19,13 @@ const server = http.createServer((request, response) => {
     if (scenario === 'stats') return response.end(JSON.stringify(Object.fromEntries(hits)));
     hits.set(request.url, (hits.get(request.url) || 0) + 1);
     const base = 'http://127.0.0.1:' + server.address().port + '/' + scenario;
+    if (route === 'beta.json') {
+        response.setHeader('Content-Type', 'application/json');
+        return response.end(JSON.stringify({
+            schemaVersion: 1, version: scenario === 'beta-current' ? 'v0.4.1-beta.1' : 'v0.4.1-beta.2',
+            publishedAt: '2026-12-04T00:00:00Z', notes: 'Beta test'
+        }));
+    }
     if (route === 'catalog') {
         const asset = (name, path) => ({ name, browser_download_url: base + '/' + path });
         const row = (tag, flags = {}) => ({
@@ -38,8 +45,8 @@ const server = http.createServer((request, response) => {
         });
         let catalog = [
             row('v8.0.0', {draft: true}),
-            row('v7.0.0', {prerelease: true}),
-            row('v6.0.0-rc.1'),
+            row('v0.4.1-beta.1', {prerelease: true}),
+            row('v9.0.0-beta.2'),
             row('v0.4.1'),
             row('0.4.0')
         ];
