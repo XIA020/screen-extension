@@ -27,7 +27,7 @@ internal static class DiagnosticReport
 
     internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989,
         Func<DisplayPaths.DesktopLayout, object[]> capture = null, Func<object> audioState = null,
-        Func<DisplayPaths.DesktopLayout, object> orphanState = null)
+        Func<DisplayPaths.DesktopLayout, object> orphanState = null, Func<object> micState = null)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
@@ -58,6 +58,7 @@ internal static class DiagnosticReport
             sunshineServices = Safe(ReadServices, new object[0]),
             ports = Safe(() => ReadPorts(primaryPort, secondaryPort), new object[0]),
             audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable, follow = audioState == null ? null : Safe(audioState, null) },
+            micAddon = micState == null ? null : Safe(micState, null),
             textEncoding = "UTF-8",
             logs = new[] {
                 ReadLog("primary-sunshine", primaryLog),

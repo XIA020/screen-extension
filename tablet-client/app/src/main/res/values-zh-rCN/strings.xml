@@ -292,4 +292,11 @@
     <string name="summary_analog_scrolling">在鼠标模式下选择用哪个摇杆控制鼠标移动</string>
     <string name="summary_seekbar_vibrate_fallback_strength">增强或减弱设备的震动强度</string>
     <string name="analogscroll_none">默认 (两个摇杆都控制鼠标)</string>
+    <string name="mic_return_consent_message">是否允许电脑使用此设备的麦克风？</string>
+    <string name="mic_return_allow">允许</string>
+    <string name="mic_return_deny">拒绝</string>
+    <string name="mic_return_active_indicator">麦克风采集中 · 点此停止</string>
+    <string name="mic_return_permission_denied">未授予麦克风权限</string>
+    <string name="mic_return_unsupported">麦克风回传需要 Android 6.0 或更高版本</string>
+    <string name="mic_return_capture_failed">无法以 48 kHz 单声道启动麦克风采集</string>
 </resources>

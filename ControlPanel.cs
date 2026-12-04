@@ -423,9 +423,10 @@ internal sealed class ControlPanel : IDisposable
             bool isPageWatch = route == "/panel-page" && context.Request.HttpMethod == "GET";
             bool isAudioStatus = route == "/audio-mode" && context.Request.HttpMethod == "GET";
             bool isCameraAddon = route == "/camera-addon" || route == "/camera-addon/install";
+            bool isMicRoute = route == "/mic-addon" || route == "/mic-addon/install" || route == "/mic-addon/uninstall" || route == "/mic/session";
             bool isReleaseUpdate = route == "/update" || route.StartsWith("/update/", StringComparison.Ordinal);
             bool isDiagnostic = route == "/diagnostics" || route == "/diagnostics/upload-preview" || route == "/diagnostics/upload";
-            if (isReleaseUpdate || isDiagnostic || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || context.Request.HttpMethod == "POST" &&
+            if (isReleaseUpdate || isDiagnostic || isPairingRequest || isPageWatch || isAudioStatus || isCameraAddon || isMicRoute || context.Request.HttpMethod == "POST" &&
                 (route == "/invite" || route == "/second-display" || route == "/second-display/stop" ||
                  route == "/devices/scan" || route == "/devices/connect" || route == "/audio-mode"))
             {
@@ -450,6 +451,11 @@ internal sealed class ControlPanel : IDisposable
         internal string Header { get { return string.Join(", ", entries); } }
     }
 
+    internal string[] ReadFollowReservedEndpoints()
+    {
+        return ReadFollow(settings => settings.ReservedRenderEndpoints());
+    }
+
     private string CollectDiagnosticJson()
     {
         return new JavaScriptSerializer().Serialize(DiagnosticReport.Collect(primaryLog, SecondaryRuntimeDirectory,
@@ -459,7 +465,8 @@ internal sealed class ControlPanel : IDisposable
                 mode = !settings.Enabled ? "off" : settings.IsLiveSwitch ? "live" : "legacy",
                 slot = settings.Enabled ? settings.FollowSlot : 0,
                 transition = audioTransition
-            }), DescribeOrphanedDisplayDiagnostics));
+            }), DescribeOrphanedDisplayDiagnostics,
+            () => owner.MicReturn == null ? null : owner.MicReturn.DescribeDiagnostic()));
     }
 
     private void HandleDiagnosticUpload(HttpListenerContext context, bool preview)
@@ -594,6 +601,13 @@ internal sealed class ControlPanel : IDisposable
                 case "/camera-addon":
                     Reply(response, new JavaScriptSerializer().Serialize(owner.CameraAddon.Describe()));
                     return;
+                case "/mic-addon":
+                    if (owner.MicReturn != null) owner.MicReturn.ValidateActiveRoute();
+                    Reply(response, new JavaScriptSerializer().Serialize(new {
+                        addon = owner.MicAddon == null ? null : owner.MicAddon.Describe(),
+                        mic = owner.MicReturn == null ? null : owner.MicReturn.DescribeUiState()
+                    }));
+                    return;
                 case "/state":
                     Interlocked.Exchange(ref lastPage, System.Diagnostics.Stopwatch.GetTimestamp());
                     string secondaryDisplay = ReadSecondaryDisplay();
@@ -620,6 +634,9 @@ internal sealed class ControlPanel : IDisposable
                     state["supportLevel"] = WindowsEnvironment.SupportLevel(WindowsEnvironment.NativeArchitecture(),
                         osBuild, hostIsolation == "coexist" || hostIsolation == "dedicated");
                     state["cameraAddon"] = owner.CameraAddon.Describe();
+                    if (owner.MicReturn != null) owner.MicReturn.ValidateActiveRoute();
+                    state["micAddon"] = owner.MicAddon == null ? null : owner.MicAddon.Describe();
+                    state["mic"] = owner.MicReturn == null ? null : owner.MicReturn.DescribeUiState();
                     state["startupPending"] = owner.StartupPending;
                     state["startupFailed"] = owner.StartupFailed;
                     state["startupMessage"] = owner.StartupMessage;
@@ -834,6 +851,16 @@ internal sealed class ControlPanel : IDisposable
                 case "/camera-addon/install":
                     owner.CameraAddon.BeginInstall();
                     response.StatusCode = 202;
+                    return;
+                case "/mic-addon/install":
+                case "/mic-addon/uninstall":
+                case "/mic/session":
+                    if (request.Headers["Origin"] != Origin)
+                    {
+                        response.StatusCode = 403;
+                        return;
+                    }
+                    HandleMicPost(request, response, route);
                     return;
                 case "/camera":
                     int command;
@@ -1081,11 +1108,125 @@ internal sealed class ControlPanel : IDisposable
         return resumed && occupied && wasIndependent && isMissing;
     }
 
+    private void HandleMicPost(HttpListenerRequest request, HttpListenerResponse response, string route)
+    {
+        var json = new JavaScriptSerializer();
+        if (owner.MicAddon == null || owner.MicReturn == null)
+        {
+            response.StatusCode = 503;
+            return;
+        }
+        if (route == "/mic-addon/install")
+        {
+            bool started = owner.MicAddon.BeginInstall();
+            response.StatusCode = started ? 202 : 409;
+            Reply(response, json.Serialize(owner.MicAddon.Describe()));
+            return;
+        }
+        if (route == "/mic-addon/uninstall")
+        {
+            bool started = owner.MicAddon.BeginUninstall();
+            response.StatusCode = started ? 202 : 409;
+            Reply(response, json.Serialize(owner.MicAddon.Describe()));
+            return;
+        }
+
+        string action = (request.QueryString["action"] ?? "").Trim().ToLowerInvariant();
+        if (action == "stop" || action == "mute")
+        {
+            owner.MicReturn.StopSession(true, action == "mute");
+            Reply(response, json.Serialize(new { ok = true, mic = owner.MicReturn.DescribeUiState() }));
+            return;
+        }
+        if (action == "gain")
+        {
+            double gainDb;
+            if (!double.TryParse(request.QueryString["gainDb"], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out gainDb))
+            {
+                response.StatusCode = 400;
+                return;
+            }
+            owner.MicReturn.SetGainDb(gainDb);
+            Reply(response, json.Serialize(new { ok = true, mic = owner.MicReturn.DescribeUiState() }));
+            return;
+        }
+        if (action == "select")
+        {
+            int parsedSlot;
+            int? preferredSlot = int.TryParse(request.QueryString["screen"], out parsedSlot) ? (int?)parsedSlot : null;
+            owner.MicReturn.SelectPreferences(preferredSlot, request.QueryString["deviceId"], request.QueryString["endpoint"]);
+            Reply(response, json.Serialize(new { ok = true, mic = owner.MicReturn.DescribeUiState() }));
+            return;
+        }
+        if (action == "start" || action == "prepare")
+        {
+            int targetSlot;
+            CameraPreview.DeviceState targetDevice = ResolveMicSourceDevice(request.QueryString["screen"], request.QueryString["deviceId"], out targetSlot);
+            if (targetDevice == null || !targetDevice.Available)
+            {
+                response.StatusCode = 409;
+                Reply(response, json.Serialize(new {
+                    accepted = false,
+                    errorCode = "device_invalidated",
+                    message = "请先连接一台安卓扩展设备，再点击开启麦克风。",
+                    mic = owner.MicReturn.DescribeUiState()
+                }));
+                return;
+            }
+            var result = owner.MicReturn.PrepareSession(
+                targetSlot,
+                targetDevice.Id,
+                request.QueryString["endpoint"],
+                (fp, tok) => owner.RequestMic(targetSlot, fp, tok));
+            response.StatusCode = result.Accepted ? 200 : 409;
+            Reply(response, json.Serialize(new {
+                accepted = result.Accepted,
+                errorCode = result.ErrorCode,
+                message = result.Message,
+                slot = result.Slot,
+                mic = owner.MicReturn.DescribeUiState()
+            }));
+            return;
+        }
+        response.StatusCode = 400;
+    }
+
+    private CameraPreview.DeviceState ResolveMicSourceDevice(string requestedScreen, string requestedDeviceId, out int slot)
+    {
+        var primary = owner.GetDeviceState(1);
+        var secondary = owner.GetDeviceState(2);
+        int parsed;
+        if (int.TryParse(requestedScreen, out parsed) && (parsed == 1 || parsed == 2))
+        {
+            slot = parsed;
+            var explicitDev = parsed == 1 ? primary : secondary;
+            if (explicitDev.Available) return explicitDev;
+        }
+        if (!string.IsNullOrWhiteSpace(requestedDeviceId))
+        {
+            if (primary.Available && string.Equals(primary.Id, requestedDeviceId, StringComparison.OrdinalIgnoreCase)) { slot = 1; return primary; }
+            if (secondary.Available && string.Equals(secondary.Id, requestedDeviceId, StringComparison.OrdinalIgnoreCase)) { slot = 2; return secondary; }
+        }
+        var prefs = owner.MicReturn.GetPreferencesSnapshot();
+        if (!string.IsNullOrWhiteSpace(prefs.PreferredSourceDeviceId))
+        {
+            if (primary.Available && string.Equals(primary.Id, prefs.PreferredSourceDeviceId, StringComparison.OrdinalIgnoreCase)) { slot = 1; return primary; }
+            if (secondary.Available && string.Equals(secondary.Id, prefs.PreferredSourceDeviceId, StringComparison.OrdinalIgnoreCase)) { slot = 2; return secondary; }
+        }
+        if (prefs.PreferredSlot == 2 && secondary.Available) { slot = 2; return secondary; }
+        if (primary.Available) { slot = 1; return primary; }
+        if (secondary.Available) { slot = 2; return secondary; }
+        slot = 0;
+        return null;
+    }
+
     private static Dictionary<string, object> DeviceProperties(CameraPreview.DeviceState device)
     {
         return new Dictionary<string, object> {
             { "available", device.Available }, { "legacy", device.Legacy }, { "device", device.Name },
-            { "deviceId", device.Id }, { "canDisconnect", device.CanDisconnect }, { "usesUsbNetwork", device.UsesUsbNetwork },
+            { "deviceId", device.Id }, { "canDisconnect", device.CanDisconnect }, { "canMic", device.CanMic },
+            { "usesUsbNetwork", device.UsesUsbNetwork },
             { "enabled", device.Enabled }, { "switchable", device.Switchable },
             { "receiving", device.Receiving }, { "denied", device.Denied }, { "trackpad", device.Trackpad },
             { "audio", device.Audio }, { "savedAudio", device.SavedAudio },
@@ -2542,6 +2683,7 @@ internal sealed class ControlPanel : IDisposable
                 reconnectStage = null;
                 lock (displayLifecycle) audioTransition = false;
                 DiscardPrimaryAudioIdentity(identity);
+                if (owner.MicReturn != null) owner.MicReturn.ValidateActiveRoute();
             }
         }
     }

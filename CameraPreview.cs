@@ -19,6 +19,8 @@ internal sealed class CameraPreview : Form
     private readonly object cameraHostLock = new object();
     private int cameraHostRequested;
     internal CameraAddonManager CameraAddon { get; private set; }
+    internal MicAddonManager MicAddon { get; private set; }
+    internal MicReturnSession MicReturn { get; private set; }
     private Process cameraHost;
     private bool connected;
     private int cameraSlot, closingCameraSlot, pendingCameraSlot;
@@ -50,7 +52,7 @@ internal sealed class CameraPreview : Form
         public TcpClient Client;
         public string Name, Id;
         public bool UsesUsbNetwork;
-        public bool Remote, CanSwitch, Denied, CanDisconnect, CanSelectDisplay;
+        public bool Remote, CanSwitch, Denied, CanDisconnect, CanSelectDisplay, CanMic;
         public bool? Trackpad, Audio, SavedAudio;
         public StreamMode Active, Saved;
         public NearbyDevices.Device ReconnectTarget;
@@ -58,7 +60,7 @@ internal sealed class CameraPreview : Form
 
     internal sealed class DeviceState
     {
-        public bool Available, Legacy, Enabled, Switchable, Receiving, Denied, CanDisconnect, CanSelectDisplay;
+        public bool Available, Legacy, Enabled, Switchable, Receiving, Denied, CanDisconnect, CanSelectDisplay, CanMic;
         public bool UsesUsbNetwork;
         public string Name, Id;
         public bool? Trackpad, Audio, SavedAudio;
@@ -80,6 +82,7 @@ internal sealed class CameraPreview : Form
                 UsesUsbNetwork = session != null && session.UsesUsbNetwork,
                 CanDisconnect = session != null && session.CanDisconnect,
                 CanSelectDisplay = session != null && session.CanSelectDisplay,
+                CanMic = session != null && session.CanMic,
                 Enabled = cameraSlot == slot || pendingCameraSlot == slot,
                 Switchable = session != null && session.CanSwitch,
                 Receiving = (cameraSlot == slot || session != null && !session.Remote) && connected,
@@ -151,6 +154,30 @@ internal sealed class CameraPreview : Form
                     writer.Write((byte)8);
                     writer.Write((byte)index);
                 });
+        }
+    }
+
+    public bool RequestMic(int slot, byte[] certFingerprint128, byte[] token128)
+    {
+        if (certFingerprint128 == null || certFingerprint128.Length != 16 || token128 == null || token128.Length != 16)
+            return false;
+        lock (controlLock)
+        {
+            var session = slot >= 1 && slot <= sessions.Length ? sessions[slot - 1] : null;
+            return session != null && session.CanMic && Send(session, writer => {
+                writer.Write((byte)9);
+                writer.Write(certFingerprint128);
+                writer.Write(token128);
+            });
+        }
+    }
+
+    public bool StopMicRequest(int slot)
+    {
+        lock (controlLock)
+        {
+            var session = slot >= 1 && slot <= sessions.Length ? sessions[slot - 1] : null;
+            return session != null && session.CanMic && Send(session, writer => writer.Write((byte)10));
         }
     }
 
@@ -260,10 +287,16 @@ internal sealed class CameraPreview : Form
         primaryAddress = address;
         CompanionPort = port;
         CameraAddon = new CameraAddonManager(AppDomain.CurrentDomain.BaseDirectory);
+        MicAddon = new MicAddonManager(AppDomain.CurrentDomain.BaseDirectory, () => MicReturn == null || !MicReturn.IsBusyOrActive);
+        MicReturn = new MicReturnSession(
+            MicAddon,
+            () => panel == null ? new string[0] : panel.ReadFollowReservedEndpoints(),
+            slot => StopMicRequest(slot));
         listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
         try { panel = new ControlPanel(this); }
         catch {
+            MicReturn.Dispose();
             listener.Stop();
             throw;
         }
@@ -272,6 +305,7 @@ internal sealed class CameraPreview : Form
         worker.Start();
         Disposed += (sender, args) =>
         {
+            if (MicReturn != null) MicReturn.Dispose();
             panel.Dispose();
             lock (controlLock)
             {
@@ -445,15 +479,24 @@ internal sealed class CameraPreview : Form
     {
         int slot = 1;
         ControlSession session = null;
-        using (client)
+        bool delegatedToMic = false;
+        try
         {
             try
             {
                 client.ReceiveTimeout = 2000;
-                using (var reader = new BinaryReader(client.GetStream()))
+                using (var reader = new BinaryReader(client.GetStream(), Encoding.UTF8, true))
                 {
                     int protocol = ReadNumber(reader);
-                    bool supportsSelectDisplay = protocol == 0x54444338;
+                    if (protocol == MicReturnSession.Magic)
+                    {
+                        delegatedToMic = true;
+                        if (MicReturn != null) MicReturn.HandleIncomingClient(client);
+                        else client.Close();
+                        return;
+                    }
+                    bool supportsMic = protocol == 0x54444339;
+                    bool supportsSelectDisplay = supportsMic || protocol == 0x54444338;
                     bool supportsDisconnect = supportsSelectDisplay || protocol == 0x54444337;
                     bool supportsAudio = supportsDisconnect || protocol == 0x54444336;
                     bool supportsTrackpad = supportsAudio || protocol == 0x54444335;
@@ -463,7 +506,7 @@ internal sealed class CameraPreview : Form
 
                     var candidate = new ControlSession { Client = client, Remote = remote,
                         CanDisconnect = supportsDisconnect, CanSelectDisplay = supportsSelectDisplay,
-                        UsesUsbNetwork = usesUsbNetwork };
+                        CanMic = supportsMic, UsesUsbNetwork = usesUsbNetwork };
                     if (supportsAudio)
                     {
                         slot = reader.ReadByte();
@@ -501,6 +544,11 @@ internal sealed class CameraPreview : Form
                     {
                         int length = ReadNumber(reader);
                         if (length == -2) continue;
+                        if (length == -7 && supportsMic)
+                        {
+                            if (MicReturn != null) MicReturn.OnDeviceDenied(slot, session.Id);
+                            continue;
+                        }
                         if (length == -6 && supportsAudio)
                         {
                             bool enabled = reader.ReadBoolean();
@@ -555,11 +603,18 @@ internal sealed class CameraPreview : Form
             catch (SocketException) { }
             finally
             {
+                if (!delegatedToMic)
+                {
+                    try { client.Close(); }
+                    catch (Exception) { }
+                }
+                bool disconnectedMicSlot = false;
                 lock (controlLock)
                 {
                     if (session != null)
                     {
                         sessions[slot - 1] = null;
+                        disconnectedMicSlot = true;
                         if (pendingCameraSlot == slot) pendingCameraSlot = 0;
                         if (cameraSlot == slot || slot == 1 && !session.Remote)
                         {
@@ -569,9 +624,12 @@ internal sealed class CameraPreview : Form
                         FinishCameraStop(slot);
                     }
                 }
+                if (disconnectedMicSlot && MicReturn != null)
+                    MicReturn.OnDeviceDisconnected(slot);
                 Interlocked.Decrement(ref receiveClients);
             }
         }
+        finally { }
     }
 
     private void ServeLocalFrames(TcpListener frames)

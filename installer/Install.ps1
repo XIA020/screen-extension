@@ -14,6 +14,8 @@ param(
     [string]$IsolatedRoot,
     [switch]$InstallVirtualCameraAddon,
     [switch]$UninstallVirtualCameraAddon,
+    [switch]$InstallVirtualMicAddon,
+    [switch]$UninstallVirtualMicAddon,
     [string]$AddonArchive,
     [string]$ExpectedSha256
 )
@@ -46,11 +48,11 @@ function Assert-ExecutionContext([string]$Root) {
 }
 
 if (($PreflightOnly -and ($LegacyFixture -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost -or
-        $InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256)) -or
+        $InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $InstallVirtualMicAddon -or $UninstallVirtualMicAddon -or $AddonArchive -or $ExpectedSha256)) -or
     ($PrepareSecondDisplay -and $Uninstall) -or
     ($ReleaseUpdate -and ($PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
         $RollbackIndependentSunshine -or $RollbackManagedHost -or $InstallVirtualCameraAddon -or
-        $UninstallVirtualCameraAddon -or !$InstallerSource))) {
+        $UninstallVirtualCameraAddon -or $InstallVirtualMicAddon -or $UninstallVirtualMicAddon -or !$InstallerSource))) {
     throw 'Conflicting installer options（安装参数冲突）。'
 }
 $isolatedBase = if ($IsolatedRoot -or $Uninstall -or $RollbackIndependentSunshine -or $RollbackManagedHost) {
@@ -71,6 +73,9 @@ $standinStatePath = if ($isolatedBase) { Join-Path $isolatedBase 'standin-state.
 $cameraModule = Join-Path $PSScriptRoot 'app\CameraAddon.ps1'
 if (!(Test-Path -LiteralPath $cameraModule -PathType Leaf)) { $cameraModule = Join-Path $PSScriptRoot 'CameraAddon.ps1' }
 if (Test-Path -LiteralPath $cameraModule -PathType Leaf) { . $cameraModule }
+$micModule = Join-Path $PSScriptRoot 'app\MicAddon.ps1'
+if (!(Test-Path -LiteralPath $micModule -PathType Leaf)) { $micModule = Join-Path $PSScriptRoot 'MicAddon.ps1' }
+if (Test-Path -LiteralPath $micModule -PathType Leaf) { . $micModule }
 
 function Read-StandinState {
     if ($standinStatePath -and (Test-Path -LiteralPath $standinStatePath -PathType Leaf)) {
@@ -688,8 +693,9 @@ function Invoke-AppUninstall {
 
     Remove-OwnedCable $app
 
-    # 3. 注销虚拟摄像头 COM
+    # 3. 注销虚拟摄像头 COM 并移除可选麦克风插件（保留第三方驱动与声音跟随）
     Remove-CameraAddon $app ${function:Unregister-CameraCom}
+    if (Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) { Remove-MicAddon $app }
 
     # 4. 清理本项目创建的防火墙规则
     $ownedLegacyPrograms = @((Join-Path $app 'CameraPreview.exe'), (Join-Path $sunshine 'sunshine.exe'),
@@ -749,7 +755,9 @@ function Invoke-AppUninstall {
             'TabletDisplay-Setup.exe',
             'CameraAddon.ps1',
             'CameraDesktopRuntime.ps1',
-            'Install-VirtualCameraAddon.ps1'
+            'Install-VirtualCameraAddon.ps1',
+            'MicAddon.ps1',
+            'Install-VirtualMicAddon.ps1'
         )
         foreach ($item in $appItemsToRemove) {
             $itemPath = Join-Path $app $item
@@ -1712,7 +1720,7 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
     if (Test-Path -LiteralPath (Join-Path $Source 'Install-VirtualCameraAddon.ps1') -PathType Leaf) {
         $files += 'CameraAddon.ps1','CameraDesktopRuntime.ps1','Install-VirtualCameraAddon.ps1'
     }
-    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt','TabletDisplayHostService.exe') | Where-Object {
+    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt','TabletDisplayHostService.exe','MicAddon.ps1','Install-VirtualMicAddon.ps1') | Where-Object {
         Test-Path -LiteralPath (Join-Path $Source $_) -PathType Leaf
     })
     $files += $newPayloadFiles
@@ -1948,6 +1956,22 @@ function Initialize-ProductDisplay {
     }
 }
 
+if ($InstallVirtualMicAddon -or $UninstallVirtualMicAddon) {
+    if (!$isolatedBase -or $PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
+        $RollbackIndependentSunshine -or $RollbackManagedHost -or $InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or
+        $InstallVirtualMicAddon -eq $UninstallVirtualMicAddon -or
+        ($InstallVirtualMicAddon -and (!$AddonArchive -or !$ExpectedSha256)) -or
+        ($UninstallVirtualMicAddon -and ($AddonArchive -or $ExpectedSha256))) {
+        throw 'Invalid mic add-on options（此入口仅用于隔离测试，实机请使用安装目录的 Install-VirtualMicAddon.ps1）。'
+    }
+    if ($InstallVirtualMicAddon) {
+        $null = Install-MicAddon $app $AddonArchive $ExpectedSha256 'loopback-fixture'
+    } else {
+        Remove-MicAddon $app
+    }
+    exit 0
+}
+
 if ($InstallVirtualCameraAddon -or $UninstallVirtualCameraAddon -or $AddonArchive -or $ExpectedSha256) {
     if (!$isolatedBase -or $PrepareSecondDisplay -or $Uninstall -or $MigrateIndependentSunshine -or
         $RollbackIndependentSunshine -or $RollbackManagedHost -or
@@ -2001,6 +2025,7 @@ if ($Uninstall) {
         foreach ($rule in (Get-CaptureRules $localPrototypeDir)) { Remove-OwnedCaptureRule $rule }
         Remove-OwnedCable $localPrototypeDir
         Remove-CameraAddon $localPrototypeDir ${function:Unregister-CameraCom}
+        if (Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) { Remove-MicAddon $localPrototypeDir }
         Remove-CapturePayload $localPrototypeDir (Join-Path $PSScriptRoot 'app')
         $registration = Get-AppUninstallRegistration
         if ($registration.InstallLocation -eq $localPrototypeDir) { Remove-AppUninstallRegistration }

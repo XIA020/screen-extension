@@ -31,7 +31,7 @@ try {
     foreach ($name in 'launch.ps1','launch.cmd','MonitorProbe.cs','ControlPanel.html','Start-SecondDisplay.ps1','DisplayPaths.cs','ScreenArrangement.cs','TextFiles.ps1') {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $app
     }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1') -Destination $app
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1'),(Join-Path $PSScriptRoot 'MicAddon.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualMicAddon.ps1') -Destination $app
     $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','Preflight.ps1','HostPorts.ps1','ProductHost.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
     Copy-Item -LiteralPath (Join-Path $root 'WindowsEnvironment.cs'),(Join-Path $root 'TextFiles.ps1') -Destination $payload
@@ -45,7 +45,7 @@ try {
         }
     }
     [IO.File]::WriteAllLines((Join-Path $app 'build-info.txt'), @($commit, [DateTime]::UtcNow.ToString('o')), [Text.UTF8Encoding]::new($false))
-    $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
+    $panelSources = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs','CameraPreview.cs','CameraAddonManager.cs','MicAddonManager.cs','MicReturnSession.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs','NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs' |
         ForEach-Object { Join-Path $root $_ }
     $panelSources += Join-Path $PSScriptRoot 'AudioDefaultEndpoints.cs'
     $panelManifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'panel.manifest')

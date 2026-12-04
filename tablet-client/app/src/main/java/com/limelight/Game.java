@@ -122,11 +122,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean displayedFailureDialog = false;
     private boolean connecting = false;
     private static final int CAMERA_PERMISSION_REQUEST = 320;
+    private static final int MIC_PERMISSION_REQUEST = 321;
     private CameraReturn cameraReturn;
     private int cameraGeneration;
     private boolean cameraRequested;
     private boolean cameraApproved;
     private boolean cameraConsentPending;
+    private MicReturn micReturn;
+    private int micGeneration;
+    private boolean micForegroundActive;
+    private final MicReturn.SessionController micController = new MicReturn.SessionController();
+    private android.app.AlertDialog micConsentDialog;
+    private TextView micIndicatorBanner;
 
     private void startCameraControl() {
         if (cameraReturn != null || !connected || !"Desktop".equalsIgnoreCase(appName)
@@ -177,8 +184,163 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     if (attached) {
                         Toast.makeText(this, R.string.camera_return_disconnected, Toast.LENGTH_SHORT).show();
                     }
-                }));
+                }), new CameraReturn.MicControlListener() {
+                    @Override
+                    public void onMicRequest(byte[] certFingerprint128, byte[] token128) {
+                        runOnUiThread(() -> handleMicRequest(generation, certFingerprint128, token128));
+                    }
+
+                    @Override
+                    public void onMicStop() {
+                        runOnUiThread(() -> {
+                            if (generation != cameraGeneration) return;
+                            stopMicReturn(false);
+                        });
+                    }
+                });
         cameraReturn.start();
+    }
+
+    private void handleMicRequest(int generation, byte[] certFingerprint128, byte[] token128) {
+        if (generation != cameraGeneration || cameraReturn == null || !connected || isFinishing() || !micForegroundActive) {
+            if (cameraReturn != null) cameraReturn.micPermissionDenied();
+            return;
+        }
+        if (!MicReturn.isSupportedAndroidVersion()) {
+            Toast.makeText(this, R.string.mic_return_unsupported, Toast.LENGTH_SHORT).show();
+            cameraReturn.micPermissionDenied();
+            return;
+        }
+        dismissMicConsentDialog();
+        stopActiveMicStreamOnly();
+        if (!micController.onRemoteRequest(certFingerprint128, token128)) {
+            cameraReturn.micPermissionDenied();
+            return;
+        }
+        final int requestGen = ++micGeneration;
+        micConsentDialog = new android.app.AlertDialog.Builder(this)
+                .setMessage(R.string.mic_return_consent_message)
+                .setPositiveButton(R.string.mic_return_allow, (dialog, which) -> {
+                    micConsentDialog = null;
+                    if (requestGen != micGeneration || generation != cameraGeneration) return;
+                    if (micController.onUserAllow(checkMicPermission())) {
+                        beginMicStreaming(requestGen);
+                    } else if (micController.getState() == MicReturn.SessionController.State.AWAITING_SYSTEM_PERMISSION
+                            && Build.VERSION.SDK_INT >= 23) {
+                        requestPermissions(new String[] { android.Manifest.permission.RECORD_AUDIO }, MIC_PERMISSION_REQUEST);
+                    } else {
+                        denyMic(requestGen);
+                    }
+                })
+                .setNegativeButton(R.string.mic_return_deny, (dialog, which) -> {
+                    micConsentDialog = null;
+                    denyMic(requestGen);
+                })
+                .setOnCancelListener(dialog -> {
+                    micConsentDialog = null;
+                    denyMic(requestGen);
+                })
+                .show();
+    }
+
+    private void denyMic(int requestGen) {
+        if (requestGen != micGeneration) return;
+        micController.onUserDeny();
+        if (cameraReturn != null) cameraReturn.micPermissionDenied();
+    }
+
+    private boolean checkMicPermission() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void beginMicStreaming(int requestGen) {
+        if (requestGen != micGeneration || !connected || isFinishing() || !micForegroundActive) {
+            stopMicReturn(true);
+            return;
+        }
+        byte[] fp = micController.consumeFingerprint();
+        byte[] tok = micController.consumeToken();
+        if (fp == null || tok == null) {
+            stopMicReturn(true);
+            return;
+        }
+        int streamPort = getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        String host = getIntent().getStringExtra(EXTRA_HOST);
+        stopActiveMicStreamOnly();
+        micReturn = new MicReturn(host, streamPort, fp, tok, new MicReturn.StatusListener() {
+            @Override
+            public void onStarted() {
+                runOnUiThread(() -> {
+                    if (requestGen == micGeneration) showMicIndicator(true);
+                });
+            }
+
+            @Override
+            public void onStopped(String reasonCode) {
+                runOnUiThread(() -> {
+                    if (requestGen != micGeneration) return;
+                    micReturn = null;
+                    micController.onStopRequested();
+                    showMicIndicator(false);
+                    if ("format_mismatch".equals(reasonCode)) {
+                        Toast.makeText(Game.this, R.string.mic_return_capture_failed, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+        micReturn.start();
+    }
+
+    private void showMicIndicator(boolean visible) {
+        if (!visible) {
+            if (micIndicatorBanner != null) {
+                micIndicatorBanner.setVisibility(View.GONE);
+            }
+            return;
+        }
+        if (micIndicatorBanner == null) {
+            micIndicatorBanner = new TextView(this);
+            micIndicatorBanner.setText(R.string.mic_return_active_indicator);
+            micIndicatorBanner.setTextColor(0xFFFFFFFF);
+            micIndicatorBanner.setBackgroundColor(0xCC136F52);
+            micIndicatorBanner.setPadding(24, 12, 24, 12);
+            micIndicatorBanner.setOnClickListener(v -> stopMicReturn(false));
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP | android.view.Gravity.END);
+            params.topMargin = 24;
+            params.rightMargin = 24;
+            addContentView(micIndicatorBanner, params);
+        }
+        micIndicatorBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void dismissMicConsentDialog() {
+        if (micConsentDialog != null) {
+            try { micConsentDialog.dismiss(); } catch (Exception ignored) { }
+            micConsentDialog = null;
+        }
+    }
+
+    private void stopActiveMicStreamOnly() {
+        if (micReturn != null) {
+            MicReturn active = micReturn;
+            micReturn = null;
+            active.stop();
+        }
+        showMicIndicator(false);
+    }
+
+    private void stopMicReturn(boolean notifyDenied) {
+        ++micGeneration;
+        dismissMicConsentDialog();
+        stopActiveMicStreamOnly();
+        if (notifyDenied && cameraReturn != null) {
+            cameraReturn.micPermissionDenied();
+        }
+        micController.onStopRequested();
     }
 
     private void selectStreamDisplay(int index) {
@@ -233,6 +395,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void stopCameraReturn() {
+        stopMicReturn(false);
         cameraRequested = false;
         cameraConsentPending = false;
         cameraApproved = false;
@@ -252,6 +415,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             } else {
                 cameraRequested = false;
                 cameraReturn.permissionDenied();
+            }
+        } else if (requestCode == MIC_PERMISSION_REQUEST) {
+            boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+            if (micController.onPermissionResult(granted)) {
+                beginMicStreaming(micGeneration);
+            } else {
+                if (cameraReturn != null) cameraReturn.micPermissionDenied();
+                Toast.makeText(this, R.string.mic_return_permission_denied, Toast.LENGTH_SHORT).show();
             }
         }
     }
@@ -1186,7 +1357,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        micForegroundActive = true;
+        micController.onForegroundChanged(true);
+    }
+
+    @Override
     protected void onDestroy() {
+        stopMicReturn(false);
         super.onDestroy();
 
         if (controllerHandler != null) {
@@ -1215,6 +1394,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onPause() {
+        micForegroundActive = false;
+        if (micController.getState() != MicReturn.SessionController.State.AWAITING_SYSTEM_PERMISSION) {
+            boolean wasPrompting = micController.getState() == MicReturn.SessionController.State.AWAITING_USER_CONSENT;
+            stopMicReturn(wasPrompting);
+        } else {
+            stopActiveMicStreamOnly();
+        }
         if (cameraReturn != null && checkCameraPermission()) {
             cameraRequested = false;
             cameraReturn.pauseCapture();
@@ -1234,6 +1420,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onStop() {
+        stopMicReturn(false);
         super.onStop();
 
         SpinnerDialog.closeDialogs(this);
