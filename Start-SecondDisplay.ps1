@@ -3,7 +3,7 @@ param([switch]$Stop, [switch]$IfIdle, [string]$FirstTargetBase64, [string]$Audio
       [switch]$PreparePrimaryIdentity, [switch]$DiscardPrimaryIdentity, [string]$IdentityToken,
       [int]$IdentityOwnerPid, [long]$IdentityOwnerStarted, [string]$IdentityCancelEvent,
       [switch]$RecoverPrimaryIdentity, [switch]$StopCaptureOnExit, [switch]$StopCapture, [switch]$ValidateSecondaryTransition, [switch]$KeepDisplay,
-      [string]$BorrowedPrimaryTargetBase64, [switch]$ValidateBorrowedPrimaryTarget)
+      [string]$BorrowedPrimaryTargetBase64, [switch]$ValidateBorrowedPrimaryTarget, [switch]$RetainDisplay)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TextFiles.ps1')
 $identityOwner = $null
@@ -970,8 +970,10 @@ try {
             if ($listeners | Where-Object { $_.Port -in (($basePort + 9)..($basePort + 11)) }) { exit 0 }
         }
         if (!$saved) {
-            if (!$managed) { $null = Set-SecondAdapter $false }
-            $null = [ScreenArrangement]::PreservePositions($previousLayout, $null)
+            if (!$KeepDisplay) {
+                if (!$managed) { $null = Set-SecondAdapter $false }
+                $null = [ScreenArrangement]::PreservePositions($previousLayout, $null)
+            }
             exit 0
         }
         if ($saved.borrowedPrimaryTarget -ne $true) { Save-CaptureTarget $saved.target $saved.displayId }
@@ -1064,6 +1066,10 @@ try {
         }
         if (!(Test-SecondStreamProfile $saved $ours $second $AudioEndpoint ([bool]$ReusePrimaryIdentity))) {
             throw 'Second stream conflicts with another display（第二副屏正在使用其他配置，请先退出）'
+        }
+        if ($RetainDisplay -and $saved.target) {
+            $saved | Add-Member retainDisplay $true -Force
+            $saved | ConvertTo-Json -Compress | Write-TabletText $runtime
         }
         exit 0
     }
@@ -1158,7 +1164,8 @@ try {
                     @{ processId = $process.Id; display = $second; displayId = $displayId; target = $targetId
                         started = $process.StartTime.ToUniversalTime().Ticks; audioEndpoint = $AudioEndpoint
                         primaryIdentity = [bool]$ReusePrimaryIdentity; identityToken = $IdentityToken
-                        borrowedPrimaryTarget = [bool]$borrowedTarget } |
+                        borrowedPrimaryTarget = [bool]$borrowedTarget
+                        retainDisplay = [bool]($RetainDisplay -or ($saved.retainDisplay -and $saved.target -eq $targetId)) } |
                         ConvertTo-Json -Compress | Write-TabletText $runtime
                     if (!$borrowedTarget) { Save-CaptureTarget $targetId $displayId }
                     Write-Output ("TabletDisplay-Second-Child {0} {1}" -f $process.Id,$process.StartTime.ToUniversalTime().Ticks)

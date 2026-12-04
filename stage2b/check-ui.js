@@ -101,6 +101,21 @@ const offered = {
     assert.match(element('diagnostic-message').textContent, /SE-7K4M9Q.*30 天/);
     assert.equal(element('diagnostic-copy').hidden, false);
     console.log('PASS diagnostic UI shows the exact preview and requires fresh explicit confirmation');
+    assert.match(source, /renderOrphanedDisplays\(next\.orphanedDisplays\)/);
+    const orphanStart = source.indexOf("const orphanCleanup =");
+    const orphanEnd = source.indexOf('async function refresh()', orphanStart);
+    vm.runInContext('async function refresh() {}\n' + source.slice(orphanStart, orphanEnd), context);
+    vm.runInContext('renderOrphanedDisplays({count:1, displays:["DISPLAY31"], canClean:false})', context);
+    assert.equal(element('orphan-displays').hidden, false);
+    assert.match(element('orphan-displays-summary').textContent, /DISPLAY31.*受保护/);
+    assert.equal(element('orphan-displays-clean').disabled, true);
+    vm.runInContext('renderOrphanedDisplays({count:1, displays:["DISPLAY31"], canClean:true})', context);
+    pending = {removed: 1, deferred: false};
+    await element('orphan-displays-clean').click();
+    assert.equal(requests.at(-1).url, 'displays/orphans/cleanup?');
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(element('orphan-displays-result').textContent, /已清理 1 个/);
+    console.log('PASS orphan UI shows unbound display, protection and cleanup result');
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
 })().catch(error => {
     console.error(error);

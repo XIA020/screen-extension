@@ -322,6 +322,11 @@ namespace TabletDisplay
                 }))));
             }
 
+            internal bool RemoveTargets(HashSet<string> keys, Func<bool> canApply)
+            {
+                return Change(paths.Where(path => !keys.Contains(TargetKey(path.Target))).ToArray(), modes, canApply, true);
+            }
+
             public int ApplyPositions(IDictionary<string, Tuple<int, int>> positions)
             {
                 if (positions.Count == 0) return 0;
@@ -457,13 +462,17 @@ namespace TabletDisplay
                 string.Equals(ReadTargetName(target).DevicePath, key, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void Change(IList<DisplayPath> paths, Mode[] modes)
+        private static bool Change(IList<DisplayPath> paths, Mode[] modes, Func<bool> canApply = null, bool persistExact = false)
         {
             var copy = paths.ToArray();
             uint count = (uint)copy.Length, modeCount = (uint)modes.Length;
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Validate | AllowChanges | SetVirtual));
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Apply | AllowChanges | SetVirtual));
+            // Orphan cleanup preserves the supplied modes and saves only the validated topology.
+            uint flags = Supplied | SetVirtual | (persistExact ? 0 : AllowChanges);
+            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Validate));
+            if (canApply != null && !canApply()) return false;
+            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Apply | (persistExact ? SaveToDatabase : 0)));
             Invalidate();
+            return true;
         }
 
         public static string EnableUnusedMtt()
@@ -552,6 +561,45 @@ namespace TabletDisplay
                 availableGenerations[index] = topologyCache.Generation;
                 return availableCounts[index];
             }
+        }
+
+        internal static DesktopTarget[] FindOrphanedTargets(DesktopLayout layout, bool occupied, string retainedTarget)
+        {
+            if (occupied) return new DesktopTarget[0];
+            var retained = layout.FindTarget(retainedTarget);
+            return layout.Targets.Where(target => (target.Mtt || target.OtherVirtual) &&
+                target != retained && !target.PrimarySource).ToArray();
+        }
+
+        internal static DesktopTarget[] RemovableOrphanedTargets(DesktopLayout layout, bool occupied, string retainedTarget)
+        {
+            // Require a known independent primary desktop and a distinct source for every removal.
+            if (!layout.Sources.Any(source => source.Primary &&
+                layout.Targets.Any(target => target.PrimarySource && !target.Mtt && !target.OtherVirtual &&
+                    !string.IsNullOrEmpty(target.DevicePath) && target.SourceName == source.Name)))
+                return new DesktopTarget[0];
+            return FindOrphanedTargets(layout, occupied, retainedTarget)
+                .Where(target => target.CloneGroup == null && !string.IsNullOrEmpty(target.Key) &&
+                    layout.Sources.Any(source => !source.Primary && source.Name == target.SourceName) &&
+                    layout.Targets.Count(other => other.SourceName == target.SourceName) == 1 &&
+                    layout.Targets.Count(other => other.Key == target.Key) == 1).ToArray();
+        }
+
+        internal static int RemoveOrphanedTargets(string retainedTarget, Func<bool> isProtected,
+            Func<DesktopLayout, DesktopTarget[], Action> prepareWindowRecovery, string expectedRevision)
+        {
+            var layout = new DesktopLayout();
+            if (expectedRevision != null && expectedRevision != layout.Revision) return 0;
+            var targets = RemovableOrphanedTargets(layout, isProtected(), retainedTarget);
+            if (targets.Length == 0) return 0;
+            var recover = prepareWindowRecovery(layout, targets);
+            var current = new DesktopLayout();
+            if (isProtected() || current.Revision != layout.Revision) return 0;
+            var keys = new HashSet<string>(targets.Select(target => target.Key), StringComparer.Ordinal);
+            if (!current.RemoveTargets(keys, () => !isProtected() && new DesktopLayout().Revision == current.Revision))
+                return 0;
+            recover();
+            return targets.Length;
         }
 
         public static bool DisableMtt(string display)

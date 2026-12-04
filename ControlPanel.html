@@ -138,6 +138,11 @@ p{color:#bbbdc2;margin-bottom:12px}
 <button aria-selected="false" data-tab="layout">屏幕排列</button>
 <button aria-selected="true" data-tab="devices">设备</button>
 </nav>
+<section id="orphan-displays" hidden>
+  <p id="orphan-displays-summary" role="status"></p>
+  <button id="orphan-displays-clean" type="button">清理残留虚拟副屏</button>
+  <span id="orphan-displays-result" role="status"></span>
+</section>
 <section id="layout" hidden>
 <div id="diagram" role="group" aria-label="屏幕排列"></div>
 <p id="layout-status" role="status" hidden>暂时无法读取 Windows 屏幕排列</p>
@@ -1213,11 +1218,44 @@ function updateTouchMode() {
         : state.trackpad ? '滑动以相对移动指针' : '触点映射到对应的屏幕位置';
 }
 
+const orphanCleanup = byId('orphan-displays-clean');
+let orphanCleanupBusy = false;
+
+function renderOrphanedDisplays(info) {
+    const result = byId('orphan-displays-result');
+    byId('orphan-displays').hidden = !info?.count && !result.textContent && !orphanCleanupBusy;
+    const summary = byId('orphan-displays-summary');
+    const names = info?.displays?.length ? '（' + info.displays.join('、') + '）' : '';
+    summary.textContent = info?.count ? '发现 ' + info.count + ' 个残留虚拟副屏' + names +
+        (info.canClean ? '' : '，当前受保护，无法清理。') : '';
+    orphanCleanup.hidden = !info?.count;
+    orphanCleanup.disabled = orphanCleanupBusy || !info?.canClean;
+}
+
+orphanCleanup.addEventListener('click', async () => {
+    if (orphanCleanup.disabled || orphanCleanupBusy) return;
+    orphanCleanupBusy = orphanCleanup.disabled = true;
+    const result = byId('orphan-displays-result');
+    try {
+        const response = await fetch(endpoint('displays/orphans/cleanup'), {method:'POST'});
+        if (!response.ok) throw new Error();
+        const {removed, deferred} = await response.json();
+        result.textContent = deferred ? '当前无法清理，请等连接或显示配置稳定后再试。' :
+            removed ? '已清理 ' + removed + ' 个残留虚拟副屏。' : '当前没有可安全清理的副屏。';
+    } catch {
+        result.textContent = '清理失败，请刷新控制台后重试。';
+    } finally {
+        orphanCleanupBusy = false;
+        await refresh();
+    }
+});
+
 async function refresh() {
     try {
         const response = await fetch(endpoint('state'));
         if (!response.ok) throw new Error();
         const next = await response.json();
+        renderOrphanedDisplays(next.orphanedDisplays);
         showStatus(byId('reconnect-stage'), next.reconnectStage || '');
         if (!('layout' in next) && next.main?.w) {
             const screens = [{...next.main,id:'main',name:'主屏',primary:true,movable:false}];

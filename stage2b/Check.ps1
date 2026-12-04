@@ -60,6 +60,9 @@ try {
     $fixturePanel = Join-Path $lab 'ControlPanel.Fixture.cs'
     $source = [IO.File]::ReadAllText($panel)
     if ([regex]::Matches($source,'127\.0\.0\.1:47998').Count -ne 2) { throw 'Update fixture port substitutions.' }
+    $cleanup = 'if (!Monitor.TryEnter(connectLifecycle)) return -1;'
+    if ([regex]::Matches($source, [regex]::Escape($cleanup)).Count -ne 1) { throw 'Orphan cleanup fixture substitution.' }
+    $source = $source.Replace($cleanup, 'if (ReleaseUpdateChecks.IsOrphanFixture) return ReleaseUpdateChecks.RemoveFixtureOrphans(); ' + $cleanup)
     [IO.File]::WriteAllText($fixturePanel, $source.Replace('127.0.0.1:47998', "127.0.0.1:$apiPort"))
     $sources = @($files | Where-Object { $_ -ne $panel }) + $fixturePanel + (Join-Path $PSScriptRoot 'ReleaseUpdateChecks.cs')
     & $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:x64 /main:ReleaseUpdateChecks "/out:$lab\ReleaseUpdateChecks.exe" @refs @sources
