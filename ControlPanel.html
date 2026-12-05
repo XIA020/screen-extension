@@ -305,9 +305,8 @@ async function readAudioMode() {
     if (audioWrites) return;
     const revision = ++audioStatusRevision;
     try {
-        const response = await fetch(endpoint('audio-mode'));
-        if (!response.ok) return;
-        const latest = await response.json();
+        const response = await fetchPanel(endpoint('audio-mode'));
+        const latest = await readPanelJson(response, '暂时无法读取声音状态。');
         if (revision === audioStatusRevision && !audioWrites) audioMode = latest;
     } catch (_) {}
 }
@@ -316,6 +315,64 @@ async function readAudioMode() {
 const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
 const audioDiagnostics = new URLSearchParams(location.search).get('timing') === '1';
+const responsePaths = new WeakMap();
+const expiredSession = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
+const unavailablePanel = '无法连接控制台，请检查「屏幕扩展」控制台是否仍在运行。';
+const incompleteConnection = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
+
+function panelFailure(path, status, length, stage, message, details) {
+    console.warn('控制台请求失败', {path, status, length, stage});
+    return Object.assign(new Error(message), {name:'PanelRequestError', status, code:details?.code, details});
+}
+
+function pairingAuthRequired(error) {
+    return error.status === 401 || error.code === 'pairing_auth_required';
+}
+
+function panelMessage(error, fallback) {
+    return error?.name === 'PanelRequestError' ? error.message : fallback;
+}
+
+async function fetchPanel(url, options) {
+    const path = url.split('?')[0];
+    try {
+        const response = await fetch(url, options);
+        responsePaths.set(response, path);
+        return response;
+    } catch {
+        throw panelFailure(path, 0, 0, 'network', unavailablePanel);
+    }
+}
+
+async function readPanelJson(response, fallback, {emptyStatus, validate} = {}) {
+    const path = responsePaths.get(response);
+    const {status, ok} = response;
+    let body;
+    try { body = await response.text(); }
+    catch {
+        throw panelFailure(path, status, 0, 'read', status === 403 ? expiredSession : fallback);
+    }
+    const fail = (stage, message = fallback, details) => {
+        throw panelFailure(path, status, body.length, stage, status === 403 ? expiredSession : message, details);
+    };
+    if (ok && status === emptyStatus && !body.length) return null;
+    if (!body.trim()) fail('empty');
+    const type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    if (!/^application\/(?:json|[\w.+-]+\+json)$/.test(type)) fail('content-type');
+    let result;
+    try { result = JSON.parse(body); }
+    catch { fail('parse'); }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) fail('shape');
+    if (!ok) {
+        const message = [result.error, result.message, result.Message].find(value =>
+            typeof value === 'string' && /[\u3400-\u9fff]/.test(value) &&
+            !/Unexpected end of JSON input|Failed to execute ['"]json['"] on ['"]Response['"]/i.test(value));
+        fail('http', message || fallback, result);
+    }
+    if (validate && !validate(result)) fail('shape');
+    return result;
+}
+
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
 byId('diagnostics-download').addEventListener('click', async event => {
     const button = event.currentTarget;
@@ -323,8 +380,8 @@ byId('diagnostics-download').addEventListener('click', async event => {
     button.disabled = true;
     status.textContent = '正在生成诊断…';
     try {
-        const response = await fetch(endpoint('diagnostics'));
-        if (!response.ok) throw new Error();
+        const response = await fetchPanel(endpoint('diagnostics'));
+        if (!response.ok) await readPanelJson(response, '暂时无法下载诊断。');
         const url = URL.createObjectURL(await response.blob());
         const link = document.createElement('a');
         link.href = url;
@@ -356,12 +413,12 @@ function clearDiagnosticPreview() {
 }
 
 async function postDiagnostic(action, data) {
-    const response = await fetch(endpoint('diagnostics/' + action), {
+    const response = await fetchPanel(endpoint('diagnostics/' + action), {
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
     });
-    if (response.status === 413) throw new Error('输入内容超过大小限制。');
-    if (response.status === 403) throw new Error('控制台访问验证失败，请重新打开控制台。');
-    return response.json();
+    return readPanelJson(response, '暂时无法读取诊断结果，请重试。', {
+        validate: data => action === 'upload-preview' ? !!data.preview : typeof data.Success === 'boolean'
+    });
 }
 
 async function previewDiagnostic() {
@@ -478,18 +535,17 @@ async function readRelease(action) {
     const revision = ++releaseRevision;
     try {
         const response = action
-            ? await fetch(endpoint('update/' + action, {version: releaseSnapshot?.newVersion || ''}), {method:'POST'})
-            : await fetch(endpoint('update'));
-        if (!response.ok) throw new Error('Update request failed');
-        const status = await response.json();
+            ? await fetchPanel(endpoint('update/' + action, {version: releaseSnapshot?.newVersion || ''}), {method:'POST'})
+            : await fetchPanel(endpoint('update'));
+        const status = await readPanelJson(response, '暂时无法读取更新状态，请重试。');
         if (revision !== releaseRevision) return;
         showRelease(status);
         if (action === 'check' || action === 'check-beta' || action === 'apply') releaseDetails.open = true;
         if (action === 'defer') releaseDetails.open = false;
-    } catch (_) {
+    } catch (error) {
         if (revision === releaseRevision && (action || releaseDetails.open)) {
             releaseDetails.open = true;
-            showStatus(byId('release-status'), '暂时无法读取更新状态，请重试。');
+            showStatus(byId('release-status'), panelMessage(error, '暂时无法读取更新状态，请重试。'));
         }
     } finally {
         if (action) releaseAction = false;
@@ -614,21 +670,19 @@ async function postMicSession(params) {
     micFeedback = '';
     micFeedbackError = false;
     try {
-        const response = await fetch(endpoint('mic/session', params), {method: 'POST'});
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok || result.accepted === false) {
+        const response = await fetchPanel(endpoint('mic/session', params), {method: 'POST'});
+        const result = await readPanelJson(response, '麦克风操作失败，请重试。');
+        if (result.accepted === false) {
             micFeedback = result.message || '麦克风操作失败，请重试。';
             micFeedbackError = true;
         } else if (result.message) {
             micFeedback = result.message;
         }
-        if (result.mic && state) {
-            state.mic = result.mic;
-            updateMicControls(state);
-        }
-    } catch (_) {
-        micFeedback = '无法连接控制台麦克风接口，请重试。';
+        if (result.mic && state) state.mic = result.mic;
+    } catch (error) {
+        micFeedback = panelMessage(error, '麦克风操作失败，请重试。');
         micFeedbackError = true;
+        if (error.details?.mic && state) state.mic = error.details.mic;
     } finally {
         micBusy = false;
         if (state) updateMicControls(state);
@@ -640,14 +694,10 @@ micInstallBtn.addEventListener('click', async () => {
     micFeedback = '';
     micFeedbackError = false;
     try {
-        const response = await fetch(endpoint('mic-addon/install'), {method: 'POST'});
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok) {
-            micFeedback = result.message || '无法提交麦克风插件安装请求。';
-            micFeedbackError = true;
-        }
-    } catch (_) {
-        micFeedback = '无法提交麦克风插件安装请求，请重试。';
+        const response = await fetchPanel(endpoint('mic-addon/install'), {method: 'POST'});
+        await readPanelJson(response, '无法提交麦克风插件安装请求，请重试。');
+    } catch (error) {
+        micFeedback = panelMessage(error, '无法提交麦克风插件安装请求，请重试。');
         micFeedbackError = true;
     } finally {
         micBusy = false;
@@ -659,16 +709,11 @@ micUninstallBtn.addEventListener('click', async () => {
     micFeedback = '';
     micFeedbackError = false;
     try {
-        const response = await fetch(endpoint('mic-addon/uninstall'), {method: 'POST'});
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok) {
-            micFeedback = result.message || '无法卸载麦克风插件。';
-            micFeedbackError = true;
-        } else {
-            setMicMenuOpen(false);
-        }
-    } catch (_) {
-        micFeedback = '无法提交麦克风插件卸载请求，请重试。';
+        const response = await fetchPanel(endpoint('mic-addon/uninstall'), {method: 'POST'});
+        await readPanelJson(response, '无法提交麦克风插件卸载请求，请重试。');
+        setMicMenuOpen(false);
+    } catch (error) {
+        micFeedback = panelMessage(error, '无法提交麦克风插件卸载请求，请重试。');
         micFeedbackError = true;
     } finally {
         micBusy = false;
@@ -768,13 +813,8 @@ function setupPairing(card, screen) {
         busy = true;
         nextPoll = Date.now() + 2500;
         try {
-            const response = await fetch(address('pair'));
-            if (response.status === 401 && screen === '1') pairAccess.hidden = false;
-            if (!response.ok) {
-                form.hidden = true;
-                return;
-            }
-            const result = await response.json();
+            const response = await fetchPanel(address('pair'));
+            const result = await readPanelJson(response, '暂时无法读取配对请求。');
             const requests = Array.isArray(result.pairings) ? result.pairings : [];
             const signature = JSON.stringify(requests);
             if (signature !== requestSignature) {
@@ -791,7 +831,10 @@ function setupPairing(card, screen) {
             }
             choose.hidden = requests.length < 2;
             form.hidden = !requests.length;
-        } catch (_) { form.hidden = true; }
+        } catch (error) {
+            if (screen === '1' && pairingAuthRequired(error)) pairAccess.hidden = false;
+            form.hidden = true;
+        }
         finally { busy = false; }
     }
 
@@ -803,15 +846,15 @@ function setupPairing(card, screen) {
         const name = (device.selectedOptions[0]?.dataset.name || '').trim().replace(/[\x00-\x1f\x7f]/g,'').slice(0,40);
         showStatus(pairMessage,'正在配对…');
         try {
-            const response = await fetch(address('pair'), {method:'POST',body:new URLSearchParams({
+            const response = await fetchPanel(address('pair'), {method:'POST',body:new URLSearchParams({
                 id:device.value,pin:pin.value,name
             })});
-            if (!response.ok || !(await response.json()).status) throw new Error();
+            if (!(await readPanelJson(response, '配对失败，请核对设备上的配对码。')).status) throw new Error();
             pin.value = '';
             form.hidden = true;
             showStatus(pairMessage,'配对成功，可在设备上连接。');
             if (!pairedPanel.hidden) loadPairs();
-        } catch (_) { showStatus(pairMessage,'配对失败，请核对设备上的配对码。'); }
+        } catch (error) { showStatus(pairMessage,panelMessage(error,'配对失败，请核对设备上的配对码。')); }
         finally {
             busy = submit.disabled = device.disabled = false;
             nextPoll = 0;
@@ -832,13 +875,13 @@ function setupPairing(card, screen) {
             if (!confirm('解除「' + label.textContent + '」的配对？')) return;
             forget.disabled = true;
             try {
-                const result = await fetch(address('paired-devices/unpair',{id:device.uuid}),{method:'POST'});
-                if (!result.ok || !(await result.json()).status) throw new Error();
+                const result = await fetchPanel(address('paired-devices/unpair',{id:device.uuid}),{method:'POST'});
+                if (!(await readPanelJson(result, '解除配对失败，请重试。')).status) throw new Error();
                 row.remove();
                 showStatus(listMessage,list.children.length ? '' : '暂无已配对设备');
                 pairedToggle.focus();
-            } catch (_) {
-                showStatus(listMessage,'解除配对失败，请重试。');
+            } catch (error) {
+                showStatus(listMessage,panelMessage(error,'解除配对失败，请重试。'));
                 forget.disabled = false;
             }
         };
@@ -852,20 +895,11 @@ function setupPairing(card, screen) {
         group.hidden = false;
         showStatus(listMessage,'正在读取配对记录…');
         try {
-            const response = await fetch(address('paired-devices'));
-            if (screen === '2' && response.status === 404) {
-                group.hidden = true;
-                return;
-            }
-            if (response.status === 401 && screen === '1') {
-                pairAccess.hidden = false;
-                showStatus(listMessage,'请先验证配对授权。');
-                return;
-            }
-            if (!response.ok) throw new Error();
-            const result = await response.json();
-            const namesResponse = await fetch(endpoint('paired-devices/names'));
-            const names = namesResponse.ok ? await namesResponse.json() : {};
+            const response = await fetchPanel(address('paired-devices'));
+            const result = await readPanelJson(response, '暂时无法读取已配对设备。');
+            const names = await fetchPanel(endpoint('paired-devices/names'))
+                .then(response => readPanelJson(response, '暂时无法读取设备名称。'))
+                .catch(error => { if (error.status === 403) throw error; return {}; });
             const devices = Array.isArray(result.named_certs) ? result.named_certs : [];
             const entries = devices.map(device => ({
                 device,name:readableDeviceName(names[device.uuid.toLowerCase()] || device.name) || '未命名设备'
@@ -873,7 +907,11 @@ function setupPairing(card, screen) {
             list.replaceChildren(...entries.map(({device,name}) =>
                 pairRow(device,name,entries.some(other => other.device !== device && other.name === name))));
             showStatus(listMessage,entries.length ? '' : '暂无已配对设备');
-        } catch (_) { showStatus(listMessage,'暂时无法读取已配对设备。'); }
+        } catch (error) {
+            if (screen === '2' && error.status === 404) group.hidden = true;
+            if (screen === '1' && pairingAuthRequired(error)) pairAccess.hidden = false;
+            showStatus(listMessage,panelMessage(error,'暂时无法读取已配对设备。'));
+        }
         finally { listing = false; }
     }
     return {poll,loadPairs,hideList:() => { group.hidden = true; },
@@ -896,18 +934,18 @@ pairAccess.onsubmit = async event => {
     button.disabled = true;
     showStatus(accessStatus,'正在验证配对授权…');
     try {
-        const response = await fetch(endpoint('pair-access'), {
+        const response = await fetchPanel(endpoint('pair-access'), {
             method:'POST',body:new URLSearchParams(new FormData(pairAccess))
         });
-        if (!response.ok) {
-            showStatus(accessStatus,response.status === 401 ? '账号或密码不正确。' : '暂时无法验证配对授权。');
-            return;
-        }
+        await readPanelJson(response, '暂时无法验证配对授权。');
         pairAccess.hidden = true;
         showStatus(accessStatus,'');
         pairControls[0].retry();
         pairControls[0].loadPairs();
-    } catch (_) { showStatus(accessStatus,'暂时无法验证配对授权。'); }
+    } catch (error) {
+        showStatus(accessStatus,pairingAuthRequired(error)
+            ? '账号或密码不正确。' : panelMessage(error,'暂时无法验证配对授权。'));
+    }
     finally {
         pairAccess.elements.password.value = '';
         button.disabled = false;
@@ -961,10 +999,11 @@ async function scanDevices(transport = scanTransport) {
     scanPanel.hidden = false;
     showStatus(scanStatus,transport === 'usb' ? '正在扫描 USB 设备…' : '正在扫描网络上的设备…');
     try {
-        const response = await fetch(endpoint('devices/scan',{transport}),{method:'POST'});
-        if (response.status === 404) throw Error('请先安装新版 Windows 端，再扫描网络上的设备。');
-        const result = await response.json();
-        if (!response.ok) throw Error(result.error || '暂时无法扫描网络上的设备。');
+        const response = await fetchPanel(endpoint('devices/scan',{transport}),{method:'POST'});
+        const result = await readPanelJson(response, response.status === 404
+            ? '请先安装新版 Windows 端，再扫描网络上的设备。' : '暂时无法扫描网络上的设备。', {
+            validate: data => Array.isArray(data.devices)
+        });
         discovered.clear();
         for (const device of result.devices || []) {
             discovered.set(device.id,{...device,name:readableDeviceName(device.name)});
@@ -975,7 +1014,7 @@ async function scanDevices(transport = scanTransport) {
     } catch (error) {
         discovered.clear();
         drawDiscovered();
-        showStatus(scanStatus,error.message);
+        showStatus(scanStatus,panelMessage(error, '暂时无法扫描网络上的设备。'));
     } finally { scanning = false; enableScanning(true); }
 }
 scanButton.onclick = () => scanDevices('network');
@@ -991,15 +1030,15 @@ async function connectDevice(device) {
         showStatus(scanStatus,'串流组件仍在启动，连接邀请尚未发送。请保持扩展端应用在首页。');
     }, 8000);
     try {
-        const response = await fetch(endpoint('devices/connect',{id:device.id}),{method:'POST'});
-        const result = await response.json();
-        if (!response.ok || (result.slot !== 1 && result.slot !== 2))
-            throw Error(result.error || '无法连接此设备。');
+        const response = await fetchPanel(endpoint('devices/connect',{id:device.id}),{method:'POST'});
+        const result = await readPanelJson(response, incompleteConnection, {
+            validate: data => data.slot === 1 || data.slot === 2
+        });
         linkRequests.set(result.slot,{...device,expires:Date.now()+120000});
         pairControls[result.slot-1].retry();
         showStatus(scanStatus,'正在连接「' + device.name + '」。如果设备显示确认提示，请在设备上确认。');
         updateCards();
-    } catch (error) { showStatus(scanStatus,error.message); }
+    } catch (error) { showStatus(scanStatus,panelMessage(error, incompleteConnection)); }
     finally {
         clearTimeout(preparationHint);
         connecting = false;
@@ -1109,8 +1148,8 @@ function setupResolution(widget,slot) {
         showStatus(note,'正在应用显示设置…');
         try {
             const parameters = rate ? {...request,width,height,rate} : {...request,width,height};
-            const response = await fetch(endpoint('resolution',parameters),{method:'POST'});
-            if (!response.ok) throw Error('Windows 无法应用此显示模式。');
+            const response = await fetchPanel(endpoint('resolution',parameters),{method:'POST'});
+            await readPanelJson(response, 'Windows 无法应用此显示模式。', {validate: data => data.result === 0});
             if (target !== request) return;
             current = mode;
             if (rate) currentRate = Number(rate);
@@ -1155,9 +1194,8 @@ function setupResolution(widget,slot) {
         if (!target || modes || Date.now() < retryAfter) return;
         const request = target;
         retryAfter = Infinity;
-        fetch(endpoint('resolution',request)).then(response => {
-            if (!response.ok) throw Error();
-            return response.json();
+        fetchPanel(endpoint('resolution',request)).then(response => {
+            return readPanelJson(response, '暂时无法读取显示模式。', {validate: data => Array.isArray(data.modes)});
         }).then(result => {
             if (target !== request) return;
             modes = result.modes;
@@ -1199,13 +1237,13 @@ function setupDeviceControls(card,slot) {
         fps.disabled = true;
         showStatus(fpsNote,'正在保存串流帧率…');
         try {
-            const response = await fetch(endpoint('stream',{
+            const response = await fetchPanel(endpoint('stream',{
                 screen:slot,width:previous.width,height:previous.height,fps:value
             }),{method:'POST'});
-            if (!response.ok) throw Error();
-        } catch (_) {
+            await readPanelJson(response, '无法保存串流帧率。', {emptyStatus:204});
+        } catch (error) {
             if (savingFps === pending) savingFps = null;
-            fpsError = '无法保存串流帧率。';
+            fpsError = panelMessage(error, '无法保存串流帧率。');
         }
     };
 
@@ -1217,12 +1255,12 @@ function setupDeviceControls(card,slot) {
         disconnect.disabled = true;
         showStatus(feedback,'正在断开连接…');
         try {
-            const response = await fetch(endpoint('disconnect',{screen:slot,id:pending.id}),{method:'POST'});
-            if (!response.ok) throw Error();
-        } catch (_) {
+            const response = await fetchPanel(endpoint('disconnect',{screen:slot,id:pending.id}),{method:'POST'});
+            await readPanelJson(response, '无法断开连接。', {emptyStatus:204});
+        } catch (error) {
             if (disconnecting === pending) {
                 disconnecting = null;
-                message = '无法断开连接，请重试。';
+                message = panelMessage(error, '无法断开连接，请重试。');
             }
         }
     };
@@ -1240,10 +1278,9 @@ function setupDeviceControls(card,slot) {
         showStatus(feedback, '正在保存声音设置…');
         const started = performance.now();
         try {
-            const response = await fetch(endpoint('audio-mode',{screen:slot,id:device.deviceId,mode:selected,
+            const response = await fetchPanel(endpoint('audio-mode',{screen:slot,id:device.deviceId,mode:selected,
                 ...(audioDiagnostics ? {timing: '1'} : {})}),{method:'POST'});
-            const result = await response.json();
-            if (!response.ok || result.error) throw Error(result.error || '无法切换声音模式。');
+            const result = await readPanelJson(response, '无法切换声音模式。');
             audioMode = result;
             updateCards();
             if (audioDiagnostics) console.info('声音切换状态更新', {
@@ -1266,9 +1303,9 @@ function setupDeviceControls(card,slot) {
         changing = camera.disabled = lens.disabled = true;
         message = '';
         try {
-            const response = await fetch(endpoint('camera',{screen:slot,command}),{method:'POST'});
-            if (!response.ok) throw Error();
-        } catch (_) { message = '无法更改摄像头状态。'; }
+            const response = await fetchPanel(endpoint('camera',{screen:slot,command}),{method:'POST'});
+            await readPanelJson(response, '无法更改摄像头状态。', {emptyStatus:204});
+        } catch (error) { message = panelMessage(error, '无法更改摄像头状态。'); }
         finally { changing = false; }
     }
     let cameraSubmission = false, cameraRequestMessage = '';
@@ -1276,10 +1313,10 @@ function setupDeviceControls(card,slot) {
         cameraSubmission = installCamera.disabled = true;
         cameraRequestMessage = '';
         try {
-            const response = await fetch(endpoint('camera-addon/install'), {method:'POST'});
-            if (!response.ok) throw new Error('camera add-on request failed');
-        } catch (_) {
-            cameraRequestMessage = '无法提交摄像头安装请求，请重试。';
+            const response = await fetchPanel(endpoint('camera-addon/install'), {method:'POST'});
+            await readPanelJson(response, '无法提交摄像头插件安装请求。', {emptyStatus:202});
+        } catch (error) {
+            cameraRequestMessage = panelMessage(error, '无法提交摄像头安装请求，请重试。');
             showStatus(cameraStatus, cameraRequestMessage);
         } finally {
             cameraSubmission = false;
@@ -1381,7 +1418,7 @@ function setupDeviceControls(card,slot) {
         let next;
         if (session.receiving && !document.hidden && !byId('devices').hidden) {
             try {
-                const response = await fetch(endpoint('frame',{screen:slot}));
+                const response = await fetchPanel(endpoint('frame',{screen:slot}));
                 if (response.status === 200) next = URL.createObjectURL(await response.blob());
             } catch (_) {}
         }
@@ -1457,12 +1494,12 @@ trackpad.onchange = async () => {
     trackpad.disabled = true;
     touchMode.textContent = '等待平板确认…';
     try {
-        const response = await fetch(endpoint('touch', {trackpad:requested.enabled}), {method:'POST'});
-        if (!response.ok) throw new Error();
-    } catch (_) {
+        const response = await fetchPanel(endpoint('touch', {trackpad:requested.enabled}), {method:'POST'});
+        await readPanelJson(response, '无法保存触控设置。', {emptyStatus:204});
+    } catch (error) {
         if (pendingTouch === requested) {
             pendingTouch = null;
-            notice('无法切换触控模式，请检查平板连接。');
+            notice(panelMessage(error, '无法切换触控模式，请检查平板连接。'));
         }
     }
 };
@@ -1500,13 +1537,12 @@ orphanCleanup.addEventListener('click', async () => {
     orphanCleanupBusy = orphanCleanup.disabled = true;
     const result = byId('orphan-displays-result');
     try {
-        const response = await fetch(endpoint('displays/orphans/cleanup'), {method:'POST'});
-        if (!response.ok) throw new Error();
-        const {removed, deferred} = await response.json();
+        const response = await fetchPanel(endpoint('displays/orphans/cleanup'), {method:'POST'});
+        const {removed, deferred} = await readPanelJson(response, '清理失败，请刷新控制台后重试。');
         result.textContent = deferred ? '当前无法清理，请等连接或显示配置稳定后再试。' :
             removed ? '已清理 ' + removed + ' 个残留虚拟副屏。' : '当前没有可安全清理的副屏。';
-    } catch {
-        result.textContent = '清理失败，请刷新控制台后重试。';
+    } catch (error) {
+        result.textContent = panelMessage(error, '清理失败，请刷新控制台后重试。');
     } finally {
         orphanCleanupBusy = false;
         await refresh();
@@ -1515,9 +1551,8 @@ orphanCleanup.addEventListener('click', async () => {
 
 async function refresh() {
     try {
-        const response = await fetch(endpoint('state'));
-        if (!response.ok) throw new Error();
-        const next = await response.json();
+        const response = await fetchPanel(endpoint('state'));
+        const next = await readPanelJson(response, '暂时无法读取控制台状态。');
         renderOrphanedDisplays(next.orphanedDisplays);
         showStatus(byId('reconnect-stage'), next.reconnectStage || '');
         if (!('layout' in next) && next.main?.w) {
@@ -1564,13 +1599,13 @@ async function refresh() {
         }
         await Promise.all(deviceControls.map((control,index)=>control.refreshFrame(sessionFor(index+1))));
         draw();
-    } catch (_) {
+    } catch (error) {
         if (state) state.layout = null;
         positions.clear();
         drag = null;
         draw();
         trackpad.disabled = true;
-        touchMode.textContent = '控制面板连接已断开';
+        touchMode.textContent = panelMessage(error,'控制面板连接已断开');
         showStatus(byId('reconnect-stage'), '');
         for (const control of deviceControls) {
             control.update({},null,0);
@@ -1774,20 +1809,13 @@ byId('apply').onclick = async () => {
     draw();
     try {
         const response = legacy
-            ? await fetch(endpoint('layout',{device:moves[0].id,x:moves[0].x,y:moves[0].y}), {method:'POST'})
-            : await fetch(endpoint('layout'), {method:'POST',headers:{'Content-Type':'application/json'},
+            ? await fetchPanel(endpoint('layout',{device:moves[0].id,x:moves[0].x,y:moves[0].y}), {method:'POST'})
+            : await fetchPanel(endpoint('layout'), {method:'POST',headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({revision,positions:moves})});
-        if (response.status === 409) {
-            positions.clear();
-            throw Error('Windows 屏幕配置已变化，请重新排列。');
-        }
-        if (!response.ok) {
-            const result = await response.json().catch(()=>null);
-            throw Error(result?.error || (state?.canRepositionIdleDisplays
-                ? '无法应用排列，请刷新控制台后重试。'
-                : '当前 Windows 控制台版本较旧，请运行桌面上的新版安装包。'));
-        }
-        const result = await response.json();
+        if (response.status === 409) positions.clear();
+        const result = await readPanelJson(response, response.status === 409
+            ? 'Windows 屏幕配置已变化，请重新排列。'
+            : '无法应用排列，请刷新控制台后重试。', {validate: data => Number.isInteger(data.result)});
         if (result.result !== 0) throw Error('Windows 未能应用排列，错误码 ' + result.result + '。');
         if (state.layout?.revision === revision) state.layout.screens = layoutScreens();
         positions.clear();

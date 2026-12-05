@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.RegularExpressions;
@@ -20,7 +21,14 @@ using TabletDisplay;
 internal sealed class ControlPanel : IDisposable
 {
     private readonly HttpListener server = new HttpListener();
+    private static readonly ConditionalWeakTable<HttpListenerResponse, object> startedResponses =
+        new ConditionalWeakTable<HttpListenerResponse, object>();
     private readonly CameraPreview owner;
+#if PANEL_HTTP_CHECKS
+    internal Func<Guid, int> ConnectFixture { private get; set; }
+    internal Func<Tuple<int, string, string>> PairingFixture { private get; set; }
+    internal static Action<ProcessStartInfo> DisplayProcessFixture { private get; set; }
+#endif
     private readonly NearbyDevices nearby = new NearbyDevices();
     private readonly string token = LoadPanelKey();
     private readonly object panelPageLock = new object();
@@ -344,7 +352,7 @@ internal sealed class ControlPanel : IDisposable
         Guid pageId;
         if (!Guid.TryParseExact(page, "D", out pageId))
         {
-            response.StatusCode = 400;
+            ReplyError(response, 400);
             return;
         }
         lock (panelPageLock)
@@ -355,7 +363,7 @@ internal sealed class ControlPanel : IDisposable
                 response.SendChunked = true;
                 response.ContentType = "text/event-stream";
                 byte[] duplicate = Encoding.UTF8.GetBytes("retry: 2000\n: waiting\n\n");
-                response.OutputStream.Write(duplicate, 0, duplicate.Length);
+                WriteResponse(response, duplicate);
                 return;
             }
             panelPage = page;
@@ -380,13 +388,15 @@ internal sealed class ControlPanel : IDisposable
                 try
                 {
                     byte[] update = Encoding.UTF8.GetBytes("retry: 400\ndata: " + (navigation ?? "") + "\n\n");
+                    startedResponses.GetOrCreateValue(response);
                     response.OutputStream.Write(update, 0, update.Length);
                     response.OutputStream.Flush();
                     RecordPanelHeartbeat();
                 }
-                catch (HttpListenerException)
+                catch (Exception error)
                 {
                     lock (panelPageLock) if (panelNavigation == null) panelNavigation = navigation;
+                    AbortResponse(response, error);
                     return;
                 }
                 lock (panelPageLock)
@@ -477,12 +487,12 @@ internal sealed class ControlPanel : IDisposable
         if (!string.Equals((request.ContentType ?? "").Split(';')[0].Trim(),
             "application/json", StringComparison.OrdinalIgnoreCase))
         {
-            response.StatusCode = 415;
+            ReplyError(response, 415);
             return;
         }
         if (request.ContentLength64 < 1 || request.ContentLength64 > 8192)
         {
-            response.StatusCode = request.ContentLength64 > 8192 ? 413 : 400;
+            ReplyError(response, request.ContentLength64 > 8192 ? 413 : 400);
             return;
         }
         Dictionary<string, string> fields;
@@ -491,9 +501,9 @@ internal sealed class ControlPanel : IDisposable
             using (var reader = new StreamReader(request.InputStream, new UTF8Encoding(false, true), false))
                 fields = json.Deserialize<Dictionary<string, string>>(reader.ReadToEnd());
         }
-        catch (ArgumentException) { response.StatusCode = 400; return; }
-        catch (InvalidOperationException) { response.StatusCode = 400; return; }
-        if (fields == null) { response.StatusCode = 400; return; }
+        catch (ArgumentException) { ReplyError(response, 400); return; }
+        catch (InvalidOperationException) { ReplyError(response, 400); return; }
+        if (fields == null) { ReplyError(response, 400); return; }
 
         if (preview)
         {
@@ -528,8 +538,7 @@ internal sealed class ControlPanel : IDisposable
         }
         if (upload == null)
         {
-            response.StatusCode = 409;
-            Reply(response, json.Serialize(new { Message = "预览已失效，请重新生成预览。" }));
+            ReplyError(response, 409, "diagnostic_preview_expired", "预览已失效，请重新生成预览。");
             return;
         }
         var result = diagnosticUploader.Upload(upload);
@@ -545,11 +554,24 @@ internal sealed class ControlPanel : IDisposable
 
     private void Respond(HttpListenerContext context, long received = 0)
     {
-        using (var response = context.Response)
+        var response = context.Response;
+        try
         {
             try { Handle(context, received); }
-            catch (Exception) { response.StatusCode = 500; }
+            catch (DisplayPreparationException)
+            {
+                ReplyError(response, 500, "internal_error", "控制台无法启动显示准备程序，请重试。");
+            }
+            catch (Exception error)
+            {
+                NearbyDevices.LogReconnect("control panel request failed: " + error.GetType().Name);
+                ReplyError(response, 500);
+            }
+            response.Close();
         }
+        catch (HttpListenerException error) { AbortResponse(response, error); }
+        catch (IOException error) { AbortResponse(response, error); }
+        catch (ObjectDisposedException error) { AbortResponse(response, error); }
     }
 
     private void Handle(HttpListenerContext context, long received)
@@ -563,7 +585,7 @@ internal sealed class ControlPanel : IDisposable
         if (request.UserHostName != (panelAuthority ?? "127.0.0.1:47998") || request.QueryString["key"] != token ||
             (request.Headers["Origin"] != null && request.Headers["Origin"] != Origin))
         {
-            response.StatusCode = 403;
+            ReplyError(response, 403);
             return;
         }
 
@@ -654,7 +676,7 @@ internal sealed class ControlPanel : IDisposable
                     var description = DescribeAudioMode(audioTiming, true);
                     if (description == null)
                     {
-                        response.StatusCode = 503;
+                        ReplyError(response, 503);
                         return;
                     }
                     if (audioTiming != null) audioTiming.Add("describe", routeStart);
@@ -687,7 +709,7 @@ internal sealed class ControlPanel : IDisposable
                 case "/displays/orphans/cleanup":
                     if (request.Headers["Origin"] != Origin)
                     {
-                        response.StatusCode = 403;
+                        ReplyError(response, 403);
                         return;
                     }
                     ReplyDeviceAction(response, () => {
@@ -699,7 +721,7 @@ internal sealed class ControlPanel : IDisposable
                 case "/diagnostics/upload":
                     if (request.Headers["Origin"] != Origin)
                     {
-                        response.StatusCode = 403;
+                        ReplyError(response, 403);
                         return;
                     }
                     HandleDiagnosticUpload(context, route == "/diagnostics/upload-preview");
@@ -716,11 +738,15 @@ internal sealed class ControlPanel : IDisposable
                     Guid discoveredId;
                     if (!Guid.TryParseExact(request.QueryString["id"], "D", out discoveredId))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     ReplyDeviceAction(response, () => new {
+#if PANEL_HTTP_CHECKS
+                        slot = ConnectFixture != null ? ConnectFixture(discoveredId) : ConnectDevice(discoveredId)
+#else
                         slot = ConnectDevice(discoveredId)
+#endif
                     });
                     return;
                 case "/audio-mode":
@@ -728,7 +754,7 @@ internal sealed class ControlPanel : IDisposable
                     string audioDevice = request.QueryString["id"];
                     if (mode != "both" && mode != "host" && mode != "follow")
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     ReplyDeviceAction(response, () => {
@@ -777,7 +803,7 @@ internal sealed class ControlPanel : IDisposable
                     if (!Guid.TryParseExact(request.QueryString["id"], "D", out namedDevice) ||
                         displayName.Length == 0 || displayName.Length > 40 || Regex.IsMatch(displayName, @"[\p{Cc}]"))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     var names = ReadDeviceNames();
@@ -790,7 +816,7 @@ internal sealed class ControlPanel : IDisposable
                     Guid deviceId;
                     if (!Guid.TryParseExact(request.QueryString["id"], "D", out deviceId))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     RelayPairing(response, new JavaScriptSerializer().Serialize(new {
@@ -801,7 +827,7 @@ internal sealed class ControlPanel : IDisposable
                     if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "existing-sunshine.json")) ||
                         request.ContentLength64 <= 0 || request.ContentLength64 > 4096)
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     System.Collections.Specialized.NameValueCollection credentials;
@@ -811,7 +837,7 @@ internal sealed class ControlPanel : IDisposable
                     string password = credentials["password"] ?? "";
                     if (username.Length == 0 || username.Contains(":") || password.Length == 0)
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     RelayPairing(response, null, BasicAuthorization(username + ":" + password));
@@ -819,7 +845,7 @@ internal sealed class ControlPanel : IDisposable
                 case "/pair":
                     if (request.ContentLength64 <= 0 || request.ContentLength64 > 1024)
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     System.Collections.Specialized.NameValueCollection fields;
@@ -831,7 +857,7 @@ internal sealed class ControlPanel : IDisposable
                     if (!Regex.IsMatch(pin, @"\A[0-9]{4}\z") || !Regex.IsMatch(id, @"\A[0-9a-fA-F]{32}\z") ||
                         pairingName.Length > 40 || Regex.IsMatch(pairingName, @"[\p{Cc}]"))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     RelayPairing(response, new JavaScriptSerializer().Serialize(new {
@@ -857,7 +883,7 @@ internal sealed class ControlPanel : IDisposable
                 case "/mic/session":
                     if (request.Headers["Origin"] != Origin)
                     {
-                        response.StatusCode = 403;
+                        ReplyError(response, 403);
                         return;
                     }
                     HandleMicPost(request, response, route);
@@ -866,41 +892,45 @@ internal sealed class ControlPanel : IDisposable
                     int command;
                     if (!int.TryParse(request.QueryString["command"], out command) || command < 0 || command > 3)
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
                     Interlocked.Exchange(ref lastPage, System.Diagnostics.Stopwatch.GetTimestamp());
                     bool cameraChanged = owner.SetCamera(slot, command);
                     if (cameraChanged && command == 1) lease.Change(500, 500);
                     else if (!owner.CameraEnabled && owner.CameraAddon.Ready) lease.Change(Timeout.Infinite, Timeout.Infinite);
-                    response.StatusCode = cameraChanged ? 204 : 409;
+                    if (cameraChanged) response.StatusCode = 204;
+                    else ReplyError(response, 409);
                     return;
                 case "/audio":
                     bool play;
                     if (!bool.TryParse(request.QueryString["enabled"], out play))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
-                    response.StatusCode = owner.SetAudioMode(slot, play) ? 204 : 409;
+                    if (owner.SetAudioMode(slot, play)) response.StatusCode = 204;
+                    else ReplyError(response, 409);
                     return;
                 case "/disconnect":
                     Guid disconnectId;
                     if (!Guid.TryParseExact(request.QueryString["id"], "D", out disconnectId))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
-                    response.StatusCode = owner.Disconnect(slot, disconnectId.ToString("D")) ? 204 : 409;
+                    if (owner.Disconnect(slot, disconnectId.ToString("D"))) response.StatusCode = 204;
+                    else ReplyError(response, 409);
                     return;
                 case "/touch":
                     bool enabled;
                     if (!bool.TryParse(request.QueryString["trackpad"], out enabled))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
-                    response.StatusCode = owner.SetTrackpadMode(slot, enabled) ? 204 : 409;
+                    if (owner.SetTrackpadMode(slot, enabled)) response.StatusCode = 204;
+                    else ReplyError(response, 409);
                     return;
                 case "/stream":
                     int width, height, fps;
@@ -910,15 +940,16 @@ internal sealed class ControlPanel : IDisposable
                         !((width == 1280 && height == 720) || (width == 1920 && height == 1080) ||
                           (width == 2560 && height == 1440)) || (fps != 30 && fps != 60))
                     {
-                        response.StatusCode = 400;
+                        ReplyError(response, 400);
                         return;
                     }
-                    response.StatusCode = owner.SetStreamMode(slot, width, height, fps) ? 204 : 409;
+                    if (owner.SetStreamMode(slot, width, height, fps)) response.StatusCode = 204;
+                    else ReplyError(response, 409);
                     return;
                 case "/layout":
                     lock (displayLifecycle)
                     {
-                        if (idleCleanupActive) response.StatusCode = 409;
+                        if (idleCleanupActive) ReplyError(response, 409, "layout_changed", "Windows 屏幕配置已变化，请重新排列。");
                         else ApplyDesktopLayout(request, response);
                     }
                     return;
@@ -927,7 +958,7 @@ internal sealed class ControlPanel : IDisposable
                     return;
             }
         }
-        response.StatusCode = 404;
+        ReplyError(response, 404);
     }
 
     private sealed class SecondaryRuntime
@@ -1113,21 +1144,23 @@ internal sealed class ControlPanel : IDisposable
         var json = new JavaScriptSerializer();
         if (owner.MicAddon == null || owner.MicReturn == null)
         {
-            response.StatusCode = 503;
+            ReplyError(response, 503);
             return;
         }
-        if (route == "/mic-addon/install")
+        if (route == "/mic-addon/install" || route == "/mic-addon/uninstall")
         {
-            bool started = owner.MicAddon.BeginInstall();
+            bool started = route == "/mic-addon/install" ? owner.MicAddon.BeginInstall() : owner.MicAddon.BeginUninstall();
+            string description = json.Serialize(owner.MicAddon.Describe());
             response.StatusCode = started ? 202 : 409;
-            Reply(response, json.Serialize(owner.MicAddon.Describe()));
-            return;
-        }
-        if (route == "/mic-addon/uninstall")
-        {
-            bool started = owner.MicAddon.BeginUninstall();
-            response.StatusCode = started ? 202 : 409;
-            Reply(response, json.Serialize(owner.MicAddon.Describe()));
+            if (!started)
+            {
+                var fields = json.Deserialize<Dictionary<string, object>>(description);
+                fields["code"] = "mic_addon_conflict";
+                if (string.IsNullOrWhiteSpace(fields["message"] as string))
+                    fields["message"] = "麦克风插件当前无法执行此操作，请稍后重试。";
+                description = json.Serialize(fields);
+            }
+            Reply(response, description);
             return;
         }
 
@@ -1144,7 +1177,7 @@ internal sealed class ControlPanel : IDisposable
             if (!double.TryParse(request.QueryString["gainDb"], System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture, out gainDb))
             {
-                response.StatusCode = 400;
+                ReplyError(response, 400);
                 return;
             }
             owner.MicReturn.SetGainDb(gainDb);
@@ -1168,6 +1201,7 @@ internal sealed class ControlPanel : IDisposable
                 response.StatusCode = 409;
                 Reply(response, json.Serialize(new {
                     accepted = false,
+                    code = "device_invalidated",
                     errorCode = "device_invalidated",
                     message = "请先连接一台安卓扩展设备，再点击开启麦克风。",
                     mic = owner.MicReturn.DescribeUiState()
@@ -1182,6 +1216,7 @@ internal sealed class ControlPanel : IDisposable
             response.StatusCode = result.Accepted ? 200 : 409;
             Reply(response, json.Serialize(new {
                 accepted = result.Accepted,
+                code = result.ErrorCode,
                 errorCode = result.ErrorCode,
                 message = result.Message,
                 slot = result.Slot,
@@ -1189,7 +1224,7 @@ internal sealed class ControlPanel : IDisposable
             }));
             return;
         }
-        response.StatusCode = 400;
+        ReplyError(response, 400);
     }
 
     private CameraPreview.DeviceState ResolveMicSourceDevice(string requestedScreen, string requestedDeviceId, out int slot)
@@ -1239,13 +1274,11 @@ internal sealed class ControlPanel : IDisposable
         try { Reply(response, new JavaScriptSerializer().Serialize(action())); }
         catch (InvalidOperationException error)
         {
-            response.StatusCode = 409;
-            Reply(response, new JavaScriptSerializer().Serialize(new { error = error.Message }));
+            ReplyError(response, 409, "device_action_conflict", error.Message);
         }
         catch (System.Net.Sockets.SocketException)
         {
-            response.StatusCode = 503;
-            Reply(response, "{\"error\":\"暂时无法访问设备所在网络。\"}");
+            ReplyError(response, 503, "device_network_unavailable", "暂时无法访问设备所在网络。");
         }
     }
 
@@ -3207,9 +3240,13 @@ internal sealed class ControlPanel : IDisposable
                     try { lock (audioFollowLock) audioFollow.CancelFollow(id); }
                     catch (Exception rollback)
                     {
-                        throw new InvalidOperationException(error.Message + "。恢复声音模式时出错：" + rollback.Message, error);
+                        if (error is DisplayPreparationException)
+                            NearbyDevices.LogReconnect("display preparation rollback failed: " + rollback.GetType().Name);
+                        else
+                            throw new InvalidOperationException(error.Message + "。恢复声音模式时出错：" + rollback.Message, error);
                     }
                 }
+                if (error is DisplayPreparationException) throw;
                 throw new InvalidOperationException(error.Message.TrimEnd('。') +
                     "。已退出声音跟随，重试可使用原配对连接。", error);
             }
@@ -3357,7 +3394,7 @@ internal sealed class ControlPanel : IDisposable
                 !ScreenArrangement.MovableDisplays().Contains(display) ||
                 !layout.Sources.Any(source => !source.Primary && source.Name == display))
             {
-                response.StatusCode = 409;
+                ReplyError(response, 409);
                 return;
             }
             if (!apply)
@@ -3371,14 +3408,14 @@ internal sealed class ControlPanel : IDisposable
             }
             if (idleCleanupActive)
             {
-                response.StatusCode = 409;
+                ReplyError(response, 409);
                 return;
             }
             int width, height;
             if (!int.TryParse(request.QueryString["width"], out width) || !int.TryParse(request.QueryString["height"], out height) ||
                 width <= 0 || height <= 0)
             {
-                response.StatusCode = 400;
+                ReplyError(response, 400);
                 return;
             }
             int? refreshRate = null;
@@ -3388,7 +3425,7 @@ internal sealed class ControlPanel : IDisposable
                 int rate;
                 if (!int.TryParse(requestedRate, out rate) || rate < 2)
                 {
-                    response.StatusCode = 400;
+                    ReplyError(response, 400);
                     return;
                 }
                 refreshRate = rate;
@@ -3402,8 +3439,9 @@ internal sealed class ControlPanel : IDisposable
                 Thread.Sleep(650);
                 ScreenArrangement.PreservePositions(layout, display);
             }
-            if (result != 0) response.StatusCode = 422;
-            Reply(response, new JavaScriptSerializer().Serialize(new { result }));
+            if (result != 0)
+                ReplyError(response, 422, "resolution_rejected", "Windows 无法应用此显示模式。");
+            else Reply(response, new JavaScriptSerializer().Serialize(new { result }));
         }
     }
 
@@ -3455,22 +3493,21 @@ internal sealed class ControlPanel : IDisposable
 
     private void ApplyDesktopLayout(HttpListenerRequest request, HttpListenerResponse response)
     {
-        response.StatusCode = 400;
-        if (request.ContentLength64 <= 0 || request.ContentLength64 > 16384) return;
+        if (request.ContentLength64 <= 0 || request.ContentLength64 > 16384) { ReplyError(response, 400); return; }
         LayoutRequest update;
         try
         {
             using (var reader = new StreamReader(request.InputStream, Encoding.UTF8))
                 update = new JavaScriptSerializer().Deserialize<LayoutRequest>(reader.ReadToEnd());
         }
-        catch (ArgumentException) { return; }
-        catch (InvalidOperationException) { return; }
-        if (update == null || update.positions == null || update.positions.Length == 0) return;
+        catch (ArgumentException) { ReplyError(response, 400); return; }
+        catch (InvalidOperationException) { ReplyError(response, 400); return; }
+        if (update == null || update.positions == null || update.positions.Length == 0) { ReplyError(response, 400); return; }
 
         var layout = DisplayPaths.ReadDesktopLayout();
         if (!string.Equals(update.revision, layout.Revision, StringComparison.Ordinal))
         {
-            response.StatusCode = 409;
+            ReplyError(response, 409, "layout_changed", "Windows 屏幕配置已变化，请重新排列。");
             return;
         }
         var movable = ScreenArrangement.MovableDisplays();
@@ -3481,11 +3518,11 @@ internal sealed class ControlPanel : IDisposable
                 Math.Abs((long)position.x.Value) > 30000 || Math.Abs((long)position.y.Value) > 30000 ||
                 !movable.Contains(position.id) || positions.ContainsKey(position.id) ||
                 !layout.Sources.Any(screen => !screen.Primary &&
-                    string.Equals(screen.Name, position.id, StringComparison.OrdinalIgnoreCase))) return;
+                    string.Equals(screen.Name, position.id, StringComparison.OrdinalIgnoreCase))) { ReplyError(response, 400); return; }
             positions.Add(position.id, Tuple.Create(position.x.Value, position.y.Value));
         }
         int primary = Array.FindIndex(layout.Sources, screen => screen.Primary);
-        if (primary < 0) return;
+        if (primary < 0) { ReplyError(response, 400); return; }
         var rectangles = layout.Sources.Select(screen => {
             Tuple<int, int> position;
             return positions.TryGetValue(screen.Name, out position)
@@ -3539,8 +3576,7 @@ internal sealed class ControlPanel : IDisposable
 
     private static void RejectLayout(HttpListenerResponse response)
     {
-        response.StatusCode = 422;
-        Reply(response, "{\"error\":\"这个位置与 Windows 当前的完整屏幕布局冲突。请稍移一点后再试。\"}");
+        ReplyError(response, 422, "layout_rejected", "这个位置与 Windows 当前的完整屏幕布局冲突。请稍移一点后再试。");
     }
 
     private bool IsSlotIdle(int slot)
@@ -3565,7 +3601,22 @@ internal sealed class ControlPanel : IDisposable
         public string error { get; set; }
     }
 
+    private sealed class DisplayPreparationException : Exception
+    {
+        public DisplayPreparationException(Exception inner) : base("控制台无法启动显示准备程序，请重试。", inner) { }
+    }
+
     private static DisplayScriptResult ExecuteDisplayScript(string scriptName, string arguments)
+    {
+        try { return RunDisplayScript(scriptName, arguments); }
+        catch (Exception error)
+        {
+            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            throw new DisplayPreparationException(error);
+        }
+    }
+
+    private static DisplayScriptResult RunDisplayScript(string scriptName, string arguments)
     {
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string script = Path.Combine(directory, scriptName);
@@ -3574,6 +3625,9 @@ internal sealed class ControlPanel : IDisposable
         var start = PowerShellProcess.StartInfo("try { & " + PowerShellProcess.Quote(script) + " " + scriptArguments +
             "; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
         start.WorkingDirectory = directory;
+#if PANEL_HTTP_CHECKS
+        if (DisplayProcessFixture != null) DisplayProcessFixture(start);
+#endif
         using (var launcher = Process.Start(start))
         {
             var output = launcher.StandardOutput.ReadToEndAsync();
@@ -3601,6 +3655,14 @@ internal sealed class ControlPanel : IDisposable
     private void RelayPairing(HttpListenerResponse response, string body, string suppliedAuthorization = null,
         string upstreamPath = "/api/pin", bool secondDisplay = false)
     {
+#if PANEL_HTTP_CHECKS
+        if (PairingFixture != null)
+        {
+            var fixture = PairingFixture();
+            ReplyPairing(response, fixture.Item1, fixture.Item2, fixture.Item3, !secondDisplay);
+            return;
+        }
+#endif
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string settings = Path.Combine(directory, "managed.json");
         bool managed = File.Exists(settings);
@@ -3612,13 +3674,13 @@ internal sealed class ControlPanel : IDisposable
                 File.ReadAllText(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")));
             if (runtime.primaryIdentity)
             {
-                response.StatusCode = 409;
+                ReplyError(response, 409);
                 return;
             }
         }
         if (secondDisplay ? !File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json")) : !File.Exists(settings))
         {
-            response.StatusCode = 404;
+            ReplyError(response, 404);
             return;
         }
         try
@@ -3644,7 +3706,7 @@ internal sealed class ControlPanel : IDisposable
             }
             if (authorization == null)
             {
-                response.StatusCode = 401;
+                ReplyError(response, 401);
                 return;
             }
             string certificatePath = secondDisplay ? Path.Combine(secondary, "certificate.pem") :
@@ -3674,35 +3736,65 @@ internal sealed class ControlPanel : IDisposable
                     request.ContentLength = payload.Length;
                     using (var stream = request.GetRequestStream()) stream.Write(payload, 0, payload.Length);
                 }
-                using (var reply = request.GetResponse())
+                using (var reply = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(reply.GetResponseStream(), Encoding.UTF8))
                 {
+                    if (!ReplyPairing(response, (int)reply.StatusCode, reply.ContentType, reader.ReadToEnd(), false)) return;
                     if (!managed && suppliedAuthorization != null)
                     {
                         existingSunshineAuthorization = suppliedAuthorization;
                         liveSlotStates[0] = null;
                     }
-                    Reply(response, reader.ReadToEnd());
                 }
             }
         }
         catch (WebException error)
         {
-            var upstream = error.Response as HttpWebResponse;
-            int? upstreamStatus = upstream == null ? (int?)null : (int)upstream.StatusCode;
-            if (error.Response != null) error.Response.Dispose();
-            if (!secondDisplay && !managed && upstreamStatus == 401)
+            using (var upstream = error.Response as HttpWebResponse)
             {
-                if (suppliedAuthorization == null) existingSunshineAuthorization = null;
-                response.StatusCode = 401;
-                return;
+                bool renew = !secondDisplay && !managed && upstream != null && upstream.StatusCode == HttpStatusCode.Unauthorized;
+                if (renew && suppliedAuthorization == null) existingSunshineAuthorization = null;
+                if (renew)
+                    ReplyPairing(response, 401, upstream.ContentType, ReadPairingErrorBody(upstream), true);
+                else ReplyError(response, 502);
             }
-            response.StatusCode = 502;
-            Reply(response, new JavaScriptSerializer().Serialize(new { error = error.Status.ToString(), upstreamStatus }));
         }
-        catch (IOException) { response.StatusCode = 503; }
-        catch (UnauthorizedAccessException) { response.StatusCode = 503; }
-        catch (CryptographicException) { response.StatusCode = 503; }
+        catch (IOException) { ReplyError(response, 502); }
+        catch (UnauthorizedAccessException) { ReplyError(response, 503); }
+        catch (CryptographicException) { ReplyError(response, 503); }
+    }
+
+    private static string ReadPairingErrorBody(HttpWebResponse upstream)
+    {
+        try
+        {
+            using (var reader = new StreamReader(upstream.GetResponseStream(), Encoding.UTF8))
+                return reader.ReadToEnd();
+        }
+        catch (IOException) { return ""; }
+        catch (WebException) { return ""; }
+    }
+
+    private static bool ReplyPairing(HttpListenerResponse response, int status, string contentType, string body, bool renew)
+    {
+        bool valid = false;
+        string value = body.Trim();
+        if (value.StartsWith("{", StringComparison.Ordinal) && value.EndsWith("}", StringComparison.Ordinal) &&
+            string.Equals((contentType ?? "").Split(';')[0].Trim(), "application/json", StringComparison.OrdinalIgnoreCase))
+        {
+            try { valid = new JavaScriptSerializer().DeserializeObject(value) is IDictionary<string, object>; }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+        }
+        if (status == 401 && renew)
+            ReplyError(response, valid ? 401 : 502, "pairing_auth_required", "请验证 Sunshine 配对授权。");
+        else if (status >= 200 && status < 300 && valid)
+        {
+            Reply(response, body);
+            return true;
+        }
+        else ReplyError(response, 502);
+        return false;
     }
 
     private static object Rect(Rectangle value)
@@ -3715,6 +3807,32 @@ internal sealed class ControlPanel : IDisposable
         return mode == null ? null : new { width = mode.Width, height = mode.Height, fps = mode.Fps };
     }
 
+    private static void ReplyError(HttpListenerResponse response, int status, string code = null, string error = null)
+    {
+        object started;
+        if (startedResponses.TryGetValue(response, out started))
+        {
+            NearbyDevices.LogReconnect("control panel response interrupted after writing started");
+            response.Abort();
+            return;
+        }
+        switch (status)
+        {
+            case 400: code = code ?? "invalid_request"; error = error ?? "请求参数无效，请检查后重试。"; break;
+            case 401: code = code ?? "pairing_auth_required"; error = error ?? "请验证 Sunshine 配对授权。"; break;
+            case 403: code = code ?? "session_expired"; error = error ?? "控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板"; break;
+            case 404: code = code ?? "not_found"; error = error ?? "控制台没有找到所请求的功能。"; break;
+            case 409: code = code ?? "conflict"; error = error ?? "设备或屏幕状态已变化，请刷新后重试。"; break;
+            case 413: code = code ?? "request_too_large"; error = error ?? "输入内容超过大小限制。"; break;
+            case 415: code = code ?? "unsupported_content_type"; error = error ?? "请求格式不受支持。"; break;
+            case 500: code = code ?? "internal_error"; error = error ?? "控制台处理请求时出错，请重试。"; break;
+            case 502: code = code ?? "pairing_upstream_invalid"; error = error ?? "Sunshine 未返回有效的配对结果，请重试。"; break;
+            case 503: code = code ?? "unavailable"; error = error ?? "控制台功能暂时不可用，请稍后重试。"; break;
+        }
+        response.StatusCode = status;
+        Reply(response, new JavaScriptSerializer().Serialize(new { code, error }));
+    }
+
     private static void Reply(HttpListenerResponse response, string json)
     {
         Reply(response, Encoding.UTF8.GetBytes(json), "application/json; charset=utf-8");
@@ -3724,7 +3842,22 @@ internal sealed class ControlPanel : IDisposable
     {
         response.ContentType = type;
         response.ContentLength64 = bytes.Length;
-        response.OutputStream.Write(bytes, 0, bytes.Length);
+        WriteResponse(response, bytes);
+    }
+
+    private static void WriteResponse(HttpListenerResponse response, byte[] bytes)
+    {
+        startedResponses.GetOrCreateValue(response);
+        try { response.OutputStream.Write(bytes, 0, bytes.Length); }
+        catch (HttpListenerException error) { AbortResponse(response, error); }
+        catch (IOException error) { AbortResponse(response, error); }
+        catch (ObjectDisposedException error) { AbortResponse(response, error); }
+    }
+
+    private static void AbortResponse(HttpListenerResponse response, Exception error)
+    {
+        NearbyDevices.LogReconnect("control panel response stream failed: " + error.GetType().Name);
+        response.Abort();
     }
 
     private static void MaintainCaptureIdentity(string operation)

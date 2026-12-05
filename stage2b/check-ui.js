@@ -6,11 +6,19 @@ const source = fs.readFileSync(process.argv[2], 'utf8');
 const start = source.indexOf("const releaseDetails = byId('release-details');");
 const stop = source.indexOf('readAudioMode();', start);
 assert.ok(start > 0 && stop > start);
+const responseReader = source.slice(source.indexOf('const responsePaths'), source.indexOf('const endpoint ='));
+const json = (data, status = 200) => new Response(JSON.stringify(data), {
+    status, headers: {'Content-Type': 'application/json; charset=utf-8'}
+});
 const elements = new Map();
 const element = id => {
     if (!elements.has(id)) {
         elements.set(id, {
             textContent: '', value: '', open: false, hidden: false, disabled: false,
+            children: [],
+            replaceChildren(...children) { this.children = children; },
+            append(...children) { this.children.push(...children); },
+            setAttribute() {},
             showModal() { this.open = true; },
             close() { this.open = false; },
             addEventListener(event, action) { this[event] = action; }
@@ -35,9 +43,10 @@ const offered = {
         async fetch(url, options) {
             requests.push({url, options});
             const status = pending;
-            return {ok: true, async json() { return status; }};
+            return json(status);
         }
     });
+    vm.runInContext(responseReader, context);
     vm.runInContext(source.slice(start, stop), context);
     await new Promise(setImmediate);
     assert.equal(element('release-details').open, false);
@@ -154,9 +163,10 @@ const offered = {
         showStatus: (node, text) => { node.textContent = text || ''; node.hidden = !text; },
         async fetch(url, options) {
             micRequests.push({url, options});
-            return {ok: true, async json() { return micReply; }};
+            return json(micReply);
         }
     });
+    vm.runInContext(responseReader, micContext);
     vm.runInContext(source.slice(micStart, micStop), micContext);
 
     // 1. Not installed -> shows install button, hides mic split toolbar
@@ -212,6 +222,68 @@ const offered = {
     assert.match(micRequests.at(-1).url, /mic\/session\?.*action=stop/);
     assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
     console.log('PASS mic UI supports icon toggle, dropdown device memory, highlight state, and stop');
+
+    const device = {id:'00000000-0000-0000-0000-000000000001', name:'OPPO Pad 3 Pro'};
+    const warnings = [];
+    const secret = 'fixture-secret';
+    let reply;
+    const devices = vm.createContext({
+        byId: element, state: {}, linkRequests: new Map(), pairControls: [{retry() {}}],
+        setTimeout, clearTimeout, updateCards() {}, readableDeviceName: name => name,
+        document: {createElement: () => ({
+            setAttribute() {}, append(...children) { this.children = children; }
+        })},
+        console: {warn: (...args) => warnings.push(args)},
+        endpoint: route => '/' + route + '?key=' + secret,
+        showStatus: (node, text) => { node.textContent = text; },
+        async fetch() { if (reply instanceof Error) throw reply; return reply; }
+    });
+    vm.runInContext(responseReader + source.slice(source.indexOf("const scanButton ="),
+        source.indexOf('function updateCards()')), devices);
+    const fresh = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
+    const incomplete = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
+    const failureCases = [
+        ...[403, 500, 400, 204, 200].map(status =>
+            ['empty ' + status, new Response(null, {status}), status === 403 ? fresh : incomplete, 'empty']),
+        ['structured 403', json({code:'session_expired', error:fresh}, 403), fresh, 'http'],
+        ['structured 500', json({error:'控制台处理请求时出错，请重试。'}, 500), '控制台处理请求时出错，请重试。', 'http'],
+        ['structured 409', json({message:'设备没有确认连接邀请。'}, 409), '设备没有确认连接邀请。', 'http'],
+        ['structured 503', json({error:'暂时无法访问设备所在网络。'}, 503), '暂时无法访问设备所在网络。', 'http'],
+        ['truncated JSON', new Response('{"slot":', {headers:{'Content-Type':'application/json'}}), incomplete, 'parse'],
+        ['HTML', new Response('<html>Oops</html>', {headers:{'Content-Type':'text/html'}}), incomplete, 'content-type'],
+        ['whitespace', new Response('  '), incomplete, 'empty'],
+        ['wrong content type', new Response('{"slot":1}'), incomplete, 'content-type'],
+        ['non-object JSON', json([1]), incomplete, 'shape'],
+        ['missing connection slot', json({}), incomplete, 'shape'],
+        ['network rejection', new TypeError('Failed to fetch ' + secret),
+            '无法连接控制台，请检查「屏幕扩展」控制台是否仍在运行。', 'network']
+    ];
+    for (const [name, response, message, stage] of failureCases) {
+        reply = json({devices:[device]});
+        await element('scan-devices').onclick();
+        const [label, connect] = element('discovered-list').children[0].children;
+        assert.equal(label.textContent, device.name);
+        reply = response;
+        await connect.onclick();
+        assert.equal(element('scan-status').textContent, message, name);
+        assert.doesNotMatch(message, /Unexpected end of JSON input|Failed to execute/);
+        assert.equal(element('discovered-list').children[0].children[0].textContent, device.name);
+        const entry = warnings.at(-1)[1];
+        assert.equal(entry.path, '/devices/connect');
+        assert.equal(entry.stage, stage);
+        assert.equal(entry.status, response.status || 0);
+        assert.equal(typeof entry.length, 'number');
+        console.log('PASS connection response ' + name);
+    }
+    assert.ok(!JSON.stringify(warnings).includes(secret));
+    reply = json({slot:1});
+    await element('discovered-list').children[0].children[1].onclick();
+    assert.match(element('scan-status').textContent, /正在连接「OPPO Pad 3 Pro」/);
+    assert.equal(devices.linkRequests.get(1).id, device.id);
+    console.log('PASS valid 200 connection reaches the pending state');
+    reply = new Response(null, {status:204});
+    assert.equal(await vm.runInContext("fetchPanel('/touch').then(r => readPanelJson(r, '失败', {emptyStatus:204}))", devices), null);
+    console.log('PASS control endpoint accepts an empty 204');
 })().catch(error => {
     console.error(error);
     process.exitCode = 1;
