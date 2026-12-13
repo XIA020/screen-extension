@@ -121,3 +121,23 @@
 - 独立检查活动 CCD 目标，控制台显示残留状态并提供受鉴权的一键清理。自动与正常退出清理保护双路串流、刚启用的目标、保留态、物理主屏及克隆组。根因、代码位置和真机复验清单见 [残留虚拟副屏排查与验收](../docs/residual-virtual-display.md)。
 - 离线编译四个正式目标，`/warnaserror /codepage:65001`，0 错误、0 警告。七套离线检查共 393 项通过，P0 23、脚本与快捷方式 11、阶段 1 46、P1 53、阶段 2A 59、阶段 2B 127、诊断上传 74。日志和待验收本地包位于 `stage1/artifacts/orphan-fix/`，包 SHA-256 为 `C8AD6FEAF196D0F690DCA0FC3E606830DF64CD3551F98CF695D2C0EFEF964F88`。
 - 本工单未改动宿主拓扑、驱动配置或服务。下一步由主会话安排隔离真机验收，并在合入和验收后处理桌面便签待办。
+
+## 2026-12-13 屏幕扩展反馈候选版
+
+- Windows 台式机，独立树 `F:/orca/workspaces/TabletDisplayLauncher/feedback-v042`，分支 `XIA020/feedback-v042`，基线 `642e443`，实现提交 `b2c4d137d3fd8186634322354c552af9f539e327`。规则 2026-12-05.1，第 2 代，工单 `task_c920a2dade2b`，派发 `ctx_3c496a8d7e4b`，会话 `d7e319a5-dcc7-4f19-a6e3-d799affe2028`。断线后核对前代已停，最终回归于 14:38:40 结束。没有发布、推送、宿主安装或真机操作。
+- 安装退出 12 来自账户身份或六个默认音频角色无法安全还原。已存在设备时提前返回，临时缺失时有限重采样，仍不满足时交互提示可用及重试方法，静默保留 12。MTT 管道每次 2.5 秒，最多三次，重新枚举并区分管道和目标错误。REDMI K Pad 扫描和邀请空响应沿用基线修复，增加异常、正常及脱敏复制回归。两端版本、错误码、预览和本地诊断已接线，无新增上传。
+- 普通卸载保留，彻底卸载需二次确认或从新版包运行 `--purge` 后确认。管理员注册表记录新装设备身份和包散列。旧记录仅支持可核实资源，未确认的驱动、共用宿主和备份按保留项报告。13 表示保留，3010 重启后重跑，1223 取消。详细步骤和旧原型权限要求见 `installer/README.md`。
+- 旧安装器构建参数显式指定 AnyCPU，0.4.1 的 PE 014C/010B 被 0.3.0 拒绝，负例退出 1 见 `out/old-rejected.log`。新外壳指定 x64 8664/020B，未放宽新校验。正式 `--release-update` 仅接纳固定旧原型路径、匹配的服务和迁移记录、可信管理员目录及宿主载荷，异常拒绝。隔离替身使用旧 0.3.0 面板和原宿主文件，不带 LegacyFixture，缺记录和目录链接退出 1，升级退出 11，配置逐字节不变。
+
+### 构建与证据
+
+以下路径相对独立树。下列命令均退出 0，PowerShell 脚本使用 Windows PowerShell 5.1 的 `powershell -NoProfile -ExecutionPolicy Bypass -File`。构建和日志仅保存在本地忽略目录。
+
+- 设 `$a='../release-v041/stage1/artifacts'`。运行 `installer/Build-Setup.ps1 -Destination out/review/TabletDisplay-Setup.exe -LiveHostRuntime "$a/v041-local-inputs/formal/app/live-audio-host" -VerifiedSetup "$a/release-v0.4.1/TabletDisplay-Setup.exe" -VerifiedSetupSha256 1073335EAD9DCF17B435851619F9D055CBB2D767FE6775EC74C897ECC54E8E1F`。Windows 0.4.2，载荷 build-info 为 b2c4d137d3fd，SHA-256 为 `1790905C9D072E7C934932D0FE381090AA631CDB580A6375ABD8F44D1AD015D5`。
+- 在 tablet-client 下运行 `gradlew.bat --offline --no-daemon :app:assembleNonRootRelease`，见 `out/android-final.log`。首次缺 Gradle 依赖及 enet 子模块，联网补缓存并从本机只读副本取锁定的 d3a323f 后通过。安卓 12.12（325），`out/review/TabletDisplay-Android-12.12-unsigned.apk`，SHA-256 为 `52F65866CEBFD04C944A10C9E0753AC0813967701B3B785A6806363A79E843D2`。aapt 版本见 `out/review/android-version.log`。
+- 设 `$s='out/review/TabletDisplay-Setup.exe'`，运行 `stage2b/Check-OldUpdater.ps1 -Setup $s -Sha256 (Get-FileHash $s).Hash` 和 `stage2b/Check-Feedback.ps1 -Setup $s -OldPanel "$a/v041-local-inputs/previous/app/CameraPreview.exe"`。见 `out/review/results.log`、`old-updater.log`、`feedback03.log`。两版原校验器的散列、版本、程序头和签名策略通过，39 条针对性断言通过，含取消、重复、保留第三方、共享驱动、伪造散列、联接、占用、失败重试及模拟重启。
+- 提交前同功能候选包 `out/TabletDisplay-Setup.exe` 使用 `-Setup` 传入 P1、阶段 2A 和 2B。阶段 2A 另传 `-Payload` 为 feedback.log 首行目录的 payload，`-Addon "$a/release-v0.4.1"`。阶段 2B 另传 `-OldPanel "$a/v041-local-inputs/formal/app/CameraPreview.exe"`。执行 `node stage2b/check-ui.js`、`stage2b/Check-PanelHttp.ps1`、`stage1/SyntaxAndShortcut.ps1`、`stage1/Check-P0.ps1`、`stage1/Check.ps1`、`stage1/Check-P1.ps1`、`stage2a/Check.ps1`、`stage2a/Check-MicAddon.ps1`、`stage2b/Check.ps1`、`stage2b/Check-DiagnosticUpload.ps1`。结果见 `out/final.log`、`out/extra.log` 及对应单项日志。早期试验失败日志不代表最终结果。工作区 `git diff --check` 及保留原始 CRLF 的 `git -c core.whitespace=cr-at-eol diff --check 642e443 HEAD` 均通过。
+
+### 待验收
+
+下一步由主会话独立复核后安排隔离真机。两端未签名，安卓不能直接覆盖正式包。没有验证实际 UAC、管理员 ACL、驱动安装与共用判定、重启、声音默认设备、摄像头 COM、REDMI K Pad 实机、真实旧原型权限及桌面布局。隔离模式跳过实际 ACL，真实旧原型若目录可写或日志不匹配会拒绝升级。其他账户数据、仍受服务引用的旧原型、归属不明项目及临时自复制卸载器可能保留，按安装说明核对。
