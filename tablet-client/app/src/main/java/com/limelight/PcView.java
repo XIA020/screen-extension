@@ -124,6 +124,8 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
     private void initializeViews() {
         setContentView(R.layout.activity_pc_view);
+        android.widget.TextView version = findViewById(R.id.buildVersion);
+        version.setText("v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")");
 
         UiHelper.notifyNewRootView(this);
 
@@ -531,7 +533,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                             && target.equals(addition.activeAddress)) resolved = addition;
                 }
             } catch (IOException | XmlPullParserException error) {
-                LimeLog.warning("Display invitation: host verification failed: " + error.getClass().getSimpleName());
+                LimeLog.warning("TD_ANDROID_INVITE v" + BuildConfig.VERSION_NAME + " Display invitation: host verification failed: " + error.getClass().getSimpleName());
             } catch (InterruptedException error) {
                 Thread.currentThread().interrupt();
             }
@@ -540,7 +542,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 openingDesktop = false;
                 if (!inForeground || managerBinder != binder) return;
                 if (computer == null) {
-                    Toast.makeText(this, R.string.tablet_display_connect_failed, Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, getString(R.string.tablet_display_connect_failed) + " [TD_ANDROID_INVITE v" + BuildConfig.VERSION_NAME + "]", Toast.LENGTH_LONG).show();
                 } else if (computer.pairState == PairState.PAIRED || computer.serverCert != null) {
                     connectDesktop(computer, false, invitationKey, true);
                 } else {
@@ -606,7 +608,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                     }
                 });
             } catch (IOException | XmlPullParserException error) {
-                LimeLog.warning("Display reconnect: " + stage + " failed: " + error.getClass().getSimpleName() +
+                LimeLog.warning("TD_ANDROID_RECONNECT v" + BuildConfig.VERSION_NAME + " Display reconnect: " + stage + " failed: " + error.getClass().getSimpleName() +
                         (error instanceof HostHttpResponseException ?
                                 " status=" + ((HostHttpResponseException) error).getErrorCode() : ""));
                 runOnUiThread(() -> {
@@ -627,8 +629,8 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                                     .show();
                         }
                     } else {
-                        Toast.makeText(this, newlyPaired ? R.string.tablet_display_paired_connect_failed
-                                : R.string.tablet_display_connect_failed, Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, getString(newlyPaired ? R.string.tablet_display_paired_connect_failed
+                                : R.string.tablet_display_connect_failed) + " [TD_ANDROID_RECONNECT v" + BuildConfig.VERSION_NAME + "]", Toast.LENGTH_LONG).show();
                     }
                 });
             }

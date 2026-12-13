@@ -6,6 +6,8 @@ param(
     [switch]$ShowPreflightWindow,
     [switch]$PrepareSecondDisplay,
     [switch]$Uninstall,
+    [switch]$Purge,
+    [switch]$ConfirmPurge,
     [switch]$ReleaseUpdate,
     [switch]$MigrateIndependentSunshine,
     [switch]$RollbackIndependentSunshine,
@@ -20,12 +22,17 @@ param(
     [string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
+if ($Purge -and !$ConfirmPurge) { exit 1223 }
+if (($ConfirmPurge -and !$Purge) -or ($Purge -and (!$Uninstall -or
+    @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Uninstall','Purge','ConfirmPurge','IsolatedRoot' }).Count))) { exit 2 }
+. (Join-Path $PSScriptRoot 'Purge.ps1')
 $textModule = Join-Path $PSScriptRoot 'TextFiles.ps1'
 if (!(Test-Path -LiteralPath $textModule -PathType Leaf)) { $textModule = Join-Path (Split-Path $PSScriptRoot) 'TextFiles.ps1' }
 . $textModule
 . (Join-Path $PSScriptRoot 'HostPorts.ps1')
 . (Join-Path $PSScriptRoot 'Preflight.ps1')
 . (Join-Path $PSScriptRoot 'ProductHost.ps1')
+. (Join-Path $PSScriptRoot 'MttTargets.ps1')
 if ($LegacyFixture -and !$IsolatedRoot) { throw '旧行为替身只允许在隔离根目录使用。' }
 Add-Type -AssemblyName System.Security
 
@@ -693,9 +700,16 @@ function Invoke-AppUninstall {
 
     Remove-OwnedCable $app
 
+    Remove-PurgeIntegrations $fullApp
+    # 7. 清理注册表卸载入口
+    Remove-AppUninstallRegistration
+    Remove-OrdinaryFiles
+}
+
+function Remove-PurgeIntegrations([string]$FullApp) {
     # 3. 注销虚拟摄像头 COM 并移除可选麦克风插件（保留第三方驱动与声音跟随）
-    Remove-CameraAddon $app ${function:Unregister-CameraCom}
-    if (Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) { Remove-MicAddon $app }
+    if (!$Purge -or (Test-PurgeAddon 'virtual-camera')) { Remove-CameraAddon $app ${function:Unregister-CameraCom} }
+    if ((Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) -and (!$Purge -or (Test-PurgeAddon 'virtual-mic'))) { Remove-MicAddon $app }
 
     # 4. 清理本项目创建的防火墙规则
     $ownedLegacyPrograms = @((Join-Path $app 'CameraPreview.exe'), (Join-Path $sunshine 'sunshine.exe'),
@@ -714,26 +728,44 @@ function Invoke-AppUninstall {
     }
 
     foreach ($rule in (Get-CaptureRules $app)) { Remove-OwnedCaptureRule $rule }
+    if ($Purge) {
+        foreach ($rule in (Get-LivePrimaryHostRules $app 48989)) { Remove-OwnedCaptureRule $rule }
+        $remaining = if ($isolatedBase) { (Read-StandinState).firewallRules } else {
+            Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -Like 'TabletDisplay-*'
+        }
+        foreach ($rule in $remaining) {
+            if ($rule.Name -like 'TabletDisplay-*') { $script:cleanupRemainders.Add("防火墙规则 $($rule.Name)，请核对绑定程序") }
+        }
+    }
 
     # 5. 清理本项目创建的计划任务
     $tool = Join-Path $app 'VirtualAdapterTask.exe'
     foreach ($name in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
-        if ($isolatedBase) { Remove-ScheduledTasksByName @($name) }
+        if ($isolatedBase) {
+            $matches = @((Read-StandinState).scheduledTasks | Where-Object TaskName -eq $name)
+            if (!$Purge -or ($matches.Count -eq 1 -and $matches[0].Execute -eq $tool)) { Remove-ScheduledTasksByName @($name) }
+            elseif ($matches.Count) { $script:cleanupRemainders.Add("未知计划任务 $name") }
+        }
         else {
             $tasks = @(Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue)
             if ($tasks.Count -eq 1 -and @($tasks[0].Actions).Count -eq 1 -and
                 ([string]$tasks[0].Actions[0].Execute).Trim('"') -eq $tool) {
                 $tasks[0] | Unregister-ScheduledTask -Confirm:$false
-            }
+            } elseif ($Purge -and $tasks.Count) { $script:cleanupRemainders.Add("同名计划任务 $name") }
         }
     }
 
     # 6. 清理桌面快捷方式（严格核验归属）
-    Remove-OwnedDesktopShortcut $desktop $fullApp
+    if ($Purge) {
+        $link = Join-Path $desktop '屏幕扩展控制台.lnk'
+        if ([TabletDisplayCleanupPath]::Check($link,$false,$false)) {
+            if ((Get-DesktopShortcutTarget $link) -eq (Join-Path $app 'CameraPreview.exe')) { Remove-PurgePath $link }
+            else { $script:cleanupRemainders.Add('同名快捷方式') }
+        }
+    } else { Remove-OwnedDesktopShortcut $desktop $fullApp }
 
-    # 7. 清理注册表卸载入口
-    Remove-AppUninstallRegistration
-
+}
+function Remove-OrdinaryFiles {
     # 8. 清理本应用自有文件，保留配对、用户配置与不明归属文件
     if (Test-Path -LiteralPath $app -PathType Container) {
         Remove-CapturePayload $app (Join-Path $PSScriptRoot 'app')
@@ -1917,6 +1949,11 @@ function Initialize-ProductDisplay {
         $null = New-Item -ItemType Directory -Path (Split-Path $driverConfig) -Force
         if (Test-Path -LiteralPath (Join-Path $driver 'vdd_settings.xml')) {
             Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
+            $rec = Read-CleanupRecord
+            if ($rec) {
+                $rec.settingsHash = (Get-FileHash -LiteralPath $driverConfig).Hash
+                Write-CleanupRecord $rec
+            }
         }
     }
     if (!$isolatedBase) {
@@ -1924,27 +1961,28 @@ function Initialize-ProductDisplay {
             $ids = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
             $ids.Data -contains 'Root\MttVDD'
         } | Select-Object -First 1
-        if (!$device -and [VirtualDisplayDevice]::Install((Join-Path $driver 'MttVDD.inf'))) {
-            throw 'Restart required（驱动要求重启。重启后再次运行安装包即可继续）。'
+        if (!$device) {
+            $before = @(Get-MttPackages)
+            $inf = Join-Path $driver 'MttVDD.inf'
+            $instance = ''
+            $restart = [VirtualDisplayDevice]::Install($inf, [ref]$instance)
+            $created = Get-PnpDevice -InstanceId $instance -ErrorAction SilentlyContinue
+            Save-DriverOwnership display $created @(Get-MttPackages | Where-Object { $_ -notin $before }) (Get-FileHash -LiteralPath $inf).Hash
+            if ($restart) { Write-Host 'TD_MTT_RESTART'; exit 3010 }
         }
 
         Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
-        if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
+        Initialize-MttTargets {
+            [TabletDisplay.DisplayPaths]::AvailableMttCount()
+        } {
+            # Windows can enumerate the device before its UMDF pipe starts.
             $pipe = [IO.Pipes.NamedPipeClientStream]::new('.','MTTVirtualDisplayPipe',[IO.Pipes.PipeDirection]::Out)
             try {
-                $pipe.Connect(8000)
+                $pipe.Connect(2500)
                 $command = [Text.Encoding]::Unicode.GetBytes('SETDISPLAYCOUNT 2' + [char]0)
                 $pipe.Write($command,0,$command.Length)
-                $pipe.Flush()
             } finally { $pipe.Dispose() }
-            for ($attempt=0; $attempt -lt 20 -and [TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2; $attempt++) {
-                Start-Sleep -Milliseconds 350
-            }
-            if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -lt 2) {
-                throw 'Second virtual target missing（虚拟显示驱动未提供第二块屏）'
-            }
         }
-
         $display = $null
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
@@ -2008,6 +2046,15 @@ if ($RollbackManagedHost) {
     exit 0
 }
 
+if ($Purge) {
+    try {
+        $result = Invoke-AppPurge
+        exit ([int]$result)
+    } catch {
+        if ($_.Exception.Message -match 'TD_CLEANUP_RESTART') { exit 3010 }
+        throw
+    }
+}
 if ($Uninstall) {
     $uninstallService = Get-SunshineServiceInfo
     $uninstallExe = if ($uninstallService) { Get-ServiceExecutablePath $uninstallService.PathName } else { '' }
@@ -2046,6 +2093,16 @@ if (!$LegacyFixture) {
     $ownedLegacy = Test-OwnedLegacyService $legacy $profile
     $product = Get-ProductService
     $knownProduct = $product -and (Get-ServiceExecutablePath $product.PathName) -eq $productServiceExe
+    if ($ReleaseUpdate -and !$product -and !$ownedLegacy -and $legacy) {
+        $prototype = if ($isolatedBase) { $localPrototypeDir } else { 'D:\Projects\TabletDisplayLauncher' }
+        $expectedService = Join-Path $prototype 'live-audio-host\tools\sunshinesvc.exe'
+        if ($legacy.PathName -in $expectedService,('"'+$expectedService+'"')) {
+            Assert-PrototypeUpgrade $prototype
+            Assert-ReleaseUpdateIdle $prototype
+            Update-ExistingPanel $prototype (Join-Path $PSScriptRoot 'app')
+            exit 11
+        }
+    }
     $ownedPrograms = @()
     if ($knownProduct -or $ownedLegacy) {
         $ownedPrograms = @((Join-Path $productRoot 'sunshine.exe'),(Join-Path $app 'CameraPreview.exe'))
@@ -2070,7 +2127,7 @@ if (!$LegacyFixture) {
         Add-Type -AssemblyName System.Windows.Forms
         $buttons = if ($PreflightOnly -or $report.Problems.Count) { 'OK' } else { 'OKCancel' }
         $icon = if ($report.Problems.Count) { 'Warning' } else { 'Information' }
-        $answer = [Windows.Forms.MessageBox]::Show((Format-InstallPreflight $report), '屏幕扩展安装前体检', $buttons, $icon)
+        $answer = [Windows.Forms.MessageBox]::Show((Format-InstallPreflight $report), ("屏幕扩展安装前体检 v" + [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $PSScriptRoot 'app\CameraPreview.exe')).ProductVersion), $buttons, $icon)
         if ($answer -eq 'Cancel') { exit 1223 }
         if ($report.Problems.Count) { if ($PreflightOnly) { exit 1 } else { exit 3 } }
     }
@@ -2085,6 +2142,10 @@ if (!$LegacyFixture) {
     $tasksCreated = $false
     $shortcutCreated = $false
     $uninstallRegistered = $false
+    # Do not enroll an unrelated pre-existing directory into the ownership record.
+    if ($freshInstall -or $knownProduct -or $ownedLegacy -or !(Test-Path -LiteralPath $app)) {
+        Start-CleanupRecord $freshInstall $freshLogsCreated
+    }
     $resumeProduct = $knownProduct -and $product.State -eq 'Running'
     try {
         if ($knownProduct -or $ownedLegacy) {

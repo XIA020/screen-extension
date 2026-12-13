@@ -608,7 +608,7 @@ internal sealed class ControlPanel : IDisposable
                     if (request.QueryString["timing"] == "1")
                         response.Headers["Server-Timing"] = "httpReady;dur=" +
                             httpReadyMilliseconds.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
-                    Reply(response, File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(typeof(ControlPanel).Assembly.Location), "ControlPanel.html")), "text/html; charset=utf-8");
+                    Reply(response, Encoding.UTF8.GetBytes(File.ReadAllText(Path.Combine(Path.GetDirectoryName(typeof(ControlPanel).Assembly.Location), "ControlPanel.html")).Replace("__BUILD_VERSION__", AppVersion.Number).Replace("__OS_BUILD__", WindowsEnvironment.Build().ToString())), "text/html; charset=utf-8");
                     return;
                 case "/panel-page":
                     WatchPanelPage(request.QueryString["page"], response);

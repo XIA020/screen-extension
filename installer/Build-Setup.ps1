@@ -32,7 +32,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $app
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CameraAddon.ps1'),(Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualCameraAddon.ps1'),(Join-Path $PSScriptRoot 'MicAddon.ps1'),(Join-Path $PSScriptRoot 'Install-VirtualMicAddon.ps1') -Destination $app
-    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','Preflight.ps1','HostPorts.ps1','ProductHost.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+    $installationFiles = 'Install.ps1','VirtualDisplayDevice.cs','AudioDefaultEndpoints.cs','VBCableOneClick.ps1','MttTargets.ps1','Purge.ps1','CleanupPath.cs','Preflight.ps1','HostPorts.ps1','ProductHost.ps1' | ForEach-Object { Join-Path $PSScriptRoot $_ }
     Copy-Item -LiteralPath $installationFiles -Destination $payload
     Copy-Item -LiteralPath (Join-Path $root 'WindowsEnvironment.cs'),(Join-Path $root 'TextFiles.ps1') -Destination $payload
     $commit = 'unknown'
@@ -67,7 +67,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
     $built = Join-Path $workspace 'TabletDisplay-Setup.exe'
     $manifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'setup.manifest')
-    $setupArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:anycpu',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
+    $setupArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
         '/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
     & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs') (Join-Path $root 'PowerShellProcess.cs')
     if ($LASTEXITCODE) { throw 'Installer build failed（安装包编译失败）。' }

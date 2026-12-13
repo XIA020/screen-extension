@@ -126,12 +126,20 @@ p{color:#bbbdc2;margin-bottom:12px}
 <body>
 <h1>屏幕扩展控制台</h1>
 <div id="release-tools">
-  <span id="release-version"></span>
+  <span id="release-version">当前版本 __BUILD_VERSION__</span>
   <span id="platform-support" role="status"></span>
   <small id="stream-address" hidden></small>
   <button id="release-check" type="button">检查正式版</button>
   <button id="release-check-beta" type="button">手动检查内测版</button>
   <button id="diagnostics-download" type="button">导出脱敏诊断</button>
+  <button id="feedback-preview" type="button">预览脱敏反馈</button>
+  <dialog id="feedback-dialog">
+    <h2>本地反馈摘要</h2>
+    <pre id="feedback-summary"></pre>
+    <button id="feedback-copy" type="button">一键复制反馈</button>
+    <button id="feedback-close" type="button">关闭</button>
+    <span id="feedback-result" role="status"></span>
+  </dialog>
   <button id="diagnostics-upload" type="button">上传诊断反馈</button>
   <span id="diagnostics-status" role="status"></span>
   <details id="release-details">
@@ -316,12 +324,23 @@ const readableDeviceName = name => /^BAH3-W59$/i.test(name) ? 'MatePad' : name;
 const key = new URLSearchParams(location.search).get('key');
 const audioDiagnostics = new URLSearchParams(location.search).get('timing') === '1';
 const responsePaths = new WeakMap();
+const buildVersion = '__BUILD_VERSION__';
+let recentFailure = null;
+function localSummary() {
+    return {version:buildVersion, system:'Windows Build __OS_BUILD__', error:recentFailure};
+}
 const expiredSession = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
 const unavailablePanel = '无法连接控制台，请检查「屏幕扩展」控制台是否仍在运行。';
 const incompleteConnection = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
 
 function panelFailure(path, status, length, stage, message, details) {
-    console.warn('控制台请求失败', {path, status, length, stage});
+    const code = 'TD_PANEL_' + stage.toUpperCase().replaceAll('-', '_');
+    const reason = {network:'网络不可用',read:'读取中断',empty:'空响应','content-type':'响应类型错误',
+        parse:'JSON 无效',shape:'响应结构异常',http:'请求被拒绝'}[stage] || '请求失败';
+    recentFailure = {code, stage, reason, status, operation:
+        path === '/devices/connect' ? '邀请' : path === '/devices/scan' ? '扫描' : '控制台'};
+    console.warn('控制台请求失败', {path, status, length, stage, ...localSummary()});
+    message += ' [v' + buildVersion + ' ' + code + ']';
     return Object.assign(new Error(message), {name:'PanelRequestError', status, code:details?.code, details});
 }
 
@@ -374,6 +393,18 @@ async function readPanelJson(response, fallback, {emptyStatus, validate} = {}) {
 }
 
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
+byId('feedback-preview').addEventListener('click', () => {
+    byId('feedback-summary').textContent = JSON.stringify(localSummary(), null, 2);
+    byId('feedback-result').textContent = '';
+    byId('feedback-dialog').showModal();
+});
+byId('feedback-close').addEventListener('click', () => byId('feedback-dialog').close());
+byId('feedback-copy').addEventListener('click', async () => {
+    try {
+        await navigator.clipboard.writeText(byId('feedback-summary').textContent);
+        byId('feedback-result').textContent = '已复制，未上传。';
+    } catch { byId('feedback-result').textContent = '无法访问剪贴板，请选中摘要手动复制。'; }
+});
 byId('diagnostics-download').addEventListener('click', async event => {
     const button = event.currentTarget;
     const status = byId('diagnostics-status');
@@ -382,7 +413,9 @@ byId('diagnostics-download').addEventListener('click', async event => {
     try {
         const response = await fetchPanel(endpoint('diagnostics'));
         if (!response.ok) await readPanelJson(response, '暂时无法下载诊断。');
-        const url = URL.createObjectURL(await response.blob());
+        const report = await readPanelJson(response, '诊断数据不完整。');
+        report.panelFailure = recentFailure;
+        const url = URL.createObjectURL(new Blob([JSON.stringify(report)], {type:'application/json'}));
         const link = document.createElement('a');
         link.href = url;
         link.download = 'TabletDisplay-diagnostics.json';

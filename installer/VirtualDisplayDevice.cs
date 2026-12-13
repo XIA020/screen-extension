@@ -45,7 +45,11 @@ public static class VirtualDisplayDevice
         if (!success) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    public static bool Install(string inf)
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiGetDeviceInstanceId(IntPtr set, ref DeviceInfo info,
+        StringBuilder id, int size, out int required);
+
+    public static bool Install(string inf, out string instanceId)
     {
         Guid deviceClass = DisplayClass;
         IntPtr set = SetupDiCreateDeviceInfoList(ref deviceClass, IntPtr.Zero);
@@ -59,6 +63,10 @@ public static class VirtualDisplayDevice
             Check(SetupDiCallClassInstaller(RegisterDevice, set, ref device));
             try
             {
+                var id = new StringBuilder(256);
+                int required;
+                Check(SetupDiGetDeviceInstanceId(set, ref device, id, id.Capacity, out required));
+                instanceId = id.ToString();
                 bool needsRestart;
                 // Allow Windows to display its publisher confirmation on a clean PC.
                 Check(UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, HardwareId, inf, 0, out needsRestart));

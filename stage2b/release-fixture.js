@@ -36,7 +36,7 @@ const server = http.createServer((request, response) => {
     if (route === 'beta.json') {
         response.setHeader('Content-Type', 'application/json');
         return response.end(JSON.stringify({
-            schemaVersion: 1, version: scenario === 'beta-current' ? 'v0.4.1-beta.1' : 'v0.4.2-beta.1',
+            schemaVersion: 1, version: scenario === 'beta-current' ? 'v0.4.2-beta.1' : 'v0.4.3-beta.1',
             publishedAt: '2026-12-04T00:00:00Z', notes: 'Beta test'
         }));
     }
@@ -59,9 +59,9 @@ const server = http.createServer((request, response) => {
         });
         let catalog = [
             row('v8.0.0', {draft: true}),
-            row('v0.4.1-beta.1', {prerelease: true}),
+            row('v0.4.2-beta.1', {prerelease: true}),
             row('v9.0.0-beta.2'),
-            row('v0.4.2'),
+            row('v0.4.3'),
             row('0.4.0')
         ];
         if (scenario === '503' || scenario === '404') {
@@ -71,7 +71,7 @@ const server = http.createServer((request, response) => {
         if (scenario === 'current') catalog = [row('v0.4.0'), row('0.2.9')];
         if (scenario === 'only-test') catalog = catalog.slice(0, 3);
         if (scenario === 'empty') catalog = [];
-        if (scenario === 'wrong-version') catalog = [row('v0.4.3')];
+        if (scenario === 'wrong-version') catalog = [row('v0.4.4')];
         if (scenario === 'timeout') return;
         const send = () => response.end(JSON.stringify(catalog));
         return scenario === 'slow' ? setTimeout(send, 1400) : send();

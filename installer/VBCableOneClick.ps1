@@ -1,12 +1,12 @@
 ﻿# This helper runs inside Install.ps1 and uses its existing stand-in state.
-function Get-CableDevices {
+function Get-CableDevices([switch]$All) {
     if ($isolatedBase) {
         $state = Read-StandinState
         if ($state.vbcableDevices) { $state.vbcableDevices | Where-Object { 'VBAudioVACWDM' -in $_.HardwareIds } }
         return
     }
     try {
-        $media = @(Get-PnpDevice -Class Media -PresentOnly -ErrorAction Stop)
+        $media = @(Get-PnpDevice -Class Media -PresentOnly:(!$All) -ErrorAction Stop)
     } catch {
         if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return }
         throw
@@ -72,7 +72,7 @@ function Write-CableRecord([string]$Path, $Record) {
 }
 
 function Get-CablePackages {
-    if ($isolatedBase) { (Read-StandinState).vbcablePackages; return }
+    if ($isolatedBase) { (Read-StandinState).vbcablePackages | Where-Object { $_ }; return }
     Get-WindowsDriver -Online -ErrorAction Stop | Where-Object {
         [IO.Path]::GetFileName($_.OriginalFileName) -ieq 'vbMmeCable64_win10.inf' -and
         $_.Driver -match '^oem\d+\.inf$'
@@ -220,6 +220,8 @@ function Install-Cable([string]$Target) {
     Assert-RegularPath $receipt
     Assert-RegularPath $journal
     $hasJournal = Test-Path -LiteralPath $journal -PathType Leaf
+    # No endpoint changes are needed for a device that is already present.
+    if (!$hasJournal -and @(Get-CableDevices).Count) { return 0 }
     if ($isolatedBase) {
         $state = Read-StandinState
         if (!$state -or !$state.PSObject.Properties['defaultAudioEndpoints']) { return 0 }
@@ -229,6 +231,7 @@ function Install-Cable([string]$Target) {
         if (!$audioUser) {
             Write-Warning '请使用同一桌面账户提权，才能保护该账户的默认音频设备。'
             if ($hasJournal) { return 21 }
+            Write-Host 'TD_AUDIO_SKIP_ACCOUNT'
             return 12
         }
     }
@@ -246,9 +249,15 @@ function Install-Cable([string]$Target) {
         }
     } else {
         if (@(Get-CableDevices).Count -gt 0 -or (Test-Path -LiteralPath $receipt)) { return 0 }
-        $defaults = if ($isolatedBase) { $state.defaultAudioEndpoints } else { [AudioDefaultEndpoints]::Read() }
+        # Devices can briefly disappear while Windows starts audio services.
+        for ($sampleIndex = 0; $sampleIndex -lt 3; $sampleIndex++) {
+            $defaults = if ($isolatedBase) { $state.defaultAudioEndpoints } else { [AudioDefaultEndpoints]::Read() }
+            if ($isolatedBase -or (@($defaults).Count -eq 6 -and !@($defaults | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count)) { break }
+            Start-Sleep -Milliseconds 400
+        }
         if (@($defaults).Count -ne 6 -or @($defaults | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count) {
             Write-Warning '存在无默认端点的音频角色，已跳过 VB-CABLE 自动安装以保留系统设置。'
+            Write-Host 'TD_AUDIO_SKIP_DEFAULTS'
             return 12
         }
         $archive = Join-Path $PSScriptRoot 'VBCABLE_Driver_Pack45.zip'
@@ -272,6 +281,7 @@ function Install-Cable([string]$Target) {
             if (@(Get-CableDevices).Count) { return 0 }
             $transaction = [pscustomobject]@{ user = $audioUser; target = $Target; boot = $boot
                 started = [DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o'); phase = 'Installing'
+                infHash = $(if (!$isolatedBase) { (Get-FileHash -LiteralPath (Join-Path $temp 'vbMmeCable64_win10.inf')).Hash })
                 defaults = @($defaults); packages = @(Get-CablePackages)
                 baselineEndpointIds = @(if (!$isolatedBase) { [AudioDefaultEndpoints]::ActiveEndpoints() | ForEach-Object Id }) }
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $journal) -Force
@@ -317,6 +327,9 @@ function Install-Cable([string]$Target) {
                     $stable++
                     if ($stable -ge 5) {
                         Write-CableRecord $receipt @{ deviceId = $devices[0].InstanceId; firstInstall = $firstInstall }
+                        if ($transaction.infHash -and $firstInstall -and [DateTimeOffset]::Parse($firstInstall) -ge [DateTimeOffset]::Parse($transaction.started)) {
+                            Save-DriverOwnership cable $devices[0] @(Get-CablePackages | Where-Object { $_ -notin $transaction.packages }) $transaction.infHash
+                        }
                         Remove-Item -LiteralPath $journal -Force
                         Add-StandinHistory 'VBCable-SixDefaultsVerified'
                         return 0

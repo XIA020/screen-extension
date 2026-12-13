@@ -603,7 +603,7 @@ internal static class MicAddonChecks
             arch = "x64",
             version = "0.1.0",
             minPanelVersion = "0.4.1",
-            maxPanelVersion = "0.4.1",
+            maxPanelVersion = AppVersion.Number,
             abiVersion = 1,
             wireVersion = 1,
             files = new[] { new { path = "TabletDisplay.MicAddon.dll", sha256 = dllSha } }

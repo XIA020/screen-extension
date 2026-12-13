@@ -59,7 +59,7 @@ internal static class ReleaseUpdateChecks
         }
     }
 
-    private static Dictionary<string, object> Api(string action = null, string version = "0.4.2")
+    private static Dictionary<string, object> Api(string action = null, string version = "0.4.3")
     {
         return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
             action == null ? "GET" : "POST");
@@ -122,7 +122,7 @@ internal static class ReleaseUpdateChecks
             Pass((string)pending["state"] == "checking" && watch.ElapsedMilliseconds < 1000,
                 "startup dispatch and status responsive during intentionally slow catalog");
             var offer = Wait("available");
-            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.2" &&
+            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.3" &&
                 (string)offer["windowsAsset"] == "TabletDisplay-Setup-win-x64.exe" &&
                 (string)offer["androidVersion"] == "12.11" && ((string)offer["androidHint"]).Contains("同签名") &&
                 ((string)offer["publishedAt"]).StartsWith("2026-11-28") &&
@@ -164,9 +164,9 @@ internal static class ReleaseUpdateChecks
     {
         Version parsed;
         int revision;
-        Pass(ReleaseUpdateManager.TryBetaVersion("v0.4.1-beta.1", out parsed, out revision) &&
-             parsed == new Version(0, 4, 1) && revision == 1 &&
-             !ReleaseUpdateManager.TryStableVersion("v0.4.1-beta.1", out parsed),
+        Pass(ReleaseUpdateManager.TryBetaVersion("v0.4.2-beta.1", out parsed, out revision) &&
+             parsed == new Version(0, 4, 2) && revision == 1 &&
+             !ReleaseUpdateManager.TryStableVersion("v0.4.2-beta.1", out parsed),
              "beta.1 parses only through the explicit beta parser");
         using (var updater = Manager("beta-current"))
         {
@@ -181,10 +181,10 @@ internal static class ReleaseUpdateChecks
         {
             Api("check-beta");
             var beta = Wait("available");
-            Pass((string)beta["newVersion"] == "0.4.2-beta.1" && (string)beta["currentChannel"] == "stable" &&
+            Pass((string)beta["newVersion"] == "0.4.3-beta.1" && (string)beta["currentChannel"] == "stable" &&
                 (string)beta["windowsAsset"] == "TabletDisplay-Setup.exe", "manual beta route offers a newer beta");
             Api("check");
-            Pass((string)Wait("available")["newVersion"] == "0.4.2", "manual stable check returns to the stable catalog");
+            Pass((string)Wait("available")["newVersion"] == "0.4.3", "manual stable check returns to the stable catalog");
         }
     }
 
@@ -287,7 +287,7 @@ internal static class ReleaseUpdateChecks
             var payload = (Dictionary<string, object>)envelope["payload"];
             Pass((bool)body["IsValid"] && (int)body["Utf8ByteCount"] == length && length < 32768 &&
                 (int)envelope["schemaVersion"] == 1 && (string)envelope["app"] == "screen-extension" &&
-                (string)envelope["version"] == "0.4.1" && (string)envelope["channel"] == "stable" &&
+                (string)envelope["version"] == "0.4.2" && (string)envelope["channel"] == "stable" &&
                 (string)envelope["note"] == note && (string)envelope["contact"] == "测试 QQ" &&
                 payload.ContainsKey("virtualDriver") && payload.ContainsKey("windows") && payload.ContainsKey("audio") &&
                 !exact.Contains(Token), "complete stable diagnostic preview and UTF-8 size: " + note);

@@ -182,7 +182,7 @@ $rollbackApp = Join-Path $lab 'rollback-app'
 $null = New-Item -ItemType Directory -Path $rollbackApp
 $registrationMarker = Join-Path $rollbackApp 'fixture-registration'
 $panelProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion
-$compatibilityVersion = if ($panelProductVersion -match '^0\.4\.1(?:-beta\.[1-9][0-9]*)?$') { '0.4.0' } else { $panelProductVersion }
+$compatibilityVersion = if ($panelProductVersion -match '^0\.4\.[12](?:-beta\.[1-9][0-9]*)?$') { '0.4.0' } else { $panelProductVersion }
 try {
     Install-CameraAddon $rollbackApp $archive $sha {
         param($dll)

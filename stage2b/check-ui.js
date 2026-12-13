@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(process.argv[2], 'utf8');
+const source = fs.readFileSync(process.argv[2] || require('node:path').join(__dirname,'../ControlPanel.html'), 'utf8');
 const start = source.indexOf("const releaseDetails = byId('release-details');");
 const stop = source.indexOf('readAudioMode();', start);
 assert.ok(start > 0 && stop > start);
@@ -223,7 +223,7 @@ const offered = {
     assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
     console.log('PASS mic UI supports icon toggle, dropdown device memory, highlight state, and stop');
 
-    const device = {id:'00000000-0000-0000-0000-000000000001', name:'OPPO Pad 3 Pro'};
+    const device = {id:'00000000-0000-0000-0000-000000000001', name:'REDMI K Pad'};
     const warnings = [];
     const secret = 'fixture-secret';
     let reply;
@@ -242,6 +242,20 @@ const offered = {
         source.indexOf('function updateCards()')), devices);
     const fresh = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
     const incomplete = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
+    reply = new Response(null, {status:200});
+    await element('scan-devices').onclick();
+    assert.match(element('scan-status').textContent, /TD_PANEL_EMPTY/);
+    let copied = '';
+    devices.navigator = {clipboard:{writeText:async text => { copied = text; }}};
+    vm.runInContext(source.slice(source.indexOf("byId('feedback-preview').addEventListener"),
+        source.indexOf("byId('diagnostics-download').addEventListener")), devices);
+    element('feedback-preview').click();
+    assert.equal(copied, '');
+    await element('feedback-copy').click();
+    assert.equal(copied, element('feedback-summary').textContent);
+    assert.equal(JSON.parse(copied).error.operation, '扫描');
+    assert.doesNotMatch(copied, /fixture-secret|REDMI|devices\/scan/);
+    console.log('PASS scan empty response and local redacted copy after preview');
     const failureCases = [
         ...[403, 500, 400, 204, 200].map(status =>
             ['empty ' + status, new Response(null, {status}), status === 403 ? fresh : incomplete, 'empty']),
@@ -265,7 +279,7 @@ const offered = {
         assert.equal(label.textContent, device.name);
         reply = response;
         await connect.onclick();
-        assert.equal(element('scan-status').textContent, message, name);
+        assert.equal(element('scan-status').textContent, message + ' [v__BUILD_VERSION__ TD_PANEL_' + stage.toUpperCase().replaceAll('-', '_') + ']', name);
         assert.doesNotMatch(message, /Unexpected end of JSON input|Failed to execute/);
         assert.equal(element('discovered-list').children[0].children[0].textContent, device.name);
         const entry = warnings.at(-1)[1];
@@ -278,7 +292,7 @@ const offered = {
     assert.ok(!JSON.stringify(warnings).includes(secret));
     reply = json({slot:1});
     await element('discovered-list').children[0].children[1].onclick();
-    assert.match(element('scan-status').textContent, /正在连接「OPPO Pad 3 Pro」/);
+    assert.match(element('scan-status').textContent, /正在连接「REDMI K Pad」/);
     assert.equal(devices.linkRequests.get(1).id, device.id);
     console.log('PASS valid 200 connection reaches the pending state');
     reply = new Response(null, {status:204});
