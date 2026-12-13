@@ -1,19 +1,413 @@
 ﻿using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class Setup
 {
-    private const string Title = "屏幕扩展安装程序 " + AppVersion.Tag;
+    private const string InstallTitle = "屏幕扩展安装程序 " + AppVersion.Tag;
+    private const string UninstallTitle = "屏幕扩展卸载程序 " + AppVersion.Tag;
+    private const string MutexName = @"Global\TabletDisplay-Setup-SingleInstance";
+    private const string FallbackMutexName = @"Local\TabletDisplay-Setup-SingleInstance";
+    private const int ExitAlreadyRunning = 1618;
+    private const int SwRestore = 9;
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int cmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    private sealed class SetupProgressForm : Form
+    {
+        private readonly Label headingLabel;
+        private readonly Label statusLabel;
+        private readonly Label percentLabel;
+        private readonly Label hintLabel;
+        private readonly ProgressBar progressBar;
+        private bool allowClose;
+
+        public SetupProgressForm(string title, string heading, string initialStatus, Icon windowIcon)
+        {
+            Text = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = true;
+            ShowInTaskbar = true;
+            AutoScaleMode = AutoScaleMode.Font;
+            ClientSize = new Size(460, 168);
+            BackColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+            if (windowIcon != null) Icon = windowIcon;
+
+            headingLabel = new Label
+            {
+                Text = heading,
+                Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold, GraphicsUnit.Point),
+                ForeColor = Color.FromArgb(24, 28, 36),
+                Location = new Point(22, 18),
+                Size = new Size(416, 26),
+                AutoEllipsis = true
+            };
+
+            statusLabel = new Label
+            {
+                Text = initialStatus,
+                ForeColor = Color.FromArgb(56, 66, 82),
+                Location = new Point(22, 54),
+                Size = new Size(360, 22),
+                AutoEllipsis = true
+            };
+
+            percentLabel = new Label
+            {
+                Text = "0%",
+                ForeColor = Color.FromArgb(32, 92, 184),
+                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point),
+                Location = new Point(386, 54),
+                Size = new Size(52, 22),
+                TextAlign = ContentAlignment.MiddleRight
+            };
+
+            progressBar = new ProgressBar
+            {
+                Location = new Point(22, 84),
+                Size = new Size(416, 22),
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Style = ProgressBarStyle.Continuous
+            };
+
+            hintLabel = new Label
+            {
+                Text = "操作进行中，请勿关闭窗口。",
+                ForeColor = Color.FromArgb(110, 120, 136),
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point),
+                Location = new Point(22, 122),
+                Size = new Size(416, 22)
+            };
+
+            Controls.Add(headingLabel);
+            Controls.Add(statusLabel);
+            Controls.Add(percentLabel);
+            Controls.Add(progressBar);
+            Controls.Add(hintLabel);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!allowClose)
+            {
+                e.Cancel = true;
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public void UpdateProgress(int percent, string message)
+        {
+            if (percent < 0) percent = 0;
+            if (percent > 100) percent = 100;
+            Action apply = () =>
+            {
+                if (IsDisposed) return;
+                progressBar.Value = percent;
+                percentLabel.Text = percent + "%";
+                if (!string.IsNullOrEmpty(message)) statusLabel.Text = message;
+            };
+            if (InvokeRequired)
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try { BeginInvoke(apply); }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            else
+            {
+                apply();
+            }
+        }
+
+        public void SetWindowVisible(bool visible)
+        {
+            Action apply = () =>
+            {
+                if (IsDisposed) return;
+                if (visible)
+                {
+                    if (!Visible) Show();
+                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                    Activate();
+                }
+                else if (Visible)
+                {
+                    Hide();
+                }
+            };
+            if (InvokeRequired)
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try { BeginInvoke(apply); }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            else
+            {
+                apply();
+            }
+        }
+
+        public void FinishAndClose()
+        {
+            Action apply = () =>
+            {
+                if (IsDisposed) return;
+                allowClose = true;
+                Close();
+            };
+            if (InvokeRequired)
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try { BeginInvoke(apply); }
+                    catch (ObjectDisposedException) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            else
+            {
+                apply();
+            }
+        }
+    }
+
+    private sealed class ScriptExecutionResult
+    {
+        public int ExitCode;
+        public string StdOut;
+        public string StdErr;
+        public Exception Error;
+    }
+
+    internal static bool ParseProgressLine(string line, out int percent, out string message)
+    {
+        percent = 0;
+        message = null;
+        if (string.IsNullOrEmpty(line) || !line.StartsWith("TD_PROGRESS:", StringComparison.Ordinal))
+            return false;
+        string rest = line.Substring(12);
+        int sep = rest.IndexOf(':');
+        if (sep <= 0) return false;
+        int parsed;
+        if (!int.TryParse(rest.Substring(0, sep).Trim(), out parsed)) return false;
+        if (parsed < 0) parsed = 0;
+        if (parsed > 100) parsed = 100;
+        percent = parsed;
+        message = rest.Substring(sep + 1).Trim();
+        return true;
+    }
+
+    private static bool TryAcquireInstanceMutex(bool waitForHandoff, out Mutex mutex)
+    {
+        mutex = null;
+        Mutex created;
+        try { created = new Mutex(false, MutexName); }
+        catch (UnauthorizedAccessException) { created = new Mutex(false, FallbackMutexName); }
+
+        bool acquired = false;
+        try
+        {
+            acquired = created.WaitOne(waitForHandoff ? 5000 : 0, false);
+        }
+        catch (AbandonedMutexException)
+        {
+            acquired = true;
+        }
+
+        if (acquired)
+        {
+            mutex = created;
+            return true;
+        }
+
+        created.Dispose();
+        return false;
+    }
+
+    private static void ReleaseInstanceMutex(ref Mutex mutex)
+    {
+        if (mutex == null) return;
+        try { mutex.ReleaseMutex(); }
+        catch (ApplicationException) { }
+        catch (ObjectDisposedException) { }
+        mutex.Dispose();
+        mutex = null;
+    }
+
+    private static void ActivateExistingInstallerWindow()
+    {
+        uint selfPid = (uint)Process.GetCurrentProcess().Id;
+        EnumWindows((hWnd, lParam) =>
+        {
+            if (!IsWindowVisible(hWnd)) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == selfPid) return true;
+            var title = new StringBuilder(256);
+            if (GetWindowText(hWnd, title, title.Capacity) <= 0) return true;
+            string text = title.ToString();
+            if (text.StartsWith("屏幕扩展安装程序", StringComparison.Ordinal) ||
+                text.StartsWith("屏幕扩展卸载程序", StringComparison.Ordinal) ||
+                text.StartsWith("屏幕扩展安装前体检", StringComparison.Ordinal))
+            {
+                ShowWindow(hWnd, SwRestore);
+                SetForegroundWindow(hWnd);
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    private static ScriptExecutionResult ExecuteScript(
+        string temporary,
+        string scriptArgs,
+        Action<int, string> onProgress,
+        Action<bool> onVisibilityChange)
+    {
+        var result = new ScriptExecutionResult { ExitCode = 1, StdOut = "", StdErr = "" };
+        try
+        {
+            if (onProgress != null) onProgress(2, "正在解压安装包组件…");
+            Extract(temporary);
+            if (onProgress != null) onProgress(5, "正在启动安装脚本…");
+
+            var start = PowerShellProcess.StartInfo("try { " + scriptArgs +
+                "; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
+
+            var outBuffer = new StringBuilder();
+            var errBuffer = new StringBuilder();
+            object outLock = new object();
+            object errLock = new object();
+            using (var outDone = new ManualResetEventSlim(false))
+            using (var errDone = new ManualResetEventSlim(false))
+            using (var process = Process.Start(start))
+            {
+                process.OutputDataReceived += (sender, e) =>
+                {
+                    if (e.Data == null)
+                    {
+                        outDone.Set();
+                        return;
+                    }
+                    lock (outLock)
+                    {
+                        outBuffer.AppendLine(e.Data);
+                    }
+                    if (string.Equals(e.Data, "TD_PROGRESS_HIDE", StringComparison.Ordinal))
+                    {
+                        if (onVisibilityChange != null) onVisibilityChange(false);
+                        return;
+                    }
+                    int pct;
+                    string msg;
+                    if (ParseProgressLine(e.Data, out pct, out msg))
+                    {
+                        if (onVisibilityChange != null) onVisibilityChange(true);
+                        if (onProgress != null) onProgress(pct, msg);
+                    }
+                };
+                process.ErrorDataReceived += (sender, e) =>
+                {
+                    if (e.Data == null)
+                    {
+                        errDone.Set();
+                        return;
+                    }
+                    lock (errLock)
+                    {
+                        errBuffer.AppendLine(e.Data);
+                    }
+                };
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+                // A long-lived child can inherit a pipe from the installer.
+                outDone.Wait(1000);
+                errDone.Wait(1000);
+                result.ExitCode = process.ExitCode;
+                lock (outLock) { result.StdOut = outBuffer.ToString(); }
+                lock (errLock) { result.StdErr = errBuffer.ToString().Trim(); }
+            }
+        }
+        catch (Exception error)
+        {
+            result.Error = error;
+        }
+        return result;
+    }
+
+    private static void ScheduleStagedSelfDelete(string currentExe, string tempRoot)
+    {
+        try
+        {
+            string stageDir = Path.GetDirectoryName(Path.GetFullPath(currentExe));
+            if (string.IsNullOrEmpty(stageDir)) return;
+            string fullStage = Path.GetFullPath(stageDir);
+            if (!fullStage.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(fullStage).StartsWith("TabletDisplay-Uninstall-", StringComparison.Ordinal))
+                return;
+
+            var cleanup = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                Arguments = "/d /c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"" + fullStage + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            Process.Start(cleanup);
+        }
+        catch { }
+    }
 
     [STAThread]
     private static int Main(string[] arguments)
     {
         string temporary = null;
         bool silent = false;
+        bool stagedUninstall = false;
+        string currentExe = Process.GetCurrentProcess().MainModule.FileName;
+        string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string dialogTitle = InstallTitle;
+        Mutex instanceMutex = null;
+
         try
         {
             if (arguments.Length == 2 && arguments[0] == "--extract")
@@ -28,10 +422,17 @@ internal static class Setup
             bool secondary = false;
             bool uninstall = false;
             bool purge = false;
-            bool stagedUninstall = false;
             bool migrateIndependent = false;
             bool rollbackIndependent = false;
             bool rollbackManaged = false;
+
+            string exeName = Path.GetFileNameWithoutExtension(currentExe) ?? "";
+            if (exeName.IndexOf("卸载", StringComparison.Ordinal) >= 0 ||
+                exeName.IndexOf("Uninstall", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                uninstall = true;
+                purge = true;
+            }
 
             for (int i = 0; i < arguments.Length; i++)
             {
@@ -63,6 +464,7 @@ internal static class Setup
                          string.Equals(arg, "-Uninstall", StringComparison.OrdinalIgnoreCase))
                 {
                     uninstall = true;
+                    purge = true;
                 }
                 else if (string.Equals(arg, "--staged-uninstall", StringComparison.OrdinalIgnoreCase))
                 {
@@ -81,7 +483,11 @@ internal static class Setup
                 }
             }
 
-            if (purge && (silent || migrateIndependent || experimentalWin10)) return 2;
+            // 卸载流程统一收口为默认彻底卸载（仍保留第三方既有软件与未知文件安全保护）。
+            if (uninstall) purge = true;
+            dialogTitle = uninstall ? UninstallTitle : InstallTitle;
+
+            if (uninstall && (migrateIndependent || experimentalWin10)) return 2;
             if (preflightOnly && (releaseUpdate || secondary || uninstall || migrateIndependent || rollbackIndependent || rollbackManaged)) return 2;
             if (releaseUpdate && (secondary || uninstall || migrateIndependent || rollbackIndependent || rollbackManaged))
                 return 2;
@@ -89,8 +495,20 @@ internal static class Setup
                 ((rollbackIndependent || rollbackManaged) && (uninstall || migrateIndependent || secondary)))
                 return 2;
 
-            string currentExe = Process.GetCurrentProcess().MainModule.FileName;
-            string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!preflightOnly)
+            {
+                if (!TryAcquireInstanceMutex(stagedUninstall, out instanceMutex))
+                {
+                    if (!silent)
+                    {
+                        ActivateExistingInstallerWindow();
+                        MessageBox.Show(
+                            "已有屏幕扩展安装或卸载程序正在运行，请等待当前操作完成后再试。",
+                            dialogTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    return ExitAlreadyRunning;
+                }
+            }
 
             // 当从持久安装目录调用卸载时，将自身复制到临时目录并由临时副本执行卸载，以释放安装目录中的文件占用
             if (uninstall && !stagedUninstall && !currentExe.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) &&
@@ -103,28 +521,25 @@ internal static class Setup
                 var stageStart = new ProcessStartInfo
                 {
                     FileName = stageExe,
-                    Arguments = (purge ? "--purge" : "--uninstall") + " --staged-uninstall" + (silent ? " --quiet" : ""),
+                    Arguments = "--purge --staged-uninstall" + (silent ? " --quiet" : ""),
                     UseShellExecute = false
                 };
+                ReleaseInstanceMutex(ref instanceMutex);
                 Process.Start(stageStart);
                 return 0;
             }
 
             if (uninstall && !silent)
             {
-                if (!purge)
-                {
-                    var mode = MessageBox.Show("是：普通卸载，保留配对和配置。\n否：进入彻底卸载确认。\n取消：不做更改。",
-                        Title, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3);
-                    if (mode == DialogResult.Cancel) return 1223;
-                    purge = mode == DialogResult.No;
-                }
-                if (purge && MessageBox.Show("彻底卸载将永久删除本产品的受控程序文件、配对、当前用户设置、产品日志、下载缓存、插件及可确认独占的设备和驱动包。其他账户数据、旧原型目录、未知文件及归属不明的内容将保留并报告。请先备份并断开串流。\n\n确认彻底卸载？",
-                    Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return 1223;
+                if (MessageBox.Show(
+                    "确认卸载屏幕扩展？\n\n" +
+                    "将彻底清理本软件的程序文件、后台服务、配置、日志、缓存、配对信息，以及可确认由本软件独占安装的虚拟显示与虚拟声卡驱动。\n\n" +
+                    "若电脑原本独立安装过第三方软件（如独立 Sunshine、独立 VB-CABLE）或安装目录存在未知文件，将自动保留并在结束时提示。请先断开串流后继续。",
+                    dialogTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                    return 1223;
             }
 
             temporary = Path.Combine(Path.GetTempPath(), "TabletDisplay-" + Guid.NewGuid().ToString("N"));
-            Extract(temporary);
 
             string scriptArgs = "& " + PowerShellProcess.Quote(Path.Combine(temporary, "Install.ps1"));
             if (preflightOnly) scriptArgs += " -PreflightOnly";
@@ -136,83 +551,122 @@ internal static class Setup
             if (migrateIndependent) scriptArgs += " -MigrateIndependentSunshine";
             if (rollbackIndependent) scriptArgs += " -RollbackIndependentSunshine";
             if (rollbackManaged) scriptArgs += " -RollbackManagedHost";
-            if (uninstall) scriptArgs += purge ? " -Uninstall -Purge -ConfirmPurge" : " -Uninstall";
+            if (uninstall) scriptArgs += " -Uninstall -Purge -ConfirmPurge";
             if (!uninstall && !secondary && !rollbackIndependent && !rollbackManaged && !string.IsNullOrEmpty(currentExe) && File.Exists(currentExe))
             {
                 scriptArgs += " -InstallerSource " + PowerShellProcess.Quote(currentExe);
             }
 
-            var start = PowerShellProcess.StartInfo("try { " + scriptArgs +
-                "; exit $LASTEXITCODE } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }");
-
-            using (var process = Process.Start(start))
+            ScriptExecutionResult execResult;
+            if (!silent && !preflightOnly)
             {
-                var output = process.StandardOutput.ReadToEndAsync();
-                var errorOutput = process.StandardError.ReadToEndAsync();
-                process.WaitForExit();
-                // A long-lived child can inherit a pipe from the installer.
-                System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { output, errorOutput }, 1000);
-                string errors = errorOutput.IsCompleted ? errorOutput.Result.Trim() : "";
-                if (preflightOnly || process.ExitCode == 1223 || !silent && process.ExitCode == 3)
-                    return process.ExitCode;
-                if (errors.Length == 0)
-                    errors = "安装程序退出（退出码 " + process.ExitCode + "）。";
-                bool success = uninstall ? (process.ExitCode == 0) : (process.ExitCode == 0 || process.ExitCode == 10 || process.ExitCode == 11);
-                bool audioSkipped = !silent && !uninstall && process.ExitCode == 12;
-                if (!silent)
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Icon appIcon = null;
+                try { appIcon = Icon.ExtractAssociatedIcon(currentExe); } catch { }
+                string heading = uninstall ? "正在彻底卸载屏幕扩展…" :
+                    releaseUpdate ? "正在更新屏幕扩展…" :
+                    secondary ? "正在配置第二块扩展屏…" : "正在安装屏幕扩展…";
+                string initialStatus = uninstall ? "正在准备卸载环境…" : "正在解压安装包组件…";
+                ScriptExecutionResult captured = null;
+                using (var form = new SetupProgressForm(dialogTitle, heading, initialStatus, appIcon))
                 {
-                    string completed = purge ? "彻底卸载已完成。其他 Windows 账户的本地数据请在对应账户中核对。" : uninstall ? "屏幕扩展已卸载。配对凭据、配置文件和第三方组件已保留。" :
-                        process.ExitCode == 11 ? "更新完成。请从桌面重新打开「屏幕扩展控制台」。" :
-                        secondary || process.ExitCode == 10 ? "第二块扩展屏的组件已安装。请返回屏幕扩展控制台连接设备。" :
-                        "安装完成。请在手机或平板打开「屏幕扩展」，再从电脑的「屏幕扩展控制台」扫描设备。";
-                    switch (process.ExitCode)
+                    form.Shown += (sender, args) =>
                     {
-                        case 12:
-                            string details = output.IsCompleted ? output.Result : "";
-                            string reason = details.Contains("TD_AUDIO_SKIP_ACCOUNT")
-                                ? "无法确认安装程序与 Windows 桌面使用同一账户。请用当前桌面账户提权后重试。"
-                                : details.Contains("TD_AUDIO_SKIP_DEFAULTS")
-                                    ? "至少一个 Windows 音频角色缺少默认播放或录音设备。若需要声音跟随，可启用并设置所需默认设备，再重跑安装包。"
-                                    : "未能确认当前账户的默认音频设备可安全还原。请核对 Windows 声音设置，并以当前桌面账户重新运行安装包。";
-                            errors = "控制台已就绪，可连接副屏。为保留默认音频设置，本次未自动安装虚拟声卡，依赖它的声音跟随可能不可用。\n\n" + reason;
-                            break;
-                        case 13:
-                            errors = "已执行清理。以下内容已保留：\n";
-                            if (output.IsCompleted)
-                                foreach (string line in output.Result.Split('\n'))
-                                    if (line.StartsWith("TD_RETAINED:")) errors += line.Substring(12).Trim() + "\n";
-                            break;
-                        case 20: errors = "控制台已就绪。虚拟声卡未安装，本次驱动变更已清理。可重新运行安装程序。"; break;
-                        case 21: errors = "控制台已就绪。虚拟声卡事务尚待处理，请使用原桌面账户提权重新运行安装程序。"; break;
-                        case 3010: errors = output.IsCompleted && output.Result.Contains("TD_MTT_RESTART") ? "虚拟显示驱动要求重启。请重启 Windows 后再次运行安装包。" : purge ? "请重启 Windows 后再次运行安装包并选择彻底卸载。" : "请重启 Windows，用同一桌面账户登录并以管理员身份重新运行安装程序，完成虚拟声卡验证。"; break;
-                    }
-                    if (purge && !success && process.ExitCode != 13 && process.ExitCode != 3010) errors += "\n清理未完成。关闭占用程序或重启后，用同一安装包重试彻底卸载。";
-                    MessageBox.Show(success ? completed : "[TD_" + (purge ? "PURGE_" : uninstall ? "UNINSTALL_" : "SETUP_") + process.ExitCode + "] " + errors,
-                        Title, MessageBoxButtons.OK,
-                        success || audioSkipped ? MessageBoxIcon.Information :
-                        process.ExitCode == 3010 || process.ExitCode == 13 ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
+                        Task.Factory.StartNew(() =>
+                        {
+                            try
+                            {
+                                captured = ExecuteScript(
+                                    temporary,
+                                    scriptArgs,
+                                    (pct, msg) => form.UpdateProgress(pct, msg),
+                                    vis => form.SetWindowVisible(vis));
+                            }
+                            finally
+                            {
+                                form.FinishAndClose();
+                            }
+                        });
+                    };
+                    Application.Run(form);
                 }
-                return success || audioSkipped ? 0 : process.ExitCode;
+                if (appIcon != null) appIcon.Dispose();
+                execResult = captured ?? new ScriptExecutionResult { ExitCode = 1, StdErr = "安装任务未返回执行结果。" };
             }
+            else
+            {
+                execResult = ExecuteScript(temporary, scriptArgs, null, null);
+            }
+
+            if (execResult.Error != null) throw execResult.Error;
+
+            int exitCode = execResult.ExitCode;
+            string details = execResult.StdOut ?? "";
+            string errors = (execResult.StdErr ?? "").Trim();
+
+            if (preflightOnly || exitCode == 1223 || (!silent && exitCode == 3))
+                return exitCode;
+            if (errors.Length == 0)
+                errors = (uninstall ? "卸载程序退出" : "安装程序退出") + "（退出码 " + exitCode + "）。";
+            bool success = uninstall ? (exitCode == 0) : (exitCode == 0 || exitCode == 10 || exitCode == 11);
+            bool audioSkipped = !silent && !uninstall && exitCode == 12;
+            if (!silent)
+            {
+                string completed = uninstall ? "彻底卸载已完成。其他 Windows 账户的本地数据请在对应账户中核对。" :
+                    exitCode == 11 ? "更新完成。请从桌面重新打开「屏幕扩展控制台」。" :
+                    secondary || exitCode == 10 ? "第二块扩展屏的组件已安装。请返回屏幕扩展控制台连接设备。" :
+                    "安装完成。请在手机或平板打开「屏幕扩展」，再从电脑的「屏幕扩展控制台」扫描设备。";
+                switch (exitCode)
+                {
+                    case 12:
+                        string reason = details.Contains("TD_AUDIO_SKIP_ACCOUNT")
+                            ? "无法确认安装程序与 Windows 桌面使用同一账户。请用当前桌面账户提权后重试。"
+                            : details.Contains("TD_AUDIO_SKIP_DEFAULTS")
+                                ? "至少一个 Windows 音频角色缺少默认播放或录音设备。若需要声音跟随，可启用并设置所需默认设备，再重跑安装包。"
+                                : "未能确认当前账户的默认音频设备可安全还原。请核对 Windows 声音设置，并以当前桌面账户重新运行安装包。";
+                        errors = "控制台已就绪，可连接副屏。为保留默认音频设置，本次未自动安装虚拟声卡，依赖它的声音跟随可能不可用。\n\n" + reason;
+                        break;
+                    case 13:
+                        errors = "已执行清理。以下内容已保留：\n";
+                        foreach (string line in details.Split('\n'))
+                            if (line.StartsWith("TD_RETAINED:", StringComparison.Ordinal)) errors += line.Substring(12).Trim() + "\n";
+                        break;
+                    case 20: errors = "控制台已就绪。虚拟声卡未安装，本次驱动变更已清理。可重新运行安装程序。"; break;
+                    case 21: errors = "控制台已就绪。虚拟声卡事务尚待处理，请使用原桌面账户提权重新运行安装程序。"; break;
+                    case 3010: errors = details.Contains("TD_MTT_RESTART") ? "虚拟显示驱动要求重启。请重启 Windows 后再次运行安装包。" : uninstall ? "请重启 Windows 后再次运行卸载程序以完成清理。" : "请重启 Windows，用同一桌面账户登录并以管理员身份重新运行安装程序，完成虚拟声卡验证。"; break;
+                }
+                if (uninstall && !success && exitCode != 13 && exitCode != 3010)
+                    errors += "\n清理未完成。关闭占用程序或重启后，用同一安装包重试彻底卸载。";
+                MessageBox.Show(success ? completed : "[TD_" + (purge ? "PURGE_" : uninstall ? "UNINSTALL_" : "SETUP_") + exitCode + "] " + errors,
+                    dialogTitle, MessageBoxButtons.OK,
+                    success || audioSkipped ? MessageBoxIcon.Information :
+                    exitCode == 3010 || exitCode == 13 ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
+            }
+            return success || audioSkipped ? 0 : exitCode;
         }
         catch (Exception error)
         {
-            if (!silent) MessageBox.Show("[TD_SETUP_START] " + error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!silent) MessageBox.Show("[TD_SETUP_START] " + error.Message, dialogTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
         finally
         {
+            ReleaseInstanceMutex(ref instanceMutex);
             if (temporary != null && Directory.Exists(temporary))
             {
-                string root = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 try
                 {
-                    if (Path.GetFullPath(temporary).StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+                    if (Path.GetFullPath(temporary).StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) &&
                         Path.GetFileName(temporary).StartsWith("TabletDisplay-", StringComparison.Ordinal))
                         Directory.Delete(temporary, true);
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+            }
+            if (stagedUninstall)
+            {
+                ScheduleStagedSelfDelete(currentExe, tempRoot);
             }
         }
     }

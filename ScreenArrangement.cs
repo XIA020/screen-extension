@@ -45,7 +45,7 @@ public static class ScreenArrangement
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after,
         int x, int y, int width, int height, uint flags);
-    [DllImport("user32.dll", EntryPoint = "DwmGetWindowAttribute")]
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
     private static extern int GetWindowCloaked(IntPtr window, int attribute, out int cloaked, int size);
 
     private static Rectangle VisibleFrame(IntPtr window)
@@ -58,6 +58,14 @@ public static class ScreenArrangement
             ? Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom) : Rectangle.Empty;
     }
 
+    internal static bool ShouldRecoverWindow(Rectangle physicalFrame,
+        IEnumerable<KeyValuePair<string, Rectangle>> desktop, ISet<string> removedSources)
+    {
+        if (physicalFrame.IsEmpty || removedSources == null || removedSources.Count == 0) return false;
+        string display = DisplayForPhysicalRect(physicalFrame, desktop);
+        return !string.IsNullOrEmpty(display) && removedSources.Contains(display);
+    }
+
     internal static Action PrepareWindowRecovery(DisplayPaths.DesktopLayout layout, DisplayPaths.DesktopTarget[] targets)
     {
         var removed = new HashSet<string>(targets.Select(target => target.SourceName), StringComparer.OrdinalIgnoreCase);
@@ -67,7 +75,7 @@ public static class ScreenArrangement
         EnumWindows((window, ignored) =>
         {
             var physical = VisibleFrame(window);
-            if (!physical.IsEmpty && removed.Contains(DisplayForPhysicalRect(physical, desktop))) windows.Add(window);
+            if (ShouldRecoverWindow(physical, desktop, removed)) windows.Add(window);
             return true;
         }, IntPtr.Zero);
         return () =>

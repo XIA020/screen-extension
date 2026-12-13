@@ -356,7 +356,214 @@ namespace TabletDisplay
 
             internal bool RemoveTargets(HashSet<string> keys, Func<bool> canApply)
             {
-                return Change(paths.Where(path => !keys.Contains(TargetKey(path.Target))).ToArray(), modes, canApply, true);
+                return RemoveTargetsCore(keys, canApply, SetDisplayConfig, () => new DesktopLayout(), Invalidate);
+            }
+
+            internal bool RemoveTargetsCore(
+                HashSet<string> keys,
+                Func<bool> canApply,
+                Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
+                Func<DesktopLayout> readAfter,
+                Action invalidate)
+            {
+                if (keys == null || keys.Count == 0) return false;
+                var physicalTargets = Targets.Where(target => !target.Mtt && !target.OtherVirtual).ToArray();
+                if (physicalTargets.Length == 0 || !physicalTargets.Any(target => target.PrimarySource))
+                    throw new InvalidOperationException("未检测到受保护的实体主屏，已中止清理残留虚拟副屏。");
+                var physicalKeys = new HashSet<string>(physicalTargets.Select(target => target.Key), StringComparer.Ordinal);
+                if (keys.Any(key => physicalKeys.Contains(key)))
+                    throw new InvalidOperationException("待清理目标包含实体显示器，已拒绝操作。");
+
+                var retained = paths.Where(path => !keys.Contains(TargetKey(path.Target))).ToArray();
+                if (!ContainsAllActiveTargets(retained, physicalKeys))
+                    throw new InvalidOperationException("保留的显示路径缺少实体显示器，已中止清理残留虚拟副屏。");
+
+                var candidates = BuildRemovalCandidates(retained, modes);
+                int lastError = 87;
+                foreach (var candidate in candidates)
+                {
+                    if (!ContainsAllActiveTargets(candidate.Paths, physicalKeys)) continue;
+                    var validatePaths = (DisplayPath[])candidate.Paths.Clone();
+                    var validateModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                    int validateResult = setConfig((uint)validatePaths.Length, validatePaths,
+                        (uint)candidate.Modes.Length, validateModes, candidate.BaseFlags | Validate);
+                    if (validateResult != 0)
+                    {
+                        lastError = validateResult;
+                        continue;
+                    }
+                    if (canApply != null && !canApply()) return false;
+                    if (!ContainsAllActiveTargets(candidate.Paths, physicalKeys))
+                        throw new InvalidOperationException("应用前检测到实体显示器缺失，已中止清理残留虚拟副屏。");
+
+                    var applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                    var applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                    int applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                        (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply | SaveToDatabase);
+                    if (applyResult != 0 && candidate.IsFallback)
+                    {
+                        applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                        applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                        applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                            (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply);
+                    }
+                    if (applyResult != 0)
+                    {
+                        lastError = applyResult;
+                        continue;
+                    }
+                    if (invalidate != null) invalidate();
+                    if (candidate.IsFallback && readAfter != null)
+                    {
+                        var after = readAfter();
+                        if (after == null || !physicalKeys.All(key => after.Targets.Any(target =>
+                            string.Equals(target.Key, key, StringComparison.Ordinal))))
+                        {
+                            var restorePaths = (DisplayPath[])paths.Clone();
+                            var restoreModes = (Mode[])modes.Clone();
+                            setConfig((uint)restorePaths.Length, restorePaths,
+                                (uint)restoreModes.Length, restoreModes, Supplied | SetVirtual | AllowChanges | Apply);
+                            if (invalidate != null) invalidate();
+                            throw new InvalidOperationException("清理残留虚拟副屏后检测到实体显示器缺失，已中止并尝试恢复原显示拓扑。");
+                        }
+                    }
+                    return true;
+                }
+                throw new Win32Exception(lastError);
+            }
+
+            private sealed class RemovalCandidate
+            {
+                public DisplayPath[] Paths;
+                public Mode[] Modes;
+                public uint BaseFlags;
+                public bool IsFallback;
+            }
+
+            private static bool ContainsAllActiveTargets(DisplayPath[] candidatePaths, HashSet<string> requiredKeys)
+            {
+                if (candidatePaths == null || requiredKeys == null || requiredKeys.Count == 0) return false;
+                foreach (string key in requiredKeys)
+                {
+                    if (!candidatePaths.Any(path => (path.Flags & Active) != 0 &&
+                        string.Equals(TargetKey(path.Target), key, StringComparison.Ordinal)))
+                        return false;
+                }
+                return true;
+            }
+
+            private static bool IsPackedModeValue(uint rawMode, Mode[] modes, uint expectedType)
+            {
+                if (rawMode == InvalidMode) return false;
+                if (rawMode < modes.Length && modes[rawMode].Type == expectedType) return false;
+                if (!(rawMode >= 0x10000 || (rawMode & 0xffff) == InvalidVirtualIndex ||
+                    (rawMode < modes.Length && modes[rawMode].Type == DesktopImageMode)))
+                    return false;
+                uint index = rawMode >> 16;
+                return index != InvalidVirtualIndex && index < modes.Length && modes[index].Type == expectedType;
+            }
+
+            private static bool IsPackedWithoutVirtualFlag(DisplayPath path, Mode[] modes)
+            {
+                if ((path.Flags & VirtualPath) != 0) return false;
+                return IsPackedModeValue(path.Source.Mode, modes, SourceMode) ||
+                       IsPackedModeValue(path.Target.Mode, modes, TargetMode);
+            }
+
+            private static List<RemovalCandidate> BuildRemovalCandidates(DisplayPath[] retained, Mode[] modes)
+            {
+                var list = new List<RemovalCandidate>
+                {
+                    // 1. 优先精确保留模式（不启用 AllowChanges），完全保留所有实体屏模式与坐标。
+                    new RemovalCandidate {
+                        Paths = (DisplayPath[])retained.Clone(),
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = false
+                    }
+                };
+
+                bool anyPackedNormalized = false;
+                var virtualNormalized = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < virtualNormalized.Length; i++)
+                {
+                    if (IsPackedWithoutVirtualFlag(virtualNormalized[i], modes))
+                    {
+                        virtualNormalized[i].Flags |= VirtualPath;
+                        anyPackedNormalized = true;
+                    }
+                }
+                if (anyPackedNormalized)
+                {
+                    // 2. 补齐非标准驱动缺失的 VirtualPath 标志，仍不启用 AllowChanges。
+                    list.Add(new RemovalCandidate {
+                        Paths = virtualNormalized,
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = true
+                    });
+                }
+
+                bool canUnpackAll = retained.Length > 0;
+                var unpacked = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < unpacked.Length; i++)
+                {
+                    uint sIdx = SourceIndex(unpacked[i], modes);
+                    uint tIdx = TargetIndex(unpacked[i], modes);
+                    if (sIdx == InvalidMode || tIdx == InvalidMode)
+                    {
+                        canUnpackAll = false;
+                        break;
+                    }
+                    unpacked[i].Flags &= ~VirtualPath;
+                    unpacked[i].Source.Mode = sIdx;
+                    unpacked[i].Target.Mode = tIdx;
+                }
+                if (canUnpackAll)
+                {
+                    // 3. 解包为标准非虚拟索引且仍不启用 AllowChanges。
+                    list.Add(new RemovalCandidate {
+                        Paths = unpacked,
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied,
+                        IsFallback = true
+                    });
+                }
+
+                // 4. 受保护回退：保留完整 modes 表但允许 CCD 微调标志/模式（带实体屏零破坏校验）。
+                list.Add(new RemovalCandidate {
+                    Paths = anyPackedNormalized ? (DisplayPath[])virtualNormalized.Clone() : (DisplayPath[])retained.Clone(),
+                    Modes = (Mode[])modes.Clone(),
+                    BaseFlags = Supplied | SetVirtual | AllowChanges,
+                    IsFallback = true
+                });
+
+                if (canUnpackAll)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = (DisplayPath[])unpacked.Clone(),
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | AllowChanges,
+                        IsFallback = true
+                    });
+                }
+
+                // 5. 最终受保护兜底：仅保留全部实体与未移除路径并由 CCD 重新解析模式（仍保持全部实体屏 Active）。
+                var resetModes = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < resetModes.Length; i++)
+                {
+                    resetModes[i].Flags |= Active;
+                    resetModes[i].Source.Mode = InvalidMode;
+                    resetModes[i].Target.Mode = InvalidMode;
+                }
+                list.Add(new RemovalCandidate {
+                    Paths = resetModes,
+                    Modes = new Mode[0],
+                    BaseFlags = Supplied | SetVirtual | AllowChanges,
+                    IsFallback = true
+                });
+
+                return list;
             }
 
             public int ApplyPositions(IDictionary<string, Tuple<int, int>> positions)

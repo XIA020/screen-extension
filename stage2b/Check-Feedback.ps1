@@ -123,22 +123,29 @@ foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink'
         'fixture' | Set-Content "$secondary\state.json","$secondary\audio-capture\sunshine.conf"
         Run-Case 0 $purge
         Confirm (!(Test-Path "$box\LocalAppData\TabletDisplay") -and !(Test-Path $temp)) 'whitelisted secondary data and downloads removed'
-        Confirm (!(Test-Path $app) -and !(Read-State).productService -and !(Read-State).firewallRules) 'clean app files and integrations removed'
+        Confirm (!(Test-Path $app) -and !(Read-State).productService -and !(Read-State).firewallRules -and
+            (Select-String -Quiet "$box\trace.log" -Pattern '^TD_PROGRESS:100:彻底卸载已完成$')) 'clean app files, standalone uninstaller and integrations removed with progress'
         continue
     }
     if ($case -in 'upgradePurge','upgradePurgeRetain','upgradePurgeLink') {
         Save @{boot='1';osBuild=26100;simulateDisplay=$false}
         $install = @('-InstallerSource',$Setup)
         Run-Case 0 $install
-        # Simulate upgrading from 0.4.1 (no cleanupRecord, older panel & VirtualAdapterTask.exe, freshInstall = false)
+        # Simulate upgrading from 0.4.1 (no cleanupRecord, older panel & VirtualAdapterTask.exe, no standalone uninstaller, legacy UninstallString)
         Copy-Item $OldPanel "$app\CameraPreview.exe" -Force
         'old-041-tool' | Set-Content "$app\VirtualAdapterTask.exe"
+        Remove-Item -LiteralPath "$app\卸载屏幕扩展.exe" -Force -ErrorAction SilentlyContinue
         $pre = Read-State
         $pre.cleanupRecord = $null
+        if ($pre.registry -and $pre.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay') {
+            $pre.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'.UninstallString = ('"{0}" --uninstall' -f "$app\TabletDisplay-Setup.exe")
+        }
         Save $pre
         Run-Case 0 $install
         $upgraded = Read-State
-        Confirm ($upgraded.cleanupRecord -and !$upgraded.cleanupRecord.freshApp) '0.4.1 upgrade records non-fresh cleanup ownership'
+        Confirm ($upgraded.cleanupRecord -and !$upgraded.cleanupRecord.freshApp -and
+            (Test-Path -LiteralPath "$app\卸载屏幕扩展.exe" -PathType Leaf) -and
+            $upgraded.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'.UninstallString -eq ('"{0}"' -f "$app\卸载屏幕扩展.exe")) '0.4.1 upgrade records non-fresh cleanup ownership and installs standalone uninstaller'
         # Populate whitelisted runtime product assets across app, config, logs, LocalAppData, and Temp downloads
         $cfgDir = "$app\live-audio-host\config"
         $null = New-Item -ItemType Directory -Path "$cfgDir\credentials","$box\ProgramData\TabletDisplay","$box\LocalAppData\TabletDisplay\second-display\audio-capture" -Force

@@ -20,7 +20,8 @@ $archive = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream(
 try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) }
 finally { $archive.Dispose() }
 Confirm (!(Get-ChildItem -LiteralPath $payload -Recurse -Filter '*.msi') -and
-    (Test-Path -LiteralPath (Join-Path $payload 'app\TabletDisplayHostService.exe'))) 'payload contains standalone product service and no MSI'
+    (Test-Path -LiteralPath (Join-Path $payload 'app\TabletDisplayHostService.exe')) -and
+    (Test-Path -LiteralPath (Join-Path $payload 'app\卸载屏幕扩展.exe'))) 'payload contains standalone product service, standalone uninstaller and no MSI'
 $manifest = [xml](Get-TabletText (Join-Path $root 'installer\panel.manifest'))
 Confirm ($manifest.SelectSingleNode("//*[local-name()='dpiAwareness']").InnerText -eq 'PerMonitorV2,PerMonitor' -and
     $manifest.SelectSingleNode("//*[local-name()='dpiAware']").InnerText -eq 'true/pm') 'manifest declares PMv2 and older fallback'
@@ -94,9 +95,15 @@ foreach ($architecture in 'x86','ARM64') {
     $blocked = (Run-Installer $legacyPlatform.FullName 1 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
     Confirm ($blocked.Support -eq 'blocked' -and $blocked.PlatformMessage -like "原生架构为 $architecture。虚拟显示驱动仅支持原生 x64*") "native $architecture rejected with intact Chinese"
 }
-$null = Run-Installer $clean 0 @()
+$installOut = @(Run-Installer $clean 0 @())
 $installed = Get-TabletText (Join-Path $clean 'ProgramFiles\TabletDisplay\managed.json') | ConvertFrom-Json
 $state = Read-State $clean
+$uninstallerPath = Join-Path $clean 'ProgramFiles\TabletDisplay\卸载屏幕扩展.exe'
+$regEntry = $state.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
+Confirm ((Test-Path -LiteralPath $uninstallerPath -PathType Leaf) -and
+    $regEntry.UninstallString -eq ('"{0}"' -f $uninstallerPath) -and
+    $regEntry.QuietUninstallString -eq ('"{0}" --quiet' -f $uninstallerPath) -and
+    @($installOut | Where-Object { $_ -like 'TD_PROGRESS:*' }).Count -ge 4) 'install deploys standalone uninstaller, registers it and emits structured progress'
 Confirm ($state.productService.Name -eq 'TabletDisplayHostService' -and $state.service.PathName -eq $foreign.PathName -and
     $state.service.Status -eq 'Running' -and $installed.primaryPort -eq 50989 -and $installed.secondaryPort -eq 51089 -and
     (Get-TabletText $installed.sunshineConfig) -match 'live_audio_source_switch = disabled' -and

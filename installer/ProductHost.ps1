@@ -195,6 +195,9 @@ function Invoke-PostProbeVirtualDisplayCleanup([scriptblock]$CleanupAction = { [
 }
 
 function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) {
+    if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
+        Write-SetupProgress 50 '正在配置独立串流服务与安全凭据…'
+    }
     $profileFile = Join-Path $app 'managed.json'
     $configDir = Join-Path $productRoot 'config'
     $configFile = Join-Path $configDir 'sunshine.conf'
@@ -272,6 +275,9 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
                 $displayId = '{11111111-2222-3333-4444-555555555555}'
                 $primaryTarget = 'IsolatedPrimaryTarget'
             } else {
+                if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
+                    Write-SetupProgress 60 '正在探测并绑定虚拟显示输出…'
+                }
                 $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
                 $primaryTarget = [TabletDisplay.DisplayPaths]::VirtualTarget($display, $true)
                 $lastLogError = $null
@@ -294,8 +300,19 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
                 $probedVirtualDisplay = $true
             }
         }
-        if ($restart -or !$wasRunning -or $probedVirtualDisplay) { Wait-ProductHost $Plan.Primary $certificate }
+        if ($restart -or !$wasRunning -or $probedVirtualDisplay) {
+            if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
+                Write-SetupProgress 70 '正在等待串流服务健康检查通过…'
+            }
+            Wait-ProductHost $Plan.Primary $certificate
+        }
+        if ($probedVirtualDisplay -and !$isolatedBase -and (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue)) {
+            Write-SetupProgress 76 '正在自动关闭安装探测临时虚拟屏…'
+        }
         if ($probedVirtualDisplay -and !$isolatedBase) { Invoke-PostProbeVirtualDisplayCleanup }
+        if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
+            Write-SetupProgress 80 '正在配置防火墙规则并写入运行配置…'
+        }
         $firewallTouched = $true
         Set-ProductFirewallRules $Plan
         $profile = @{sunshineConfig=$configFile; sunshineCertificate=$certificate; primaryDisplayId=$displayId; primaryTarget=$primaryTarget

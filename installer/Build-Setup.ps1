@@ -61,14 +61,18 @@ try {
     & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 "/out:$productService" /r:System.ServiceProcess.dll (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'TabletDisplayHostService.cs')
     if ($LASTEXITCODE) { throw 'Product host service build failed（产品串流服务编译失败）。' }
 
+    $manifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'setup.manifest')
+    $uninstaller = Join-Path $app '卸载屏幕扩展.exe'
+    & $compiler /nologo /codepage:65001 /utf8output /warnaserror /target:winexe /platform:x64 $manifest $iconArgument "/out:$uninstaller" /r:System.Windows.Forms.dll (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'UninstallLauncher.cs')
+    if ($LASTEXITCODE) { throw 'Uninstaller launcher build failed（独立卸载程序编译失败）。' }
+
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ThirdParty.md') -Destination $app
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $workspace 'payload.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
     $built = Join-Path $workspace 'TabletDisplay-Setup.exe'
-    $manifest = '/win32manifest:' + (Join-Path $PSScriptRoot 'setup.manifest')
     $setupArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
-        '/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
+        '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
     & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs') (Join-Path $root 'PowerShellProcess.cs')
     if ($LASTEXITCODE) { throw 'Installer build failed（安装包编译失败）。' }
     [IO.File]::Copy($built,$destinationPath,$false)

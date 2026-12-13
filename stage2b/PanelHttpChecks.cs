@@ -58,6 +58,22 @@ internal static class PanelHttpChecks
             panel.ConnectFixture = _ => { throw new Exception("private-fixture-detail"); };
             check(connect + id, "POST", 500, "internal_error", "处理请求时出错");
 
+            typeof(ControlPanel).GetField("connectLifecycle", Members).SetValue(panel, new object());
+            typeof(ControlPanel).GetField("displayLifecycle", Members).SetValue(panel, new object());
+            typeof(ControlPanel).GetField("panelAge", Members).SetValue(panel, null);
+            typeof(ControlPanel).GetField("displayPreparationUntil", Members).SetValue(panel, 0L);
+            var orphanOwner = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
+            typeof(CameraPreview).GetField("controlLock", Members).SetValue(orphanOwner, new object());
+            var orphanSessionsField = typeof(CameraPreview).GetField("sessions", Members);
+            orphanSessionsField.SetValue(orphanOwner, Array.CreateInstance(orphanSessionsField.FieldType.GetElementType(), 2));
+            typeof(ControlPanel).GetField("owner", Members).SetValue(panel, orphanOwner);
+            typeof(ControlPanel).GetField("nearby", Members).SetValue(panel, new NearbyDevices());
+            panel.RetainedTargetFixture = () => null;
+            panel.RemoveOrphanedTargetsFixture = (retained, isProtected, recovery, expected) => { throw new Win32Exception(87); };
+            CheckWithOrigin(listener, respond, url + "displays/orphans/cleanup?key=" + Key, "POST", "http://" + authority,
+                500, "display_config_error_87", "Win32 错误码 87");
+            panel.RemoveOrphanedTargetsFixture = null;
+
             string pair = "pair?key=" + Key;
             panel.PairingFixture = () => Tuple.Create(200, "application/json", "");
             check(pair, "GET", 502, "pairing_upstream_invalid", "有效的配对结果");
@@ -249,11 +265,18 @@ internal static class PanelHttpChecks
     private static void Check(HttpListener listener, Action<HttpListenerContext, long> respond,
         string url, string method, int status, string code, string message)
     {
+        CheckWithOrigin(listener, respond, url, method, null, status, code, message);
+    }
+
+    private static void CheckWithOrigin(HttpListener listener, Action<HttpListenerContext, long> respond,
+        string url, string method, string origin, int status, string code, string message)
+    {
         Task handler = Task.Factory.StartNew(() => respond(listener.GetContext(), 0));
         var request = (HttpWebRequest)WebRequest.Create(url);
         request.Proxy = null;
         request.Method = method;
         request.Timeout = 15000;
+        if (!string.IsNullOrEmpty(origin)) request.Headers["Origin"] = origin;
         if (method == "POST") request.ContentLength = 0;
         HttpWebResponse response;
         try { response = (HttpWebResponse)request.GetResponse(); }

@@ -185,6 +185,178 @@ internal static class P1Checks
         }
     }
 
+    private static Ccd.DesktopLayout DualPhysicalWithOrphansLayout(uint pathFlags, bool packed)
+    {
+        var modes = new[] {
+            new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080, VSyncNumerator = 60000, VSyncDenominator = 1000 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 1, Width = 1920, Height = 1080, X = 0, Y = 0 },
+            new Ccd.Mode { Type = 2, TargetWidth = 2560, TargetHeight = 1440, VSyncNumerator = 144000, VSyncDenominator = 1000 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 2, Width = 2560, Height = 1440, X = 1920, Y = 0 },
+            new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080, VSyncNumerator = 60000, VSyncDenominator = 1000 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 10, Width = 1920, Height = 1080, X = 4480, Y = 0 },
+            new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080, VSyncNumerator = 60000, VSyncDenominator = 1000 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 11, Width = 1920, Height = 1080, X = 6400, Y = 0 }
+        };
+        Func<uint, uint> enc = idx => packed ? ((idx << 16) | 0xffffu) : idx;
+        var paths = new[] {
+            CcdPath(1, pathFlags, enc(1), enc(0)),
+            CcdPath(2, pathFlags, enc(3), enc(2)),
+            CcdPath(10, pathFlags, enc(5), enc(4)),
+            CcdPath(11, pathFlags, enc(7), enc(6))
+        };
+        return new Ccd.DesktopLayout(paths, modes, source => @"\\.\DISPLAY" + source.Id,
+            target => new Ccd.TargetName {
+                FriendlyName = target.Id == 1 ? "Main Physical" : target.Id == 2 ? "Secondary Physical" : "VDD by MTT",
+                DevicePath = target.Id <= 2 ? ("physical-monitor-" + target.Id) : ("mtt-monitor-" + target.Id)
+            }, target => null);
+    }
+
+    private static void CheckOrphanRemovalPhysicalSafety()
+    {
+        const uint Active = 1, VirtualPath = 8, Validate = 0x40, Apply = 0x80, SaveToDatabase = 0x200, AllowChanges = 0x400, SetVirtual = 0x8000;
+
+        // 1. Standard GPU topology: physical primary + physical secondary + 2 orphaned MTT displays
+        var stdLayout = DualPhysicalWithOrphansLayout(Active | VirtualPath, true);
+        var stdOrphans = Ccd.RemovableOrphanedTargets(stdLayout, false, null);
+        Check(stdOrphans.Length == 2 &&
+            stdOrphans.All(t => t.Mtt && (t.TargetId == 10 || t.TargetId == 11)) &&
+            stdLayout.Targets.Count(t => !t.Mtt && !t.OtherVirtual) == 2,
+            "Dual-physical: only the 2 MTT virtual targets are selected, both physical displays excluded");
+
+        var stdKeys = new HashSet<string>(stdOrphans.Select(t => t.Key), StringComparer.Ordinal);
+        uint appliedFlags = 0;
+        Ccd.DisplayPath[] appliedPaths = null;
+        Ccd.Mode[] appliedModes = null;
+        int stdValidateCalls = 0, stdApplyCalls = 0;
+        bool stdRemoved = stdLayout.RemoveTargetsCore(stdKeys, () => true,
+            (pathCount, paths, modeCount, modes, flags) => {
+                if ((flags & Validate) != 0) stdValidateCalls++;
+                if ((flags & Apply) != 0)
+                {
+                    stdApplyCalls++;
+                    appliedFlags = flags;
+                    appliedPaths = paths;
+                    appliedModes = modes;
+                }
+                return 0;
+            },
+            () => DualPhysicalWithOrphansLayout(Active | VirtualPath, true),
+            () => { });
+        Check(stdRemoved && stdValidateCalls == 1 && stdApplyCalls == 1 &&
+            (appliedFlags & AllowChanges) == 0 && (appliedFlags & SaveToDatabase) != 0 &&
+            appliedPaths.Length == 2 &&
+            appliedPaths.Any(p => p.Target.Id == 1 && (p.Flags & Active) != 0) &&
+            appliedPaths.Any(p => p.Target.Id == 2 && (p.Flags & Active) != 0) &&
+            appliedModes[3].X == 1920 && appliedModes[3].Y == 0 && appliedModes[3].Width == 2560 && appliedModes[3].Height == 1440 &&
+            appliedModes[2].VSyncNumerator == 144000,
+            "Dual-physical standard GPU: exact mode succeeds without AllowChanges and preserves physical secondary position/resolution/Hz");
+
+        // 2. VMware SVGA topology (Flags=0x1 with packed 0x1FFFF/0xFFFF): exact fails with 87, normalized VirtualPath succeeds without AllowChanges
+        var vmwareLayout = DualPhysicalWithOrphansLayout(Active, true);
+        var vmwareKeys = new HashSet<string>(Ccd.RemovableOrphanedTargets(vmwareLayout, false, null).Select(t => t.Key), StringComparer.Ordinal);
+        var vmwareAfter = new Ccd.DesktopLayout(
+            new[] { CcdPath(1, Active | VirtualPath, 0x1ffff, 0xffff), CcdPath(2, Active | VirtualPath, 0x3ffff, 0x2ffff) },
+            new[] {
+                new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080 },
+                new Ccd.Mode { Type = 1, Adapter = 1, Id = 1, Width = 1920, Height = 1080, X = 0, Y = 0 },
+                new Ccd.Mode { Type = 2, TargetWidth = 2560, TargetHeight = 1440 },
+                new Ccd.Mode { Type = 1, Adapter = 1, Id = 2, Width = 2560, Height = 1440, X = 1920, Y = 0 }
+            },
+            s => @"\\.\DISPLAY" + s.Id,
+            t => new Ccd.TargetName { FriendlyName = "Physical " + t.Id, DevicePath = "physical-" + t.Id },
+            t => null);
+        appliedFlags = 0;
+        appliedPaths = null;
+        int vmwareValidateCalls = 0;
+        bool vmwareNormRemoved = vmwareLayout.RemoveTargetsCore(vmwareKeys, () => true,
+            (pathCount, paths, modeCount, modes, flags) => {
+                if ((flags & Validate) != 0)
+                {
+                    vmwareValidateCalls++;
+                    // Reject SetVirtual when any path lacks VirtualPath flag and AllowChanges is off
+                    if ((flags & SetVirtual) != 0 && (flags & AllowChanges) == 0 && paths.Any(p => (p.Flags & VirtualPath) == 0))
+                        return 87;
+                }
+                if ((flags & Apply) != 0) { appliedFlags = flags; appliedPaths = paths; }
+                return 0;
+            },
+            () => vmwareAfter,
+            () => { });
+        Check(vmwareNormRemoved && vmwareValidateCalls == 2 && (appliedFlags & AllowChanges) == 0 &&
+            appliedPaths.Length == 2 && appliedPaths.All(p => (p.Flags & (Active | VirtualPath)) == (Active | VirtualPath)) &&
+            appliedPaths.Any(p => p.Target.Id == 1) && appliedPaths.Any(p => p.Target.Id == 2),
+            "Dual-physical VMware SVGA: VirtualPath normalization resolves Win32 87 without AllowChanges while keeping both physical displays");
+
+        // 3. VMware / strict driver where all non-AllowChanges validate calls return 87 -> protected AllowChanges fallback succeeds
+        appliedFlags = 0;
+        appliedPaths = null;
+        appliedModes = null;
+        bool vmwareFallbackRemoved = vmwareLayout.RemoveTargetsCore(vmwareKeys, () => true,
+            (pathCount, paths, modeCount, modes, flags) => {
+                if ((flags & Validate) != 0 && (flags & AllowChanges) == 0) return 87;
+                if ((flags & Apply) != 0) { appliedFlags = flags; appliedPaths = paths; appliedModes = modes; }
+                return 0;
+            },
+            () => vmwareAfter,
+            () => { });
+        Check(vmwareFallbackRemoved && (appliedFlags & AllowChanges) != 0 &&
+            appliedPaths.Length == 2 && appliedPaths.Any(p => p.Target.Id == 1) && appliedPaths.Any(p => p.Target.Id == 2) &&
+            appliedModes != null && appliedModes[3].X == 1920 && appliedModes[3].Width == 2560 && appliedModes[3].Height == 1440,
+            "Dual-physical fallback: AllowChanges keeps exact modes and both physical displays intact");
+
+        // 4. Hard guard: passing a physical secondary key is rejected before SetDisplayConfig
+        int blockedCalls = 0;
+        bool rejectedPhysical = false;
+        try
+        {
+            var physicalSecondaryKey = stdLayout.Targets.Single(t => t.TargetId == 2).Key;
+            stdLayout.RemoveTargetsCore(new HashSet<string>(new[] { physicalSecondaryKey }, StringComparer.Ordinal),
+                () => true, (a, b, c, d, e) => { blockedCalls++; return 0; }, () => vmwareAfter, () => { });
+        }
+        catch (InvalidOperationException) { rejectedPhysical = true; }
+        Check(rejectedPhysical && blockedCalls == 0,
+            "Dual-physical hard guard: refuses removal key targeting physical secondary before SetDisplayConfig");
+
+        // 5. Post-apply physical-display disappearance guard triggers restore and throws
+        var missingSecondaryAfter = new Ccd.DesktopLayout(
+            new[] { CcdPath(1, Active | VirtualPath, 0x1ffff, 0xffff) },
+            new[] {
+                new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080 },
+                new Ccd.Mode { Type = 1, Adapter = 1, Id = 1, Width = 1920, Height = 1080, X = 0, Y = 0 }
+            },
+            s => @"\\.\DISPLAY" + s.Id,
+            t => new Ccd.TargetName { FriendlyName = "Physical 1", DevicePath = "physical-1" },
+            t => null);
+        int restorePathCount = 0;
+        bool abortedOnMissingPhysical = false;
+        try
+        {
+            vmwareLayout.RemoveTargetsCore(vmwareKeys, () => true,
+                (pathCount, paths, modeCount, modes, flags) => {
+                    if ((flags & Validate) != 0 && (flags & AllowChanges) == 0) return 87;
+                    if ((flags & Apply) != 0 && pathCount == 4) restorePathCount = (int)pathCount;
+                    return 0;
+                },
+                () => missingSecondaryAfter,
+                () => { });
+        }
+        catch (InvalidOperationException) { abortedOnMissingPhysical = true; }
+        Check(abortedOnMissingPhysical && restorePathCount == 4,
+            "Dual-physical post-apply guard: detects missing physical secondary and attempts original topology restore");
+
+        // 6. Window recovery boundary: never moves windows located on physical primary or physical secondary
+        var desktopRects = new[] {
+            new KeyValuePair<string, Rectangle>(@"\\.\DISPLAY1", new Rectangle(0, 0, 1920, 1080)),
+            new KeyValuePair<string, Rectangle>(@"\\.\DISPLAY2", new Rectangle(1920, 0, 2560, 1440)),
+            new KeyValuePair<string, Rectangle>(@"\\.\DISPLAY10", new Rectangle(4480, 0, 1920, 1080))
+        };
+        var removedSources = new HashSet<string>(new[] { @"\\.\DISPLAY10" }, StringComparer.OrdinalIgnoreCase);
+        Check(!ScreenArrangement.ShouldRecoverWindow(new Rectangle(100, 100, 800, 600), desktopRects, removedSources) &&
+            !ScreenArrangement.ShouldRecoverWindow(new Rectangle(2100, 100, 1200, 800), desktopRects, removedSources) &&
+            ScreenArrangement.ShouldRecoverWindow(new Rectangle(4600, 100, 800, 600), desktopRects, removedSources),
+            "Window recovery boundary: rescues only removed virtual display windows, never physical secondary windows");
+    }
+
     private static void CheckProbe()
     {
         var cache = new DisplayPaths.TopologyCache();
@@ -269,6 +441,7 @@ internal static class P1Checks
         }
         CheckTargetTopology(new JavaScriptSerializer());
         CheckCcdModeIndexes();
+        CheckOrphanRemovalPhysicalSafety();
         CheckProbe();
         string file = Path.Combine(args[0], "fixture.log");
         File.WriteAllText(file, "Info: Found encoder NVENC private=secret-fixture\nError: encoder AMF failed C:\\Users\\private-user\n");

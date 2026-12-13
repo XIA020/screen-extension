@@ -1289,6 +1289,13 @@ internal sealed class ControlPanel : IDisposable
         {
             ReplyError(response, 503, "device_network_unavailable", "暂时无法访问设备所在网络。");
         }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            int code = error.NativeErrorCode;
+            NearbyDevices.LogReconnect("display/device action Win32 error " + code);
+            ReplyError(response, 500, "display_config_error_" + code,
+                "Windows 显示配置操作失败（Win32 错误码 " + code + "），请刷新后重试或在 Windows 显示设置中检查副屏状态。");
+        }
     }
 
     private bool HasStreamForUpdate()

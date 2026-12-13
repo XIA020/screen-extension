@@ -332,6 +332,11 @@ function Remove-PurgeLocalData([string]$LocalDir) {
 }
 
 function Invoke-AppPurge {
+    $emitProgress = {
+        param([int]$Pct, [string]$Msg)
+        if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) { Write-SetupProgress $Pct $Msg }
+    }
+    & $emitProgress 5 '正在校验安装目录与卸载权限…'
     if (!('TabletDisplayCleanupPath' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs') }
     $record = Read-CleanupRecord
     $hadRecord = [bool]$record
@@ -347,7 +352,11 @@ function Invoke-AppPurge {
     $legacyExe = if ($legacy) { Get-ServiceExecutablePath $legacy.PathName }
     $legacyUsesApp = $legacyExe -and $legacyExe.StartsWith($app + '\', [StringComparison]::OrdinalIgnoreCase)
     $setupPath = Join-Path $app 'TabletDisplay-Setup.exe'
-    $registered = $registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f $setupPath)
+    $registered = if (Get-Command Test-OwnedUninstallRegistration -ErrorAction SilentlyContinue) {
+        Test-OwnedUninstallRegistration $registration $app
+    } else {
+        $registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f $setupPath)
+    }
     $known = $record -or $serviceOwned -or $registered
     $trustedRuntimePurge = $hadRecord -or $serviceOwned
     if (!$known -and $registration) { $script:cleanupRemainders.Add('无法核实的卸载注册表条目') }
@@ -366,6 +375,7 @@ function Invoke-AppPurge {
         if ($service -and !$serviceOwned -and (Get-ServiceExecutablePath $service.PathName).StartsWith($app + '\',[StringComparison]::OrdinalIgnoreCase)) {
             throw 'TD_CLEANUP_SERVICE（同名服务仍引用产品目录，请核对服务路径）。'
         }
+        & $emitProgress 15 '正在停止后台串流服务与控制台进程…'
         if ($serviceOwned) {
             Set-ProductServiceState Stop
             Set-ProductServiceState Delete
@@ -379,9 +389,12 @@ function Invoke-AppPurge {
         Stop-ProcessesAtPaths -ProcessName 'sunshine.exe' -ExactPaths @(
             (Join-Path $productRoot 'sunshine.exe'),(Join-Path $app 'audio-capture-host\sunshine.exe')
         )
+        & $emitProgress 30 '正在移除可选插件、防火墙规则与计划任务…'
         Set-ProductFirewallRules (Get-ProductPortNumbers 48989) -Remove
         Remove-PurgeIntegrations
+        & $emitProgress 45 '正在清理程序文件与运行态配置…'
         if ($appExists) { Remove-PurgeAppFiles -TrustedRuntime:$trustedRuntimePurge }
+        & $emitProgress 60 '正在清理当前用户缓存、日志与配对数据…'
         if ($user -and (!$record.localUser -or $user -eq $record.localUser)) {
             if ($trustedRuntimePurge) {
                 Remove-PurgeLocalData $local
@@ -393,6 +406,7 @@ function Invoke-AppPurge {
         Remove-PurgePath $logs -EmptyDirectory
         if (Test-Path -LiteralPath $logs) { $script:cleanupRemainders.Add('ProgramData\TabletDisplay 中无法识别的文件') }
         # Run driver removal before removing the last entry point. Preserve drivers while a legacy host may use them.
+        & $emitProgress 75 '正在卸载本软件独占安装的虚拟声卡与虚拟显示驱动…'
         if (!$legacy) {
             Invoke-CableWithLock {
                 param($ignored)
@@ -400,8 +414,12 @@ function Invoke-AppPurge {
             } $app
             Remove-PurgeDriver 'display' $record
         } else { $script:cleanupRemainders.Add('虚拟显示和音频驱动；现有 Sunshine 可能仍在使用') }
+        & $emitProgress 90 '正在清理系统卸载注册表与安装目录…'
         $setup = Join-Path $app 'TabletDisplay-Setup.exe'
-        if ($registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f $setup)) {
+        if ((Get-Command Test-OwnedUninstallRegistration -ErrorAction SilentlyContinue) -and (Test-OwnedUninstallRegistration $registration $app)) {
+            Remove-AppUninstallRegistration
+            if ((Get-AppUninstallRegistration).InstallLocation -eq $app) { throw 'TD_CLEANUP_REGISTRY（卸载注册表仍存在）。' }
+        } elseif ($registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f $setup)) {
             Remove-AppUninstallRegistration
             if ((Get-AppUninstallRegistration).InstallLocation -eq $app) { throw 'TD_CLEANUP_REGISTRY（卸载注册表仍存在）。' }
         } elseif ($registration) { $script:cleanupRemainders.Add('卸载注册表中的未知或旧版条目') }
@@ -434,6 +452,7 @@ function Invoke-AppPurge {
         return 13
     }
     if ($record) { Clear-CleanupRecord }
+    & $emitProgress 100 '彻底卸载已完成'
     return 0
 }
 
