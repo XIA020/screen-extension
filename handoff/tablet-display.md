@@ -164,3 +164,28 @@
 - 以上均为离线隔离与受控夹具验证，**不得代替真实系统环境结论**。
 - 未验收项：真实 UAC 提权流程、真实 `HKLM` 注册表与 `%ProgramFiles%` 管理员 ACL 写验、真实 MttVDD / VB-CABLE 驱动安装及 PnP 全类枚举与重启恢复、真实 6 角色音频默认设备恢复、虚拟摄像头 COM 注册、宿主机旧原型 `D:\Projects\TabletDisplayLauncher` 实操 `Update-Prototype.ps1` 升级、正式签名与安卓覆盖安装、以及 REDMI K Pad / MatePad / GT6 横竖屏与错误码对话框真机实测。
 - 残余风险：隔离模式未执行真实 `pnputil` / `Get-PnpDevice` / 系统重启边界；安卓 APK 未签名不能直接覆盖正式签名包；旧原型升级后生成的 `.panel-backup-<id>` 备份目录需用户在确认正常后人工清理。
+
+## 2026-12-13 屏幕扩展 0.4.2 复核缺陷收口（feedback-m1-l3-polish 第 1 代）
+
+- Windows 台式机，独立工作树 `F:/orca/workspaces/TabletDisplayLauncher/feedback-v042`，分支 `XIA020/feedback-v042`，基线提交 `2f1aa80`，收口代码提交 `002b925478a6`。规则 `2026-12-05.1`，协调 `run_29651f7f4a8a`，工单 `task_94bf546d08ae`，派发 `ctx_d5cae5afd0cd`。主工作区 `F:/Workspace/Apps/TabletDisplayLauncher` 保持只读，`out/review/` 原证据完整未动；未触碰宿主机真实安装、ACL、服务、驱动、配对或注册表，未发布、未推送。
+- 收口要点：
+  1. **中危 M1（彻底卸载运行态白名单清理与文案对齐）**：
+     - 普通卸载保持既有策略（仅删哈希核验的产品程序文件，保留配对、配置、日志及未知文件）。
+     - 彻底卸载（`--purge`）在通过 `Assert-SafeAppDirectory`、`Assert-PurgeTree`、归属记录/受管服务核验（`$trustedRuntimePurge = $hadRecord -or $serviceOwned`，纯旧注册表 `legacy` 不授权删除）以及 `CleanupPath.cs` 锁定句柄/单硬链接/无重解析点检查的前提下，对受管目录、`live-audio-host\config\`、`ProgramData\TabletDisplay`、`%LOCALAPPDATA%\TabletDisplay` 与 `%TEMP%\TabletDisplay-(Update|Camera|MicAddon)-<32hex>` 下严格白名单运行态产品资产与下载缓存提供逐文件受控删除；覆盖升级同步刷新 `VirtualAdapterTask.exe` 并始终记录 `toolHash`，静态程序文件仍严格按 SHA-256 核验，任何未知文件、替换二进制均保留并输出 `TD_RETAINED:`（退出 `13`），硬链接/目录联接直接拦截（退出 `1`）。
+     - 同步对齐 `installer/Setup.cs`（第 122 行）彻底卸载确认框与 `installer/README.md`（第 17 行）说明。
+  2. **低危 L3（安装前 MttVDD 仅认在线设备）**：`installer/Purge.ps1` 的 `Get-MttDevices` 增加 `-PresentOnly` 开关，`installer/Install.ps1` 安装前入口改用 `Get-MttDevices -PresentOnly`（避免非在线残留 PnP 记录导致跳过安装）；卸载与 `Test-ExclusiveInf` 仍扫描全类含非在线设备。
+  3. **低危 L6**：`tablet-client/app/src/main/java/com/limelight/PcView.java`（第 636–656 行）提取 `boolean authRejected` 消除重复 401 判断，在保持 `reuseOnly`/`newlyPaired`/`serverCert==null` 仍能正确回报 `TD_ANDROID_AUTH` 的前提下保持行为完全等价。
+  4. **低危 L1 & L2**：统一生成 `out/remediation/results.log`，记录被验 `-Setup` 绝对路径、SHA-256 及全部 12 项回归脚本名称、退出码与对应日志路径。
+
+### 收口构建与回归证据（`out/remediation`）
+
+- Windows 安装包：`out/remediation/TabletDisplay-Setup.exe`（`51,911,168` 字节，载荷 `build-info.txt` 为 `002b925478a6`，SHA-256 `DEFF74EDF639DF3796EBAAAD2DAAE4A973050FE1A0E3F1E265F032ECA23B710F`）。
+- 旧原型非提权更新脚本：`out/remediation/Update-Prototype.ps1`（`5,059` 字节，SHA-256 `B6476888453D5B2E1E72DDB59BBF5BD0FC673C55231079E4DFE427389E4F24DA`）。
+- 安卓未签名 APK：`out/remediation/TabletDisplay-Android-12.12-unsigned.apk`（`6,784,894` 字节，12.12 / 325，SHA-256 `74E773AD24EA3E3DF60BAEACFE663065D63A82E648489552918CA7D337C9F018`）。
+- 校验清单：`out/remediation/SHA256SUMS.txt`（三项逐条一致）；回归总表：`out/remediation/results.log`（12 / 12 全部退出 `0`）。
+- 新增回归（`stage2b/Check-Feedback.ps1`）：`upgradePurge`（0.4.1 升级态 `$freshInstall=false` → 生成全套运行态日志/配对/私钥/用户设置/下载缓存 → 彻底卸载退出 `0` 全清）、`upgradePurgeRetain`（同场景混入未知文件与替换二进制 → 退出 `13` + `TD_RETAINED:` 且保留未知/替换文件、清理白名单运行态资产）、`upgradePurgeLink`（同场景在运行态日志放硬链接及在 `second-display` 放目录联接 → 退出 `1` 且外部目标完好）、`ghostDisplay`（存在非在线残留 MttVDD 时正常安装并写入独占归属，彻底卸载移除独占设备同时保留非在线残留并返回 `13`）。
+
+### 仍须授权后隔离/真机验收项
+
+- 以上结论均基于隔离夹具与离线回归，**不得替代真实系统环境结论**。
+- 仍须真机/授权隔离机验证：真实 UAC 提权、`%ProgramFiles%` / `HKLM` 真实管理员 ACL（含 `Assert-CleanupWriterAcl` 在真机上的实测）、真实 MttVDD 非在线残留 PnP 实况与 `pnputil` 重启恢复、VB-CABLE 与 6 角色音频默认设备恢复、虚拟摄像头 COM 注册、宿主机旧原型 `D:\Projects\TabletDisplayLauncher` 实操 `Update-Prototype.ps1`、两端正式签名与安卓覆盖安装、以及 REDMI K Pad / MatePad / GT6 横竖屏与错误码对话框真机实测。
