@@ -55,9 +55,17 @@ function Get-DeviceInf($Device) {
     $property.Data
 }
 
-function Get-MttDevices {
-    if ($isolatedBase) { (Read-StandinState).displayDevices | Where-Object { $_ }; return }
-    try { $devices = @(Get-PnpDevice -Class Display -ErrorAction Stop) }
+function Get-MttDevices([switch]$PresentOnly) {
+    if ($isolatedBase) {
+        $devices = @((Read-StandinState).displayDevices | Where-Object { $_ })
+        if ($PresentOnly) {
+            return @($devices | Where-Object { !($_.PSObject.Properties['Present'] -and $null -ne $_.Present -and !$_.Present) })
+        }
+        return $devices
+    }
+    $pnpArgs = @{ Class = 'Display'; ErrorAction = 'Stop' }
+    if ($PresentOnly) { $pnpArgs.PresentOnly = $true }
+    try { $devices = @(Get-PnpDevice @pnpArgs) }
     catch {
         if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }
         throw
@@ -241,8 +249,8 @@ function Save-AppInventory([bool]$Fresh) {
         Save-InstalledFile $rec secretHash (Join-Path $app 'pairing-secret')
         Save-InstalledFile $rec appsHash (Join-Path $productRoot 'config\apps.json')
         Save-InstalledFile $rec configHash (Join-Path $productRoot 'config\sunshine.conf')
-        Save-InstalledFile $rec toolHash (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe')
     }
+    Save-InstalledFile $rec toolHash (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe')
     Save-InstalledFile $rec profileHash (Join-Path $app 'managed.json')
     if ($InstallerSource) { Save-InstalledFile $rec setupHash $InstallerSource }
     Write-CleanupRecord $rec
@@ -256,9 +264,77 @@ function Remove-VerifiedFile([string]$Path,[string]$Digest) {
     }
 }
 
+function Remove-PurgeRuntimeFile([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $script:cleanupRemainders.Add("预期文件实为目录 $Path")
+        return
+    }
+    if (![TabletDisplayCleanupPath]::Check($Path, $false, $true)) {
+        $script:cleanupRemainders.Add("无法安全清理运行态文件 $Path")
+    }
+}
+
+function Remove-PurgeRuntimeFiles([string]$Root, [string[]]$Names) {
+    if (![TabletDisplayCleanupPath]::Check($Root, $true, $false)) { return }
+    foreach ($name in $Names) { Remove-PurgeRuntimeFile (Join-Path $Root $name) }
+}
+
+function Remove-PurgeLogs([string]$Root) {
+    if (![TabletDisplayCleanupPath]::Check($Root, $true, $false)) { return }
+    foreach ($entry in Get-ChildItem -LiteralPath $Root -Force) {
+        if ($entry.Name -match '^(?:sunshine(?:-install)?|service|reconnect|installer-status)\.log(?:\.\d+)?$') {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'TD_CLEANUP_PATH（检测到目录联接或链接，已停止）。'
+            }
+            Remove-PurgeRuntimeFile $entry.FullName
+        }
+    }
+}
+
+function Remove-PurgeCredentials([string]$CredentialsDir) {
+    if (![TabletDisplayCleanupPath]::Check($CredentialsDir, $true, $false)) { return }
+    Remove-PurgeRuntimeFiles $CredentialsDir @('cacert.pem','cakey.pem','http-state.json','sunshine_state.json')
+    Remove-PurgePath $CredentialsDir -EmptyDirectory
+}
+
+function Remove-SecondaryData([string]$Root) {
+    if (![TabletDisplayCleanupPath]::Check($Root, $true, $false)) { return }
+    $capture = Join-Path $Root 'audio-capture'
+    $targets = @($Root)
+    if (Test-Path -LiteralPath $capture) {
+        if ([TabletDisplayCleanupPath]::Check($capture, $true, $false)) {
+            $targets += $capture
+            foreach ($dir in Get-ChildItem -LiteralPath $capture -Directory -Force) {
+                if ($dir.Name -match '^primary-identity-[a-f0-9]{32}$') {
+                    if ([TabletDisplayCleanupPath]::Check($dir.FullName, $true, $false)) { $targets += $dir.FullName }
+                }
+            }
+        }
+    }
+    Remove-PurgeRuntimeFiles $Root @('runtime.json','capture-target.json')
+    foreach ($target in ($targets | Sort-Object Length -Descending)) {
+        Remove-PurgeRuntimeFiles $target @('certificate.pem','certificate-key.pem','state.json','sunshine.conf','pairing-secret','apps.json')
+        Remove-PurgeLogs $target
+        Remove-PurgePath $target -EmptyDirectory
+    }
+}
+
+function Remove-PurgeLocalData([string]$LocalDir) {
+    if (![TabletDisplayCleanupPath]::Check($LocalDir, $true, $false)) { return }
+    Remove-PurgeRuntimeFiles $LocalDir @(
+        'audio-follow.json','mic-addon-settings.json','mic-tls-identity.dpapi',
+        'primary-target','existing-pairing-access','device-names.json',
+        'device-slots.json','mic-return.log','reconnect.log'
+    )
+    Remove-SecondaryData (Join-Path $LocalDir 'second-display')
+    Remove-PurgePath $LocalDir -EmptyDirectory
+}
+
 function Invoke-AppPurge {
     if (!('TabletDisplayCleanupPath' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs') }
     $record = Read-CleanupRecord
+    $hadRecord = [bool]$record
     if ($record.restartBoot -and $record.restartBoot -eq (Get-CableBoot)) { return 3010 }
     if ($record.pendingDisplay) { Resolve-DisplayInstall; $record = Read-CleanupRecord }
     $appExists = [TabletDisplayCleanupPath]::Check($app, $true, $false)
@@ -273,6 +349,7 @@ function Invoke-AppPurge {
     $setupPath = Join-Path $app 'TabletDisplay-Setup.exe'
     $registered = $registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f $setupPath)
     $known = $record -or $serviceOwned -or $registered
+    $trustedRuntimePurge = $hadRecord -or $serviceOwned
     if (!$known -and $registration) { $script:cleanupRemainders.Add('无法核实的卸载注册表条目') }
     if (!$known -and $service) { $script:cleanupRemainders.Add('同名服务 TabletDisplayHostService') }
     if ($legacy -and !$legacyUsesApp) { $script:cleanupRemainders.Add('原有 Sunshine 服务与其配置；请使用其自己的卸载入口') }
@@ -304,11 +381,15 @@ function Invoke-AppPurge {
         )
         Set-ProductFirewallRules (Get-ProductPortNumbers 48989) -Remove
         Remove-PurgeIntegrations
-        if ($appExists) { Remove-PurgeAppFiles }
+        if ($appExists) { Remove-PurgeAppFiles -TrustedRuntime:$trustedRuntimePurge }
         if ($user -and (!$record.localUser -or $user -eq $record.localUser)) {
-            Remove-PurgeDownloads
+            if ($trustedRuntimePurge) {
+                Remove-PurgeLocalData $local
+                Remove-PurgeDownloads
+            }
             if (Test-Path -LiteralPath $local) { $script:cleanupRemainders.Add('当前用户的 TabletDisplay 目录中无法识别的文件') }
         } else { $script:cleanupRemainders.Add('原桌面账户的配对、缓存和下载暂存；请登录原账户后重试') }
+        if ($trustedRuntimePurge) { Remove-PurgeLogs $logs }
         Remove-PurgePath $logs -EmptyDirectory
         if (Test-Path -LiteralPath $logs) { $script:cleanupRemainders.Add('ProgramData\TabletDisplay 中无法识别的文件') }
         # Run driver removal before removing the last entry point. Preserve drivers while a legacy host may use them.
@@ -371,25 +452,47 @@ function Remove-PurgeDownloads {
     if (![TabletDisplayCleanupPath]::Check($temp,$true,$false)) { return }
     foreach ($dir in Get-ChildItem -LiteralPath $temp -Directory -Force -Filter 'TabletDisplay-*') {
         if ($dir.Name -notmatch '^TabletDisplay-(Update|Camera|MicAddon)-[a-f0-9]{32}$') { continue }
+        if (![TabletDisplayCleanupPath]::Check($dir.FullName,$true,$false)) { continue }
+        $names = switch ($Matches[1]) {
+            Update { @('TabletDisplay-Setup.exe','TabletDisplay-Setup-win-x64.exe','SHA256SUMS.txt') }
+            Camera { @('TabletDisplay-VirtualCamera-win-x64.zip') }
+            MicAddon { @('TabletDisplay-VirtualMic-win-x64.zip') }
+        }
+        Remove-PurgeRuntimeFiles $dir.FullName $names
+        Remove-PurgePath $dir.FullName -EmptyDirectory
         if (Test-Path -LiteralPath $dir.FullName) { $script:cleanupRemainders.Add('临时下载目录中的未知文件') }
     }
 }
 
-function Remove-PurgeAppFiles {
+function Remove-PurgeAppFiles([switch]$TrustedRuntime) {
     $source = Join-Path $PSScriptRoot 'app'
     $rec = Read-CleanupRecord
     foreach ($file in Get-ChildItem -LiteralPath $source -File -Force) {
         Remove-VerifiedFile (Join-Path $app $file.Name) (Get-FileHash -LiteralPath $file.FullName).Hash
     }
-    Remove-VerifiedFile (Join-Path $app 'managed.json') $rec.profileHash
+    if ($Purge -and $TrustedRuntime) {
+        Remove-PurgeRuntimeFiles $app @(
+            'managed.json','pairing-secret','vb-cable-device.json','existing-sunshine.json',
+            'device-names.json','audio-follow.json','device-slots.json',
+            'virtual-camera-addon.lock','virtual-mic-addon.lock'
+        )
+    } else {
+        Remove-VerifiedFile (Join-Path $app 'managed.json') $rec.profileHash
+    }
     Remove-VerifiedFile (Join-Path $app 'VirtualAdapterTask.exe') $rec.toolHash
     if ($Purge) {
-        Remove-VerifiedFile (Join-Path $app 'pairing-secret') $rec.secretHash
-        Remove-VerifiedFile (Join-Path $app 'vb-cable-device.json') $rec.cableReceiptHash
         $config = Join-Path $productRoot 'config'
-        Remove-VerifiedFile (Join-Path $config 'sunshine.conf') $rec.configHash
-        Remove-VerifiedFile (Join-Path $config 'apps.json') $rec.appsHash
-        if ($rec.freshApp) { Remove-PurgePath (Join-Path $config 'credentials') -EmptyDirectory }
+        if ($TrustedRuntime) {
+            Remove-PurgeRuntimeFiles $config @('sunshine.conf','sunshine_state.json','apps.json')
+            Remove-PurgeLogs $config
+            Remove-PurgeCredentials (Join-Path $config 'credentials')
+        } else {
+            Remove-VerifiedFile (Join-Path $app 'pairing-secret') $rec.secretHash
+            Remove-VerifiedFile (Join-Path $app 'vb-cable-device.json') $rec.cableReceiptHash
+            Remove-VerifiedFile (Join-Path $config 'sunshine.conf') $rec.configHash
+            Remove-VerifiedFile (Join-Path $config 'apps.json') $rec.appsHash
+            if ($rec.freshApp) { Remove-PurgePath (Join-Path $config 'credentials') -EmptyDirectory }
+        }
         Remove-PurgePath $config -EmptyDirectory
     }
     $hostSource = Join-Path $source 'live-audio-host'

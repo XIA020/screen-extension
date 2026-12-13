@@ -29,7 +29,7 @@ catch { Confirm ($script:attempts -eq 3 -and $_ -match 'TD_MTT_PIPE_UNAVAILABLE'
 try { Initialize-MttTargets {1} {} {}; throw 'missing failure' }
 catch { Confirm ($_ -match 'TD_MTT_TARGETS_MISSING') 'missing target' }
 $purge = @('-Uninstall','-Purge','-ConfirmPurge')
-foreach ($case in 'clean','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','foreignClass','hardlink','orphan','abnormal') {
+foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink','ghostDisplay','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','foreignClass','hardlink','orphan','abnormal') {
     $box = (New-Item -ItemType Directory -Path (Join-Path $lab $case)).FullName
     $statePath = Join-Path $box 'standin-state.json'
     $app = Join-Path $box 'ProgramFiles\TabletDisplay'
@@ -107,9 +107,83 @@ foreach ($case in 'clean','retain','restart','failure','forged','junction','occu
         $secondary = "$box\LocalAppData\TabletDisplay\second-display"
         $null = New-Item -ItemType Directory -Path "$secondary\audio-capture" -Force
         'fixture' | Set-Content "$secondary\state.json","$secondary\audio-capture\sunshine.conf"
-        Run-Case 13 $purge
-        Confirm ((Test-Path "$secondary\state.json") -and (Test-Path "$temp\TabletDisplay-Setup.exe")) 'unverified data and downloads preserved'
+        Run-Case 0 $purge
+        Confirm (!(Test-Path "$box\LocalAppData\TabletDisplay") -and !(Test-Path $temp)) 'whitelisted secondary data and downloads removed'
         Confirm (!(Test-Path $app) -and !(Read-State).productService -and !(Read-State).firewallRules) 'clean app files and integrations removed'
+        continue
+    }
+    if ($case -in 'upgradePurge','upgradePurgeRetain','upgradePurgeLink') {
+        Save @{boot='1';osBuild=26100;simulateDisplay=$false}
+        $install = @('-InstallerSource',$Setup)
+        Run-Case 0 $install
+        # Simulate upgrading from 0.4.1 (no cleanupRecord, older panel & VirtualAdapterTask.exe, freshInstall = false)
+        Copy-Item $OldPanel "$app\CameraPreview.exe" -Force
+        'old-041-tool' | Set-Content "$app\VirtualAdapterTask.exe"
+        $pre = Read-State
+        $pre.cleanupRecord = $null
+        Save $pre
+        Run-Case 0 $install
+        $upgraded = Read-State
+        Confirm ($upgraded.cleanupRecord -and !$upgraded.cleanupRecord.freshApp) '0.4.1 upgrade records non-fresh cleanup ownership'
+        # Populate whitelisted runtime product assets across app, config, logs, LocalAppData, and Temp downloads
+        $cfgDir = "$app\live-audio-host\config"
+        $null = New-Item -ItemType Directory -Path "$cfgDir\credentials","$box\ProgramData\TabletDisplay","$box\LocalAppData\TabletDisplay\second-display\audio-capture" -Force
+        'runtime' | Set-Content "$app\pairing-secret","$app\vb-cable-device.json","$app\device-names.json","$app\audio-follow.json","$app\device-slots.json","$app\existing-sunshine.json"
+        'runtime' | Set-Content "$cfgDir\sunshine.conf","$cfgDir\apps.json","$cfgDir\sunshine_state.json","$cfgDir\sunshine.log","$cfgDir\sunshine.log.1","$cfgDir\service.log","$cfgDir\service.log.1"
+        'cert' | Set-Content "$cfgDir\credentials\cacert.pem","$cfgDir\credentials\cakey.pem","$cfgDir\credentials\http-state.json"
+        'log' | Set-Content "$box\ProgramData\TabletDisplay\sunshine.log","$box\ProgramData\TabletDisplay\service.log"
+        'local' | Set-Content "$box\LocalAppData\TabletDisplay\audio-follow.json","$box\LocalAppData\TabletDisplay\device-names.json","$box\LocalAppData\TabletDisplay\device-slots.json","$box\LocalAppData\TabletDisplay\primary-target","$box\LocalAppData\TabletDisplay\reconnect.log"
+        'sec' | Set-Content "$box\LocalAppData\TabletDisplay\second-display\state.json","$box\LocalAppData\TabletDisplay\second-display\audio-capture\sunshine.conf","$box\LocalAppData\TabletDisplay\second-display\audio-capture\certificate-key.pem"
+        $dlDir = Join-Path $box ('Temp\TabletDisplay-Update-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $dlDir -Force
+        'dl' | Set-Content "$dlDir\TabletDisplay-Setup.exe","$dlDir\SHA256SUMS.txt"
+        if ($case -eq 'upgradePurge') {
+            Run-Case 0 $purge
+            Confirm (!(Test-Path $app) -and !(Test-Path "$box\LocalAppData\TabletDisplay") -and
+                !(Test-Path "$box\ProgramData\TabletDisplay") -and !(Test-Path $dlDir) -and
+                !(Read-State).productService -and !(Read-State).cleanupRecord) 'upgraded runtime assets fully purged with exit 0'
+        } elseif ($case -eq 'upgradePurgeRetain') {
+            'user' | Set-Content "$app\user-note.txt","$box\LocalAppData\TabletDisplay\user-custom.txt","$dlDir\user-extra.txt"
+            'replaced-bin' | Set-Content "$app\CameraPreview.exe","$app\VirtualAdapterTask.exe"
+            Run-Case 13 $purge
+            Confirm ((Select-String -Quiet "$box\trace.log" -Pattern 'TD_RETAINED:') -and
+                (Get-Content "$app\user-note.txt") -eq 'user' -and
+                (Get-Content "$box\LocalAppData\TabletDisplay\user-custom.txt") -eq 'user' -and
+                (Get-Content "$dlDir\user-extra.txt") -eq 'user' -and
+                (Get-Content "$app\CameraPreview.exe") -eq 'replaced-bin' -and
+                (Get-Content "$app\VirtualAdapterTask.exe") -eq 'replaced-bin' -and
+                !(Test-Path "$app\pairing-secret") -and !(Test-Path "$cfgDir\credentials\cakey.pem") -and
+                !(Test-Path "$cfgDir\sunshine.log.1") -and !(Test-Path "$box\LocalAppData\TabletDisplay\device-names.json")) 'upgraded purge retains unknown files and replaced binaries while cleaning runtime assets'
+        } else {
+            $outside = (New-Item -ItemType Directory -Path "$box\outside" -Force).FullName
+            'keep-secret' | Set-Content "$outside\secret.txt"
+            [IO.File]::Delete("$cfgDir\sunshine.log")
+            $null = New-Item -ItemType HardLink -Path "$cfgDir\sunshine.log" -Target "$outside\secret.txt"
+            Run-Case 1 $purge
+            Confirm ((Get-Content "$outside\secret.txt") -eq 'keep-secret') 'upgraded purge blocks hardlink on runtime log'
+            [IO.File]::Delete("$cfgDir\sunshine.log")
+            Remove-Item "$box\LocalAppData\TabletDisplay\second-display" -Recurse -Force
+            $null = New-Item -ItemType Junction -Path "$box\LocalAppData\TabletDisplay\second-display" -Target $outside
+            Run-Case 1 $purge
+            Confirm ((Get-Content "$outside\secret.txt") -eq 'keep-secret') 'upgraded purge blocks junction on local runtime directory'
+        }
+        continue
+    }
+    if ($case -eq 'ghostDisplay') {
+        $ghost = @{InstanceId='ROOT\MTTVDD\0009';DriverInf='oem9.inf';FirstInstallDate='2025-01-01T00:00:00Z';Present=$false}
+        Save @{boot='1';osBuild=26100;simulateDisplay=$true;displayDevices=@($ghost);displayPackages=@('oem9.inf');driverHashes=@{'oem9.inf'=('C'*64)};faultInjection=@{MttDelay=2;MttRestart=$false;MttMismatch=$false;PurgeDriverExit=0}}
+        Run-Case 0 @('-InstallerSource',$Setup)
+        $afterInstall = Read-State
+        Confirm (@($afterInstall.history -match '^InstallDisplay:ROOT\\MTTVDD\\0000$').Count -eq 1 -and
+            $afterInstall.cleanupRecord.display.deviceId -eq 'ROOT\MTTVDD\0000' -and
+            $afterInstall.cleanupRecord.display.package -eq 'oem17.inf' -and
+            $afterInstall.cleanupRecord.display.evidence -eq 'new-exclusive-v2' -and
+            $afterInstall.displayDevices.Count -eq 2) 'ghost non-present MttVDD does not skip driver install and enrolls new exclusive device'
+        Run-Case 13 $purge
+        $afterPurge = Read-State
+        Confirm ($afterPurge.displayDevices.Count -eq 1 -and $afterPurge.displayDevices[0].InstanceId -eq 'ROOT\MTTVDD\0009' -and
+            $afterPurge.displayPackages.Count -eq 1 -and $afterPurge.displayPackages[0] -eq 'oem9.inf' -and
+            (Select-String -Quiet "$box\trace.log" -Pattern 'TD_RETAINED:')) 'purge removes owned MttVDD while preserving non-present ghost device and package'
         continue
     }
     if ($case -eq 'legacy') {

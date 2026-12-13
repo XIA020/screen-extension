@@ -1723,6 +1723,13 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
         $files += 'TabletDisplay-Setup.exe'
         $sources['TabletDisplay-Setup.exe'] = $InstallerSource
     }
+    $toolSource = Join-Path (Split-Path $Source -Parent) 'VirtualAdapterTask.exe'
+    if ($RegisterUninstall -and (Test-Path -LiteralPath $toolSource -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Target 'VirtualAdapterTask.exe') -PathType Leaf)) {
+        Assert-RegularPath (Join-Path $Target 'VirtualAdapterTask.exe')
+        $files += 'VirtualAdapterTask.exe'
+        $sources['VirtualAdapterTask.exe'] = $toolSource
+    }
     foreach ($name in $files) {
         Assert-RegularPath $sources[$name]
         if (!(Test-Path -LiteralPath $sources[$name] -PathType Leaf)) {
@@ -1905,7 +1912,7 @@ function Initialize-ProductDisplay {
         }
     }
     Resolve-DisplayInstall
-    if (!@(Get-MttDevices).Count) {
+    if (!@(Get-MttDevices -PresentOnly).Count) {
         $rec = Read-CleanupRecord
         if (!$rec) { throw 'TD_MTT_RECORD（无法保存驱动归属，已停止）。' }
         $before = @(Get-MttPackages)
@@ -1916,9 +1923,15 @@ function Initialize-ProductDisplay {
         if ($isolatedBase) {
             $state = Read-StandinState
             $instance = 'ROOT\MTTVDD\0000'
-            $state | Add-Member displayDevices @(@{InstanceId=$instance;DriverInf='oem17.inf';FirstInstallDate=$started}) -Force
+            $existingDevices = @($state.displayDevices | Where-Object { $_ })
+            $state | Add-Member displayDevices (@($existingDevices) + @(@{InstanceId=$instance;DriverInf='oem17.inf';FirstInstallDate=$started;Present=$true})) -Force
             $state | Add-Member displayPackages @($before + 'oem17.inf') -Force
-            $state | Add-Member driverHashes @{'oem17.inf'=$(if ($state.faultInjection.MttMismatch) { 'F'*64 } else { $hash })} -Force
+            $hashes = @{}
+            if ($state.driverHashes) {
+                foreach ($prop in $state.driverHashes.PSObject.Properties) { $hashes[$prop.Name] = $prop.Value }
+            }
+            $hashes['oem17.inf'] = if ($state.faultInjection.MttMismatch) { 'F'*64 } else { $hash }
+            $state | Add-Member driverHashes $hashes -Force
             $restart = $state.faultInjection.MttRestart
             Write-StandinState $state
             Add-StandinHistory "InstallDisplay:$instance"

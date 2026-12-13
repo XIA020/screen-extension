@@ -119,7 +119,7 @@ internal static class Setup
                     if (mode == DialogResult.Cancel) return 1223;
                     purge = mode == DialogResult.No;
                 }
-                if (purge && MessageBox.Show("彻底卸载将永久删除产品配对、设置、日志、缓存、插件及可确认独占的设备和驱动包。其他账户和归属不明的内容将保留。请先备份并断开串流。\n\n确认彻底卸载？",
+                if (purge && MessageBox.Show("彻底卸载将永久删除本产品的受控程序文件、配对、当前用户设置、产品日志、下载缓存、插件及可确认独占的设备和驱动包。其他账户数据、旧原型目录、未知文件及归属不明的内容将保留并报告。请先备份并断开串流。\n\n确认彻底卸载？",
                     Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return 1223;
             }
 

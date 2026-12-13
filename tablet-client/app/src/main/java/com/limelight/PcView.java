@@ -633,9 +633,9 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 runOnUiThread(() -> {
                     openingDesktop = false;
                     if (!inForeground || managerBinder != binder) return;
-                    if (!reuseOnly && !newlyPaired && computer.serverCert != null &&
-                            error instanceof HostHttpResponseException &&
-                            ((HostHttpResponseException) error).getErrorCode() == 401) {
+                    boolean authRejected = error instanceof HostHttpResponseException &&
+                            ((HostHttpResponseException) error).getErrorCode() == 401;
+                    if (authRejected && !reuseOnly && !newlyPaired && computer.serverCert != null) {
                         if (confirmed) {
                             LimeLog.warning(diagnostic("TD_ANDROID_AUTH"));
                             doPair(computer, invitationKey);
@@ -647,10 +647,10 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                                     .show();
                         }
                     } else {
-                        failurePreview(error instanceof HostHttpResponseException &&
-                                ((HostHttpResponseException) error).getErrorCode() == 401 ?
-                                "TD_ANDROID_AUTH" : "TD_ANDROID_RECONNECT", getString(newlyPaired ?
-                                R.string.tablet_display_paired_connect_failed : R.string.tablet_display_connect_failed)).show();
+                        failurePreview(authRejected ? "TD_ANDROID_AUTH" : "TD_ANDROID_RECONNECT",
+                                getString(newlyPaired ?
+                                        R.string.tablet_display_paired_connect_failed :
+                                        R.string.tablet_display_connect_failed)).show();
                     }
                 });
             }
