@@ -18,8 +18,16 @@
 5. 取消返回 1223。提示占用时退出相关程序，重启后再次运行原包的 `--purge`。3010 须重启再运行，13 表示存在保留项。系统设置启动的自复制卸载器以最后一个窗口的结果为准。若存在未完成的音频恢复事务，先用原账户运行正常安装。
 6. 未获可信记录的旧设备及驱动包、共用 Sunshine、Steam 音频设备、共享运行库、迁移备份及未知文件均需另行核对。请保留仍在使用的组件。确认独占后可通过原厂卸载器或设备管理器处理。检查 `%ProgramFiles%\TabletDisplay`、`%ProgramData%\TabletDisplay` 和原账户的 `%LOCALAPPDATA%\TabletDisplay`，只处理已确认归属的文件。遇到链接、目录权限异常或同名第三方服务应先核对实际路径，勿递归删除或放宽权限。临时自复制卸载器退出后可能留下 `%TEMP%\TabletDisplay-Uninstall-<随机标识>`，核对文件后可手工清理。
 
-## 旧原型原地升级
+## 旧原型原地升级（非提权安全入口）
 
-仅适用于 `D:\Projects\TabletDisplayLauncher` 的已迁移旧原型。它仍由 SunshineService 使用，彻底卸载不会自动删除这个工作目录。先结束串流并备份原目录与原 Sunshine 配置，确认没有另一份受管安装。使用校验过的新版 x64 安装包运行 `TabletDisplay-Setup.exe --release-update`。成功后从原目录打开控制台，检查版本、配对、摄像头及串流。该路径只更新控制台文件，不迁移服务，不创建另一份卸载入口。
+仅适用于 `D:\Projects\TabletDisplayLauncher` 的已迁移旧原型。该目录仍由 `SunshineService` 使用，且其目录及父目录 `D:\Projects` 通常由 RID 500 拥有并允许 `Authenticated Users` 修改，**严禁提权运行 `--release-update` 覆盖该目录，严禁放宽或修改目录 ACL**。彻底卸载不会自动删除这个工作目录。
 
-若出现 `TD_UPDATE_PROTOTYPE` 或 `TD_CLEANUP_ACL`，请管理员核对服务确实指向原目录下的 `live-audio-host\tools\sunshinesvc.exe`、迁移日志阶段为 verified、配置指向原宿主或迁移宿主。目录及父目录应受管理员控制，文件树不得存在链接或普通用户写权限。不要直接接管不明来源的目录或修改日志绕过校验。无法证明来源时保留原版本，先在可信环境恢复已验证的备份。
+1. 先结束所有串流并退出控制台，备份 `D:\Projects\TabletDisplayLauncher` 与原 Sunshine 配置。
+2. 确认没有另一份完整的受管安装（无 `TabletDisplayHostService`、无卸载注册表项；若 `C:\Program Files\TabletDisplay` 仅包含单个辅助文件 `VirtualAdapterTask.exe`，系统会识别为辅助目录而非完整受管安装，升级过程保持该文件不动；若该目录还包含其他文件或受管安装，会以 `TD_UPDATE_CONFLICT` 拒绝）。
+3. 核对下载的新版 `TabletDisplay-Setup.exe` 与官方 `SHA256SUMS.txt` 中的 64 位 SHA-256 散列。
+4. 在**未提权的普通用户 64 位 Windows PowerShell** 中运行新版随附脚本（不要使用管理员权限）：
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File Update-Prototype.ps1 -Setup .\TabletDisplay-Setup.exe -Sha256 <64位SHA-256>`
+5. 按提示核对后输入 `YES` 继续（输入其他内容则取消并返回 `1223`，不改动任何文件）。脚本仅从已校验的安装包载荷中提取并原子替换 `ControlPanel.html` 与 `CameraPreview.exe`，若第二个文件因占用替换失败会自动回滚第一个文件；原文件备份保留在目录内的 `.panel-backup-<随机标识>` 中。
+6. 成功后返回 `11`，服务 `SunshineService`、配对文件、`existing-sunshine.json`、`sunshine.conf` 及 `C:\Program Files\TabletDisplay\VirtualAdapterTask.exe` 均保持原样，不会创建另一份卸载入口。重新从原目录打开控制台并核对版本、配对、摄像头及串流。
+
+若在旧原型内点击控制台更新或对旧原型运行 `--release-update`，程序会直接拒绝并提示 `TD_UPDATE_PROTOTYPE`（或双安装冲突 `TD_UPDATE_CONFLICT`），引导改用上述非提权 `Update-Prototype.ps1`。若出现 `TD_UPDATE_LINK`、`TD_UPDATE_PROFILE`、`TD_UPDATE_HASH`、`TD_UPDATE_USER`、`TD_UPDATE_BUSY` 或 `TD_CLEANUP_ACL`，请先核对路径无目录联接/符号链接、迁移日志与配置完整、安装包散列一致、未提权且控制台已退出，切勿修改日志或放宽权限绕过校验。

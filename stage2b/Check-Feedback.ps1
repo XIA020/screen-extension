@@ -29,7 +29,7 @@ catch { Confirm ($script:attempts -eq 3 -and $_ -match 'TD_MTT_PIPE_UNAVAILABLE'
 try { Initialize-MttTargets {1} {} {}; throw 'missing failure' }
 catch { Confirm ($_ -match 'TD_MTT_TARGETS_MISSING') 'missing target' }
 $purge = @('-Uninstall','-Purge','-ConfirmPurge')
-foreach ($case in 'clean','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype') {
+foreach ($case in 'clean','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','foreignClass','hardlink','orphan','abnormal') {
     $box = (New-Item -ItemType Directory -Path (Join-Path $lab $case)).FullName
     $statePath = Join-Path $box 'standin-state.json'
     $app = Join-Path $box 'ProgramFiles\TabletDisplay'
@@ -55,10 +55,36 @@ foreach ($case in 'clean','retain','restart','failure','forged','junction','occu
         Run-Case 1 @('-ReleaseUpdate','-InstallerSource',$Setup)
         Confirm ((Get-FileHash "$target\CameraPreview.exe").Hash -eq (Get-FileHash $OldPanel).Hash) 'linked prototype refuses elevation'
         [IO.Directory]::Delete($link.FullName)
-        Run-Case 11 @('-ReleaseUpdate','-InstallerSource',$Setup)
-        Confirm ((Get-FileHash "$target\existing-sunshine.json").Hash -eq $profileHash) 'prototype profile byte-identical'
-        Confirm ((Get-FileHash "$target\CameraPreview.exe").Hash -eq (Get-FileHash "$payload\app\CameraPreview.exe").Hash -and
-            (Get-FileHash $cfg).Hash -eq $before -and !(Test-Path $app)) 'production prototype upgraded without config changes'
+        $null = New-Item -ItemType Directory -Path $app -Force
+        'helper' | Set-Content "$app\VirtualAdapterTask.exe"
+        'pair' | Set-Content "$target\pairing-secret"
+        Run-Case 1 @('-ReleaseUpdate','-InstallerSource',$Setup)
+        . "$payload\app\AddonOwnership.ps1"
+        . "$PSScriptRoot\..\installer\Update-Prototype.ps1" -Setup $Setup
+        foreach ($path in $target,(Split-Path $target)) {
+            $acl = Get-Acl -LiteralPath $path
+            $writable = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {
+                $_.IdentityReference.Value -eq 'S-1-5-11' -and ($_.FileSystemRights -band 2) -and $_.AccessControlType -eq 'Allow'
+            })
+            Confirm ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -match '-500$' -and $writable.Count) 'real inherited RID 500 and authenticated user write'
+            try { Assert-CleanupWriterAcl $path; throw 'ACL accepted' } catch { Confirm ($_ -match 'TD_CLEANUP_ACL') 'real ACL rejected' }
+        }
+        $svc = (Read-State).service.PathName
+        $digest = (Get-FileHash $Setup).Hash
+        function Update-Panel($approve) { Invoke-PrototypePanel $target $app $svc $false $Setup $digest $approve }
+        Confirm ((Update-Panel { $false }) -eq 1223) 'cancel before mutation'
+        'other' | Set-Content "$app\managed.json"
+        try { Update-Panel { $true }; throw 'dual accepted' } catch { Confirm ($_ -match 'TD_UPDATE_CONFLICT') 'dual install rejected' }
+        [IO.File]::Delete("$app\managed.json")
+        $lock = [IO.File]::OpenRead("$target\CameraPreview.exe")
+        try { Update-Panel { $true }; throw 'locked update accepted' }
+        catch { Confirm ($_ -match 'Replace' -and (Get-Content "$target\ControlPanel.html") -eq 'old') 'second file failure restores first' }
+        finally { $lock.Dispose() }
+        Confirm ((Update-Panel { $true }) -eq 11) 'prototype panel transaction'
+        Confirm ((Get-FileHash "$target\existing-sunshine.json").Hash -eq $profileHash -and
+            (Get-FileHash "$target\CameraPreview.exe").Hash -eq (Get-FileHash "$payload\app\CameraPreview.exe").Hash -and
+            (Get-FileHash $cfg).Hash -eq $before -and (Get-Content "$app\VirtualAdapterTask.exe") -eq 'helper' -and
+            (Get-Content "$target\pairing-secret") -eq 'pair' -and (Read-State).service.PathName -eq $svc) 'prototype profile pairing service and helper untouched'
         continue
     }
     if ($case -eq 'clean') {
@@ -71,7 +97,7 @@ foreach ($case in 'clean','retain','restart','failure','forged','junction','occu
         $null = New-Item -ItemType Directory -Path $temp -Force
         'download' | Set-Content "$temp\TabletDisplay-Setup.exe"
         $audio = Read-State
-        $audio | Add-Member vbcableDevices @(@{InstanceId='ROOT\MEDIA\0000';HardwareIds=@('VBAudioVACWDM')})
+        $audio | Add-Member vbcableDevices @(@{InstanceId='ROOT\MEDIA\0000';Status='OK';HardwareIds=@('VBAudioVACWDM')})
         Save $audio
         Run-Case 0 @('-InstallerSource',$Setup)
         Confirm ((Read-State).vbcableDevices.Count -eq 1) 'existing audio device bypasses unnecessary protection skip'
@@ -81,73 +107,105 @@ foreach ($case in 'clean','retain','restart','failure','forged','junction','occu
         $secondary = "$box\LocalAppData\TabletDisplay\second-display"
         $null = New-Item -ItemType Directory -Path "$secondary\audio-capture" -Force
         'fixture' | Set-Content "$secondary\state.json","$secondary\audio-capture\sunshine.conf"
-        Run-Case 0 $purge
-        Confirm (!(Test-Path $secondary)) 'secondary credentials and capture removed'
-        $after = Read-State
-        Confirm (!(Test-Path $app) -and !(Test-Path $temp) -and !$after.productService -and !$after.cleanupRecord -and !$after.firewallRules) 'fresh purge postconditions'
-        Run-Case 0 $purge
+        Run-Case 13 $purge
+        Confirm ((Test-Path "$secondary\state.json") -and (Test-Path "$temp\TabletDisplay-Setup.exe")) 'unverified data and downloads preserved'
+        Confirm (!(Test-Path $app) -and !(Read-State).productService -and !(Read-State).firewallRules) 'clean app files and integrations removed'
         continue
     }
-    $null = New-Item -ItemType Directory -Path $app -Force
-    'pair' | Set-Content "$app\pairing-secret"
-    $id = 'ROOT\MTTVDD\0000'
-    $device = @{InstanceId=$id;DriverInf='oem17.inf';FirstInstallDate='2026-12-13'}
-    $owned = @{deviceId=$id;package='oem17.inf';hash=('A'*64);firstInstall=$device.FirstInstallDate}
-    $state = @{boot='1';displayDevices=@($device);displayPackages=@('oem17.inf');driverHashes=@{'oem17.inf'=('A'*64)}
-        cleanupRecord=@{schema=1;display=$owned;restartBoot=$null;localUser='standin'}}
-    switch ($case) {
-        retain { $state.cleanupRecord.display=$null; 'keep' | Set-Content "$app\unknown.txt" }
-        restart { $state.faultInjection=@{PurgeDriverExit=3010} }
-        failure { $state.faultInjection=@{PurgeDriverExit=5} }
-        shared {
-            $state.displayDevices += @{InstanceId='ROOT\MTTVDD\0001';DriverInf='oem17.inf';FirstInstallDate='other'}
-            $state.firewallRules=@(@{Name='TabletDisplay-Product-Companion';Program='C:\ThirdParty.exe'})
-            $state.scheduledTasks=@(@{TaskName='TabletDisplay-SecondDisplay-Enable';Execute='C:\ThirdParty.exe'})
-        }
-        legacy {
-            $state.Remove('cleanupRecord')
-            $state.registry=@{'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'=@{
-                InstallLocation=$app; UninstallString=('"'+$app+'\TabletDisplay-Setup.exe" --uninstall')
-            }}
-        }
-        forged { $owned.hash='B'*64 }
-        junction {
-            $outside = New-Item -ItemType Directory -Path "$box\outside"
-            'keep' | Set-Content "$outside\file"
-            $null = New-Item -ItemType Junction -Path "$app\live-audio-host" -Target $outside.FullName
-        }
+    if ($case -eq 'legacy') {
+        $null = New-Item -ItemType Directory -Path $app -Force
+        'pair' | Set-Content "$app\pairing-secret","$app\CameraPreview.exe","$app\TabletDisplay-Setup.exe"
+        Save @{registry=@{'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'=@{
+            InstallLocation=$app; UninstallString=('"'+$app+'\TabletDisplay-Setup.exe" --uninstall')
+        }}}
+        Run-Case 13 $purge
+        Confirm (@(Get-ChildItem $app).Count -eq 3) 'legacy registration alone cannot authorize file deletion'
+        continue
     }
+    $fault = @{MttDelay=3;MttRestart=($case -eq 'restart');MttMismatch=($case -eq 'mismatch');PurgeDriverExit=0}
+    if ($case -eq 'late') { $fault.MttDelay=30 }
+    $state = @{boot='1';osBuild=26100;simulateDisplay=$true;faultInjection=$fault}
+    if ($case -eq 'audio') { $state.defaultAudioEndpoints=@('a','b','c','d','e','f') }
+    if ($case -eq 'abnormal') { $state.vbcableDevices=@(@{HardwareIds=@('VBAudioVACWDM');Status='Error'}) }
     Save $state
+    $install = @('-InstallerSource',$Setup)
+    if ($case -eq 'restart' -or $case -eq 'late') {
+        if ($case -eq 'restart') { Run-Case 3010 $install; Run-Case 3010 $install; Run-Case 3010 $purge }
+        else { Run-Case 1 $install }
+        $state = Read-State
+        Confirm ($state.cleanupRecord.pendingDisplay.id -and !$state.cleanupRecord.display) 'pending only before evidence'
+        $state.boot='2'
+        $state.faultInjection.MttDelay=2
+        Save $state
+    }
+    if ($case -eq 'abnormal') { Run-Case 21 $install; continue }
+    Run-Case 0 $install
+    $state = Read-State
+    if ($case -eq 'mismatch') {
+        Confirm (!$state.cleanupRecord.display) 'wrong INF never enrolled'
+        Run-Case 13 $purge
+        Confirm ((Read-State).displayDevices.Count -eq 1) 'mismatched INF retains device'
+        continue
+    }
+    Confirm ($state.cleanupRecord.display.package -eq 'oem17.inf' -and @($state.history -match '^InstallDisplay:').Count -eq 1) 'install enrolled exact new device once'
     switch ($case) {
-        {$_ -in 'retain','forged'} {
-            Run-Case 13 $purge
-            Confirm ((Read-State).displayDevices.Count -eq 1 -and ($case -ne 'retain' -or (Test-Path "$app\unknown.txt"))) 'unknown ownership retained'
+        orphan { 'orphan' | Set-Content "$app\vb-cable-device.json"; Run-Case 21 $install }
+        audio {
+            Confirm ($state.cleanupRecord.cable.package -eq 'oem45.inf') 'cable installed and enrolled'
+            Run-Case 0 $purge
+            Confirm (!(Read-State).vbcableDevices -and !(Read-State).vbcablePackages) 'owned cable cleanup'
         }
-        shared {
+        {$_ -in 'ordinary','replaced'} {
+            $null = New-Item -ItemType Directory "$app\virtual-mic","$app\virtual-camera","$app\launch.cmd.new"
+            'keep' | Set-Content "$app\CameraPreview.exe","$app\virtual-mic\mine","$app\virtual-camera\mine","$app\launch.cmd.new\mine"
+            [IO.File]::Delete("$app\launch.cmd")
+            [IO.Directory]::Move("$app\launch.cmd.new","$app\launch.cmd")
+            @{owner='XIA020/screen-extension';sha256=('A'*64)} | ConvertTo-Json | Set-Content "$app\virtual-mic-addon.json","$app\virtual-camera-addon.json"
+            Run-Case 1 @('-UninstallVirtualCameraAddon')
+            Run-Case 1 @('-UninstallVirtualMicAddon')
+            if ($case -eq 'ordinary') { Run-Case 13 @('-Uninstall') } else { Run-Case 13 $purge }
+            foreach ($file in 'CameraPreview.exe','virtual-mic\mine','virtual-camera\mine','launch.cmd\mine') {
+                Confirm ((Get-Content "$app\$file") -eq 'keep') "preserve $file"
+            }
+        }
+        {$_ -in 'retain','forged','shared','foreignClass'} {
+            if ($case -eq 'retain') { $state.cleanupRecord.display=$null }
+            if ($case -eq 'forged') { $state.cleanupRecord.display.hash='B'*64 }
+            $other = @{InstanceId='ROOT\OTHER\0001';DriverInf='oem17.inf';FirstInstallDate='other'}
+            if ($case -eq 'shared') { $state.displayDevices += $other }
+            if ($case -eq 'foreignClass') { $state | Add-Member otherDevices @($other) }
+            $state.firewallRules += @{Name='TabletDisplay-Product-Companion';Program='C:\ThirdParty.exe'}
+            $state | Add-Member scheduledTasks @(@{TaskName='TabletDisplay-SecondDisplay-Enable';Execute='C:\ThirdParty.exe'}) -Force
+            Save $state
             Run-Case 13 $purge
             $after = Read-State
-            Confirm ($after.firewallRules.Count -eq 1 -and $after.scheduledTasks.Count -eq 1 -and
-                $after.displayDevices.Count -eq 2 -and $after.displayPackages.Count -eq 1) 'shared driver and unrelated integrations kept'
+            Confirm ($after.displayDevices.Count -eq $state.displayDevices.Count -and $after.displayPackages.Count -eq 1 -and
+                $after.scheduledTasks.Count -eq 1 -and 'C:\ThirdParty.exe' -in $after.firewallRules.Program) 'unproven or shared device and third party retained'
         }
-        legacy {
-            Run-Case 13 $purge
-            Confirm (!(Test-Path $app) -and (Read-State).displayDevices.Count -eq 1) 'legacy registration identifies files only'
+        {$_ -in 'hardlink','junction'} {
+            $outside = New-Item -ItemType Directory -Path "$box\outside"
+            'keep' | Set-Content "$outside\file"
+            if ($case -eq 'junction') { $null = New-Item -ItemType Junction -Path "$app\link" -Target $outside.FullName }
+            else { $null = New-Item -ItemType HardLink -Path "$app\link" -Target "$outside\file" }
+            Run-Case 1 $purge
+            Run-Case 1 @('-Uninstall')
+            Confirm (Test-Path "$outside\file") 'link target preserved'
         }
-        junction { Run-Case 1 $purge; Confirm (Test-Path "$outside\file") 'junction target preserved' }
         default {
             if ($case -eq 'occupied') {
                 $lock = [IO.File]::OpenRead("$app\pairing-secret")
                 try { Run-Case 1 $purge } finally { $lock.Dispose() }
             }
-            if ($case -eq 'restart') { Run-Case 3010 $purge; Run-Case 3010 $purge }
-            if ($case -eq 'failure') { Run-Case 1 $purge }
+            if ($case -eq 'restart') { $state.faultInjection.PurgeDriverExit=3010; Save $state; Run-Case 3010 $purge; Run-Case 3010 $purge }
+            if ($case -eq 'failure') { $state.faultInjection.PurgeDriverExit=5; Save $state; Run-Case 1 $purge }
             $state = Read-State
-            $state.boot='2'
-            if ($state.faultInjection) { $state.faultInjection.PurgeDriverExit=0 }
+            $state.boot='3'
+            $state.faultInjection.PurgeDriverExit=0
             Save $state
             Run-Case 0 $purge
             $after = Read-State
             Confirm (!$after.displayDevices -and !$after.displayPackages -and !$after.cleanupRecord) 'retry removes owned device and package'
+            Run-Case 0 $purge
         }
     }
 }

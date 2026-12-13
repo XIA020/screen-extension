@@ -476,8 +476,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 } catch (FileNotFoundException e) {
                     message = getResources().getString(R.string.error_404);
                 } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
-                    message = e.getMessage();
+                    message = getString(R.string.pair_fail);
                 }
 
                 Dialog.closeDialogs();
@@ -489,7 +488,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                     public void run() {
                         pairing = false;
                         if (toastMessage != null) {
-                            Toast.makeText(PcView.this, toastMessage, Toast.LENGTH_LONG).show();
+                            if (inForeground) failurePreview("TD_ANDROID_PAIR", toastMessage).show();
                         }
 
                         if (toastSuccess) {
@@ -504,6 +503,26 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 });
             }
         }).start();
+    }
+
+    private String diagnostic(String code) {
+        return code + " · Android v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")";
+    }
+
+    // Only the displayed allowlisted code and build are copied, never server text or invite data.
+    private android.app.AlertDialog.Builder failurePreview(String code, String message) {
+        final String preview = diagnostic(code);
+        LimeLog.warning(preview);
+        return new android.app.AlertDialog.Builder(this)
+                .setTitle(message)
+                .setMessage(preview)
+                .setNeutralButton(R.string.display_copy_error, (dialog, which) -> {
+                    android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (clipboard != null) clipboard.setPrimaryClip(
+                            android.content.ClipData.newPlainText("TabletDisplay", preview));
+                })
+                .setNegativeButton(android.R.string.cancel, null);
     }
 
     void acceptDiscoveredHost(String address, int port, String hostId, String invitationKey) {
@@ -542,7 +561,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                 openingDesktop = false;
                 if (!inForeground || managerBinder != binder) return;
                 if (computer == null) {
-                    Toast.makeText(this, getString(R.string.tablet_display_connect_failed) + " [TD_ANDROID_INVITE v" + BuildConfig.VERSION_NAME + "]", Toast.LENGTH_LONG).show();
+                    failurePreview("TD_ANDROID_INVITE", getString(R.string.tablet_display_connect_failed)).show();
                 } else if (computer.pairState == PairState.PAIRED || computer.serverCert != null) {
                     connectDesktop(computer, false, invitationKey, true);
                 } else {
@@ -600,7 +619,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                     }
                     if (desktop == null) {
                         if (reuseOnly) LimeLog.warning("Display reconnect: Desktop missing from applist");
-                        Toast.makeText(this, R.string.tablet_display_desktop_missing, Toast.LENGTH_LONG).show();
+                        failurePreview("TD_ANDROID_DESKTOP_MISSING", getString(R.string.tablet_display_desktop_missing)).show();
                     } else {
                         if (reuseOnly) LimeLog.info("Display reconnect: starting Desktop activity");
                         displayInvitation.remember(computer, invitationKey);
@@ -618,19 +637,20 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
                             error instanceof HostHttpResponseException &&
                             ((HostHttpResponseException) error).getErrorCode() == 401) {
                         if (confirmed) {
+                            LimeLog.warning(diagnostic("TD_ANDROID_AUTH"));
                             doPair(computer, invitationKey);
                         } else {
-                            new android.app.AlertDialog.Builder(this)
-                                    .setTitle(R.string.display_pairing_rejected_title)
-                                    .setMessage(R.string.display_pairing_rejected_message)
-                                    .setNegativeButton(android.R.string.cancel, null)
+                            failurePreview("TD_ANDROID_AUTH", getString(R.string.display_pairing_rejected_title))
+                                    .setMessage(getString(R.string.display_pairing_rejected_message) + "\n" + diagnostic("TD_ANDROID_AUTH"))
                                     .setPositiveButton(R.string.display_reconnect_action,
                                             (dialog, which) -> doPair(computer, invitationKey))
                                     .show();
                         }
                     } else {
-                        Toast.makeText(this, getString(newlyPaired ? R.string.tablet_display_paired_connect_failed
-                                : R.string.tablet_display_connect_failed) + " [TD_ANDROID_RECONNECT v" + BuildConfig.VERSION_NAME + "]", Toast.LENGTH_LONG).show();
+                        failurePreview(error instanceof HostHttpResponseException &&
+                                ((HostHttpResponseException) error).getErrorCode() == 401 ?
+                                "TD_ANDROID_AUTH" : "TD_ANDROID_RECONNECT", getString(newlyPaired ?
+                                R.string.tablet_display_paired_connect_failed : R.string.tablet_display_connect_failed)).show();
                     }
                 });
             }

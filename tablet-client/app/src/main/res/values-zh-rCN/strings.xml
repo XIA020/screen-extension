@@ -299,4 +299,5 @@
     <string name="mic_return_permission_denied">未授予麦克风权限</string>
     <string name="mic_return_unsupported">麦克风回传需要 Android 6.0 或更高版本</string>
     <string name="mic_return_capture_failed">无法以 48 kHz 单声道启动麦克风采集</string>
+    <string name="display_copy_error">复制错误信息</string>
 </resources>

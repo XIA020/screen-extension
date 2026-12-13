@@ -121,7 +121,7 @@ $remainingLogs = @('sunshine.log','sunshine.log.1','sunshine.log.2','sunshine.lo
     Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
 $preservedAssets = @('sunshine_state.json','apps.json','credentials\cacert.pem','credentials\cakey.pem' |
     Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
-Confirm ($remainingLogs.Count -eq 0 -and $preservedAssets.Count -eq 4) 'uninstall removes rotated sunshine and service logs while preserving pairing assets'
+Confirm ($remainingLogs.Count -eq 6 -and $preservedAssets.Count -eq 4) 'uninstall preserves unverified logs and pairing assets'
 
 $lockedLog = Join-Path $box 'locked-sunshine.log'
 $expectedDisplayId = '{3387ee28-65b6-5e03-9eab-7b64e67637f1}'

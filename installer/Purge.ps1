@@ -1,22 +1,9 @@
 ﻿$script:cleanupKey = 'HKLM:\Software\TabletDisplayCleanupV1'
 $script:cleanupRemainders = [Collections.Generic.List[string]]::new()
 
-function Assert-CleanupWriterAcl([string]$Path) {
-    if ($isolatedBase) { return }
-    $acl = Get-Acl -LiteralPath $Path
-    $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
-        throw 'TD_CLEANUP_ACL（无法验证安装目录或注册表的管理员归属）。'
-    }
-    $mask = if ($Path.StartsWith('HKLM:', [StringComparison]::OrdinalIgnoreCase)) { 0xD0026 } else { 0xD0156 }
-    foreach ($entry in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-        $rights = if ($entry -is [Security.AccessControl.RegistryAccessRule]) { $entry.RegistryRights } else { $entry.FileSystemRights }
-        if ($entry.AccessControlType -eq 'Allow' -and !($entry.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-            ([int]$rights -band $mask) -and $entry.IdentityReference.Value -notin $trusted) {
-            throw 'TD_CLEANUP_ACL（安装归属记录或目录允许非管理员写入，已停止清理）。'
-        }
-    }
-}
+$ownershipModule = Join-Path $PSScriptRoot 'app\AddonOwnership.ps1'
+if (!(Test-Path $ownershipModule)) { $ownershipModule = Join-Path $PSScriptRoot 'AddonOwnership.ps1' }
+. $ownershipModule
 
 function Read-CleanupRecord {
     if ($isolatedBase) {
@@ -81,18 +68,62 @@ function Get-MttDevices {
     }
 }
 
+function Test-ExclusiveInf([string]$Package,[string]$Instance) {
+    if ($isolatedBase) {
+        $state = Read-StandinState
+        $all = @($state.displayDevices) + @($state.vbcableDevices) + @($state.otherDevices)
+        $users = @($all | Where-Object { $_ -and $_.DriverInf -eq $Package } | ForEach-Object InstanceId)
+    } else {
+        # Include absent devices and other classes. A failed enumeration must abort removal.
+        $all = @(Get-PnpDevice -ErrorAction Stop | ForEach-Object InstanceId)
+        if (!$all.Count) { return $false }
+        $bindings = @(Get-PnpDeviceProperty -InstanceId $all -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop)
+        if ($bindings.Count -ne $all.Count) { return $false }
+        $users = @($bindings | Where-Object Data -eq $Package | ForEach-Object InstanceId)
+    }
+    if (!$Instance) { return !$users.Count }
+    return $users.Count -eq 1 -and $users[0] -eq $Instance
+}
+
 function Save-DriverOwnership([string]$Kind, $Device, [string[]]$NewPackages, [string]$SourceHash) {
     $record = Read-CleanupRecord
     if (!$record -or !$Device) { return }
     $installed = Get-CableFirstInstall $Device
-    if (!$installed) { return }
     $package = Get-DeviceInf $Device
-    $hash = Get-DriverInfHash $package
-    if (!$package -or $package -notin $NewPackages -or !$hash -or ($SourceHash -and $SourceHash -ne $hash)) {
-        $package = $hash = $null
-    }
-    $record.$Kind = [pscustomobject]@{ deviceId = $Device.InstanceId; firstInstall = $installed; package = $package; hash = $hash }
+    if (!$installed -or $SourceHash -notmatch '\A[a-f0-9]{64}\z' -or $NewPackages.Count -ne 1 -or
+        !$package -or $package -notin $NewPackages -or (Get-DriverInfHash $package) -ne $SourceHash -or
+        !(Test-ExclusiveInf $package $Device.InstanceId)) { return }
+    $record.$Kind = [pscustomobject]@{ deviceId = $Device.InstanceId; firstInstall = $installed; package = $package; hash = $SourceHash; evidence = 'new-exclusive-v2' }
     Write-CleanupRecord $record
+}
+
+function Resolve-DisplayInstall {
+    $record = Read-CleanupRecord
+    $pending = $record.pendingDisplay
+    if (!$pending) { return }
+    if ($record.restartBoot -and $record.restartBoot -eq (Get-CableBoot)) { exit 3010 }
+    $infHash = (Get-FileHash -LiteralPath (Join-Path $driver 'MttVDD.inf')).Hash
+    if ($pending.hash -ne $infHash) { throw 'TD_MTT_SOURCE（请使用原安装包恢复显示驱动事务）。' }
+    for ($poll=0; $poll -lt 20; $poll++) {
+        if ($isolatedBase -and $poll -lt (Read-StandinState).faultInjection.MttDelay) { continue }
+        $created = Get-MttDevices | Where-Object InstanceId -eq $pending.id | Select-Object -First 1
+        if ($created -and (Get-CableFirstInstall $created) -and (Get-DeviceInf $created)) {
+            $added = @(Get-MttPackages | Where-Object { $_ -notin $pending.before })
+            if ($added.Count -or (Get-DeviceInf $created) -in $pending.before) {
+                if ([DateTimeOffset]::Parse((Get-CableFirstInstall $created)) -ge [DateTimeOffset]::Parse($pending.started)) {
+                    Save-DriverOwnership display $created $added $infHash
+                }
+                $record = Read-CleanupRecord
+                $record.pendingDisplay = $null
+                $record.restartBoot = $null
+                Write-CleanupRecord $record
+                if (!$record.display) { Write-Warning 'TD_RETAINED:无法证明显示设备及包独占，卸载时将保留。' }
+                return
+            }
+        }
+        if (!$isolatedBase) { Start-Sleep -Milliseconds 500 }
+    }
+    throw 'TD_MTT_ENUMERATION（显示设备尚未完成枚举，已保存安装记录，请稍后重试）。'
 }
 
 function Remove-PurgeDriver([string]$Kind, $Record) {
@@ -107,7 +138,7 @@ function Remove-PurgeDriver([string]$Kind, $Record) {
         if (!$devices.Count -and $packages.Count) { $script:cleanupRemainders.Add("$label 的未知归属驱动包") }
         return
     }
-    if (!$owned.firstInstall -or (!$isDisplay -and $owned.deviceId -notmatch '^ROOT\\MEDIA\\[0-9]+$') -or
+    if ($owned.evidence -ne 'new-exclusive-v2' -or !$owned.package -or !$owned.firstInstall -or (!$isDisplay -and $owned.deviceId -notmatch '^ROOT\\MEDIA\\[0-9]+$') -or
         ($owned.package -and ($owned.package -notmatch '^oem\d+\.inf$' -or $owned.hash -notmatch '^[a-f0-9]{64}$')) -or
         ($device -and $owned.package -and (Get-DeviceInf $device) -ne $owned.package) -or
         $owned.deviceId -notmatch '^[A-Z0-9_&\\.\-]+$' -or ($isDisplay -and $owned.deviceId -notlike 'ROOT\MTTVDD\*') -or
@@ -115,20 +146,30 @@ function Remove-PurgeDriver([string]$Kind, $Record) {
         $script:cleanupRemainders.Add("$label 设备身份已变化，请在设备管理器核对")
         return
     }
-    if ($owned.package -and ((Get-DriverInfHash $owned.package) -ne $owned.hash -and $device -or
-        ($devices | Where-Object { $_.InstanceId -ne $owned.deviceId -and (Get-DeviceInf $_) -eq $owned.package }))) {
+    $currentHash = Get-DriverInfHash $owned.package
+    $packages = @(if ($isDisplay) { Get-MttPackages } else { Get-CablePackages })
+    if (($device -or $currentHash) -and ($currentHash -ne $owned.hash -or $owned.package -notin $packages -or
+        !(Test-ExclusiveInf $owned.package $device.InstanceId))) {
         $script:cleanupRemainders.Add("$label 驱动包共用或已变化")
         return
     }
     if ($device) {
+        $latest = @(if ($isDisplay) { Get-MttDevices } else { Get-CableDevices -All }) | Where-Object InstanceId -eq $owned.deviceId
+        if (!$latest -or (Get-CableFirstInstall $latest) -ne $owned.firstInstall -or
+            (Get-DeviceInf $latest) -ne $owned.package -or (Get-DriverInfHash $owned.package) -ne $owned.hash -or
+            !(Test-ExclusiveInf $owned.package $owned.deviceId)) {
+            $script:cleanupRemainders.Add("$label 删除前复验失败")
+            return
+        }
         Invoke-PurgeDriverCommand '/remove-device' $owned.deviceId $Record $Kind
         $stillPresent = @(if ($isDisplay) { Get-MttDevices } else { Get-CableDevices -All }) | Where-Object InstanceId -EQ $owned.deviceId
         if ($stillPresent) { throw 'TD_CLEANUP_DRIVER（设备仍存在，请重启 Windows 后重试彻底卸载）。' }
     }
     if ($owned.package) {
         $hash = Get-DriverInfHash $owned.package
-        if ($hash -and $hash -ne $owned.hash) {
+        if ($hash -and ($hash -ne $owned.hash -or !(Test-ExclusiveInf $owned.package ''))) {
             $script:cleanupRemainders.Add("$label 驱动包身份已变化，请在设备管理器核对")
+            return
         } elseif ($hash) {
             # No /force or /uninstall. Windows must reject the removal while another device uses it.
             Invoke-PurgeDriverCommand '/delete-driver' $owned.package $Record $Kind
@@ -187,23 +228,39 @@ function Remove-PurgePath([string]$Path, [switch]$EmptyDirectory) {
     $null = [TabletDisplayCleanupPath]::Check($Path, $false, $true)
 }
 
-function Remove-PurgeFiles([string]$Root, [string[]]$Names) {
-    foreach ($name in $Names) { Remove-PurgePath (Join-Path $Root $name) }
+function Save-InstalledFile($Record,[string]$Name,[string]$Path) {
+    if ([IO.File]::Exists($Path)) {
+        $Record | Add-Member $Name (Get-FileHash -LiteralPath $Path).Hash -Force
+    }
 }
 
-function Remove-PurgeLogs([string]$Root) {
-    if (![TabletDisplayCleanupPath]::Check($Root, $true, $false)) { return }
-    foreach ($entry in Get-ChildItem -LiteralPath $Root -Force -File) {
-        if ($entry.Name -match '^(?:sunshine(?:-install)?|service|reconnect|installer-status)\.log(?:\.\d+)?$') {
-            Remove-PurgePath $entry.FullName
-        }
+function Save-AppInventory([bool]$Fresh) {
+    $rec = Read-CleanupRecord
+    if (!$rec) { return }
+    if ($Fresh) {
+        Save-InstalledFile $rec secretHash (Join-Path $app 'pairing-secret')
+        Save-InstalledFile $rec appsHash (Join-Path $productRoot 'config\apps.json')
+        Save-InstalledFile $rec configHash (Join-Path $productRoot 'config\sunshine.conf')
+        Save-InstalledFile $rec toolHash (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe')
+    }
+    Save-InstalledFile $rec profileHash (Join-Path $app 'managed.json')
+    if ($InstallerSource) { Save-InstalledFile $rec setupHash $InstallerSource }
+    Write-CleanupRecord $rec
+}
+
+function Remove-VerifiedFile([string]$Path,[string]$Digest) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    if ($Digest -notmatch '\A[a-f0-9]{64}\z' -or (Test-Path -LiteralPath $Path -PathType Container) -or
+        ![TabletDisplayCleanupPath]::Check($Path,$false,$true,$Digest)) {
+        $script:cleanupRemainders.Add("无可信散列或内容已变化 $Path")
     }
 }
 
 function Invoke-AppPurge {
-    Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs')
+    if (!('TabletDisplayCleanupPath' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs') }
     $record = Read-CleanupRecord
     if ($record.restartBoot -and $record.restartBoot -eq (Get-CableBoot)) { return 3010 }
+    if ($record.pendingDisplay) { Resolve-DisplayInstall; $record = Read-CleanupRecord }
     $appExists = [TabletDisplayCleanupPath]::Check($app, $true, $false)
     if ($appExists) { Assert-CleanupWriterAcl $app }
     $registration = Get-AppUninstallRegistration
@@ -249,14 +306,9 @@ function Invoke-AppPurge {
         Remove-PurgeIntegrations
         if ($appExists) { Remove-PurgeAppFiles }
         if ($user -and (!$record.localUser -or $user -eq $record.localUser)) {
-            Remove-PurgeFiles $local @('audio-follow.json','mic-addon-settings.json','mic-tls-identity.dpapi','primary-target','existing-pairing-access','device-names.json','device-slots.json','mic-return.log','reconnect.log')
-            # Known, product-specific roots for generated secondary identity and staged downloads.
-            Remove-SecondaryData (Join-Path $local 'second-display')
             Remove-PurgeDownloads
-            Remove-PurgePath $local -EmptyDirectory
             if (Test-Path -LiteralPath $local) { $script:cleanupRemainders.Add('当前用户的 TabletDisplay 目录中无法识别的文件') }
         } else { $script:cleanupRemainders.Add('原桌面账户的配对、缓存和下载暂存；请登录原账户后重试') }
-        Remove-PurgeLogs $logs
         Remove-PurgePath $logs -EmptyDirectory
         if (Test-Path -LiteralPath $logs) { $script:cleanupRemainders.Add('ProgramData\TabletDisplay 中无法识别的文件') }
         # Run driver removal before removing the last entry point. Preserve drivers while a legacy host may use them.
@@ -272,7 +324,7 @@ function Invoke-AppPurge {
             Remove-AppUninstallRegistration
             if ((Get-AppUninstallRegistration).InstallLocation -eq $app) { throw 'TD_CLEANUP_REGISTRY（卸载注册表仍存在）。' }
         } elseif ($registration) { $script:cleanupRemainders.Add('卸载注册表中的未知或旧版条目') }
-        Remove-PurgePath $setup
+        Remove-VerifiedFile $setup $record.setupHash
         Remove-PurgePath $app -EmptyDirectory
         if (Test-Path -LiteralPath $app) { $script:cleanupRemainders.Add('Program Files\TabletDisplay 中的未知文件或迁移备份') }
     } elseif ($legacyUsesApp -or $appExists) {
@@ -287,7 +339,7 @@ function Invoke-AppPurge {
     }
     if ($record.settingsHash -and !$legacy -and !@(Get-MttDevices).Count -and !@(Get-MttPackages).Count -and
         [TabletDisplayCleanupPath]::Check($driverConfig,$false,$false) -and (Get-FileHash -LiteralPath $driverConfig).Hash -eq $record.settingsHash) {
-        Remove-PurgePath $driverConfig
+        Remove-VerifiedFile $driverConfig $record.settingsHash
         Remove-PurgePath (Split-Path $driverConfig) -EmptyDirectory
     }
     if (Test-Path -LiteralPath $driverConfig) { $script:cleanupRemainders.Add('系统卷 VirtualDisplayDriver 设置；该目录可能由其他程序使用') }
@@ -308,6 +360,7 @@ function Assert-PurgeTree([string]$Root) {
     if (![TabletDisplayCleanupPath]::Check($Root,$true,$false)) { return }
     foreach ($entry in Get-ChildItem -LiteralPath $Root -Force) {
         if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'TD_CLEANUP_PATH（检测到目录联接或链接，已停止）。' }
+        if (!$entry.PSIsContainer) { $null = [TabletDisplayCleanupPath]::Check($entry.FullName,$false,$false) }
         Assert-CleanupWriterAcl $entry.FullName
         if ($entry.PSIsContainer) { Assert-PurgeTree $entry.FullName }
     }
@@ -318,64 +371,49 @@ function Remove-PurgeDownloads {
     if (![TabletDisplayCleanupPath]::Check($temp,$true,$false)) { return }
     foreach ($dir in Get-ChildItem -LiteralPath $temp -Directory -Force -Filter 'TabletDisplay-*') {
         if ($dir.Name -notmatch '^TabletDisplay-(Update|Camera|MicAddon)-[a-f0-9]{32}$') { continue }
-        $names = switch ($Matches[1]) {
-            Update { 'TabletDisplay-Setup.exe','TabletDisplay-Setup-win-x64.exe','SHA256SUMS.txt' }
-            Camera { 'TabletDisplay-VirtualCamera-win-x64.zip' }
-            MicAddon { 'TabletDisplay-VirtualMic-win-x64.zip' }
-        }
-        Remove-PurgeFiles $dir.FullName $names
-        Remove-PurgePath $dir.FullName -EmptyDirectory
         if (Test-Path -LiteralPath $dir.FullName) { $script:cleanupRemainders.Add('临时下载目录中的未知文件') }
     }
 }
 
 function Remove-PurgeAppFiles {
     $source = Join-Path $PSScriptRoot 'app'
+    $rec = Read-CleanupRecord
     foreach ($file in Get-ChildItem -LiteralPath $source -File -Force) {
-        Remove-PurgePath (Join-Path $app $file.Name)
+        Remove-VerifiedFile (Join-Path $app $file.Name) (Get-FileHash -LiteralPath $file.FullName).Hash
     }
-    Remove-PurgeFiles $app @('managed.json','pairing-secret','vb-cable-device.json','VirtualAdapterTask.exe',
-        'virtual-camera-addon.lock','virtual-mic-addon.lock')
-    $config = Join-Path $productRoot 'config'
-    Remove-PurgeFiles $config @('sunshine.conf','sunshine_state.json','apps.json','credentials\http-state.json',
-        'credentials\cacert.pem','credentials\cakey.pem')
-    Remove-PurgeLogs $config
-    Remove-PurgePath (Join-Path $config 'credentials') -EmptyDirectory
-    Remove-PurgePath $config -EmptyDirectory
+    Remove-VerifiedFile (Join-Path $app 'managed.json') $rec.profileHash
+    Remove-VerifiedFile (Join-Path $app 'VirtualAdapterTask.exe') $rec.toolHash
+    if ($Purge) {
+        Remove-VerifiedFile (Join-Path $app 'pairing-secret') $rec.secretHash
+        Remove-VerifiedFile (Join-Path $app 'vb-cable-device.json') $rec.cableReceiptHash
+        $config = Join-Path $productRoot 'config'
+        Remove-VerifiedFile (Join-Path $config 'sunshine.conf') $rec.configHash
+        Remove-VerifiedFile (Join-Path $config 'apps.json') $rec.appsHash
+        if ($rec.freshApp) { Remove-PurgePath (Join-Path $config 'credentials') -EmptyDirectory }
+        Remove-PurgePath $config -EmptyDirectory
+    }
     $hostSource = Join-Path $source 'live-audio-host'
     foreach ($entry in (Get-CapturePayload $source | Sort-Object { $_.FullName.Length } -Descending)) {
         $target = Join-Path $productRoot $entry.FullName.Substring($hostSource.Length + 1)
         if ($entry.PSIsContainer) { Remove-PurgePath $target -EmptyDirectory }
-        elseif ([TabletDisplayCleanupPath]::Check($target,$false,$false) -and
-            (Get-FileHash -LiteralPath $target).Hash -eq (Get-FileHash -LiteralPath $entry.FullName).Hash) {
-            Remove-PurgePath $target
-        }
+        else { Remove-VerifiedFile $target (Get-FileHash -LiteralPath $entry.FullName).Hash }
     }
     Remove-PurgePath $productRoot -EmptyDirectory
 }
 
-function Assert-PrototypeUpgrade([string]$Target) {
-    Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs')
-    $failure = 'TD_UPDATE_PROTOTYPE（旧原型身份或目录权限不足。请备份配置，核对管理员目录权限和串流服务后再更新）。'
-    if ((Test-Path -LiteralPath $app) -or (Get-AppUninstallRegistration)) { throw $failure }
-    if (![TabletDisplayCleanupPath]::Check($Target,$true,$false)) { throw $failure }
-    Assert-CleanupWriterAcl (Split-Path $Target)
-    Assert-CleanupWriterAcl $Target
-    Assert-PurgeTree $Target
-    foreach ($name in 'existing-sunshine.json','host-migration-journal.json','CameraPreview.exe','live-audio-host\tools\sunshinesvc.exe') {
-        if (![TabletDisplayCleanupPath]::Check((Join-Path $Target $name),$false,$false)) { throw $failure }
+function Assert-PrototypeUpdateTarget {
+    if ((Get-ProductService) -or (Get-AppUninstallRegistration)) {
+        throw 'TD_UPDATE_CONFLICT（另有受管安装，请分别核对两个安装目录）。'
     }
-    $journal = Get-HostMigrationJournal $Target
-    $profile = Get-TabletText (Join-Path $Target 'existing-sunshine.json') | ConvertFrom-Json
-    $config = [string]$profile.sunshineConfig
-    if (!$journal.originalSunshineRoot -or $journal.originalSunshineRoot -notmatch '^[a-z]:\\' -or
-        (Get-ServiceExecutablePath $journal.originalServicePathName) -ne (Join-Path $journal.originalSunshineRoot 'tools\sunshinesvc.exe') -or
-        $journal.branch -ne 'local-prototype' -or $journal.phase -ne 'verified' -or $journal.intent -ne 'migrate' -or
-        !$journal.originalServicePathName -or !$config -or $config -notin (Join-Path $Target 'live-audio-host\config\sunshine.conf'),
-        (Join-Path $journal.originalSunshineRoot 'config\sunshine.conf') -or
-        ![TabletDisplayCleanupPath]::Check($config,$false,$false)) { throw $failure }
+    if (Test-Path -LiteralPath $app) {
+        $items = @(Get-ChildItem -LiteralPath $app -Force)
+        if ($items.Count -ne 1 -or $items[0].Name -ne 'VirtualAdapterTask.exe' -or $items[0].PSIsContainer -or
+            ($items[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'TD_UPDATE_CONFLICT（存在其他安装或未知文件，已停止）。'
+        }
+    }
+    throw 'TD_UPDATE_PROTOTYPE（旧原型请退出控制台，用普通用户运行新版随附的 Update-Prototype.ps1。请勿提权或修改目录权限）。'
 }
-
 
 function Clear-CleanupRecord {
     if ($isolatedBase) { Write-CleanupRecord $null; return }
@@ -389,28 +427,6 @@ function Test-PurgeAddon([string]$Name) {
     $path = Join-Path $app $Name
     $receipt = Join-Path $app "$Name-addon.json"
     if (!(Test-Path -LiteralPath $path) -and !(Test-Path -LiteralPath $receipt)) { return $false }
-    if ([TabletDisplayCleanupPath]::Check($receipt,$false,$false)) {
-        $info = Get-TabletText $receipt | ConvertFrom-Json
-        if ($info.owner -eq 'XIA020/screen-extension' -and $info.sha256 -match '^[a-f0-9]{64}$') { return $true }
-    }
-    $script:cleanupRemainders.Add("$Name 缺少可信的插件安装记录")
-    return $false
-}
-
-function Remove-SecondaryData([string]$Root) {
-    if (![TabletDisplayCleanupPath]::Check($Root,$true,$false)) { return }
-    $capture = Join-Path $Root 'audio-capture'
-    $targets = @($Root)
-    if ([TabletDisplayCleanupPath]::Check($capture,$true,$false)) {
-        $targets += $capture
-        foreach ($dir in Get-ChildItem -LiteralPath $capture -Directory -Force) {
-            if ($dir.Name -match '^primary-identity-[a-f0-9]{32}$') { $targets += $dir.FullName }
-        }
-    }
-    Remove-PurgeFiles $Root @('runtime.json','capture-target.json')
-    foreach ($target in ($targets | Sort-Object Length -Descending)) {
-        Remove-PurgeFiles $target @('certificate.pem','certificate-key.pem','state.json','sunshine.conf','pairing-secret','apps.json')
-        Remove-PurgeLogs $target
-        Remove-PurgePath $target -EmptyDirectory
-    }
+    try { return [bool](Confirm-AddonInventory $app $Name) }
+    catch { $script:cleanupRemainders.Add("$Name 插件无法核实，保留文件和注册信息。$_"); return $false }
 }

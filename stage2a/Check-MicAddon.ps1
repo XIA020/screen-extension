@@ -82,14 +82,25 @@ try {
         (Get-MicFileSha256 (Join-Path $standinApp 'virtual-mic\TabletDisplay.MicAddon.dll')) -eq $dllHashBeforeUpgrade -and
         (Get-MicFileSha256 (Join-Path $standinApp 'virtual-mic-addon.json')) -eq $receiptBeforeUpgrade) 'failed upgrade rolls back to previous add-on byte-for-byte'
 
-    # Clean uninstall removes ONLY mic add-on + user mic files, keeps pairing & audio-follow
+    # Unknown files and changed binaries invalidate the complete add-on inventory.
+    $extra = Join-Path $standinApp 'virtual-mic\extra.txt'
+    'keep' | Set-Content $extra
+    try { Remove-MicAddon $standinApp; throw 'unexpected removal' }
+    catch { Check ($_ -match 'TD_RETAINED' -and (Test-Path $extra)) 'unknown file retained' }
+    [IO.File]::Delete($extra)
+    $binary = Join-Path $standinApp 'virtual-mic\TabletDisplay.MicAddon.dll'
+    $bytes = [IO.File]::ReadAllBytes($binary)
+    'replacement' | Set-Content $binary
+    try { Remove-MicAddon $standinApp; throw 'unexpected removal' }
+    catch { Check ($_ -match 'TD_RETAINED' -and (Get-Content $binary) -eq 'replacement') 'replaced DLL retained' }
+    [IO.File]::WriteAllBytes($binary,$bytes)
     Remove-MicAddon $standinApp $standinUserData
     Check (!(Test-Path -LiteralPath (Join-Path $standinApp 'virtual-mic')) -and
         !(Test-Path -LiteralPath (Join-Path $standinApp 'virtual-mic-addon.json')) -and
-        !(Test-Path -LiteralPath (Join-Path $standinUserData 'mic-addon-settings.json')) -and
-        !(Test-Path -LiteralPath (Join-Path $standinUserData 'mic-tls-identity.dpapi')) -and
+        (Test-Path -LiteralPath (Join-Path $standinUserData 'mic-addon-settings.json')) -and
+        (Test-Path -LiteralPath (Join-Path $standinUserData 'mic-tls-identity.dpapi')) -and
         (Test-Path -LiteralPath (Join-Path $standinApp 'pairing-secret')) -and
-        (Test-Path -LiteralPath (Join-Path $standinUserData 'audio-follow.json'))) 'uninstall removes add-on and mic settings while preserving pairing and audio-follow'
+        (Test-Path -LiteralPath (Join-Path $standinUserData 'audio-follow.json'))) 'uninstall removes only verified add-on and retains user files'
 
     # Bad ZIP SHA-256 rejected
     $badShaRejected = $false

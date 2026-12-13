@@ -1,4 +1,5 @@
-﻿#Requires -Version 5.1
+﻿. (Join-Path $PSScriptRoot 'AddonOwnership.ps1')
+#Requires -Version 5.1
 
 $script:MicAddonId = 'tablet-display-virtual-mic'
 $script:MicAddonDllName = 'TabletDisplay.MicAddon.dll'
@@ -155,7 +156,7 @@ function Open-MicAddonLock([string]$Target) {
     Assert-MicRegularPath $Target
     $lockPath = Join-Path $Target 'virtual-mic-addon.lock'
     Assert-MicRegularPath $lockPath
-    return [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+    return [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
         [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
 }
 
@@ -196,6 +197,7 @@ function Install-MicAddon(
     try {
         Assert-MicRegularPath $directory
         Assert-MicRegularPath $receipt
+        $null = Confirm-AddonInventory $Target virtual-mic
         $null = New-Item -ItemType Directory -Path $stage
         $version = Expand-VerifiedMicArchive $Archive $Sha256 $stage $parsedVersion
         $stagedReceipt = Join-Path $stage $script:MicAddonReceiptName
@@ -226,6 +228,7 @@ function Install-MicAddon(
         $swapped = $true
 
         if ($OnAfterSwap) { & $OnAfterSwap $directory $receipt }
+        Save-AddonInventory $Target virtual-mic
 
         if ($hadPreviousDir -and (Test-Path -LiteralPath $backupDir)) {
             Remove-Item -LiteralPath $backupDir -Recurse -Force
@@ -264,26 +267,10 @@ function Remove-MicAddon([string]$Target, [string]$UserDataDirectory = $null) {
         $receipt = Join-Path $Target $script:MicAddonReceiptName
         Assert-MicRegularPath $directory
         Assert-MicRegularPath $receipt
-        if (Test-Path -LiteralPath $directory -PathType Container) {
-            foreach ($item in Get-ChildItem -LiteralPath $directory -Recurse -Force) {
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "Reparse point rejected（禁止使用重解析路径） $($item.FullName)"
-                }
-            }
-            Remove-Item -LiteralPath $directory -Recurse -Force
-        }
-        if (Test-Path -LiteralPath $receipt -PathType Leaf) {
-            Remove-Item -LiteralPath $receipt -Force
-        }
-        if (![string]::IsNullOrWhiteSpace($UserDataDirectory) -and (Test-Path -LiteralPath $UserDataDirectory -PathType Container)) {
-            Assert-MicRegularPath $UserDataDirectory
-            foreach ($userFile in 'mic-addon-settings.json', 'mic-tls-identity.dpapi') {
-                $full = Join-Path $UserDataDirectory $userFile
-                if (Test-Path -LiteralPath $full -PathType Leaf) {
-                    Assert-MicRegularPath $full
-                    Remove-Item -LiteralPath $full -Force
-                }
-            }
+        $inventory = Confirm-AddonInventory $Target virtual-mic
+        if ($inventory) { Remove-AddonInventory $Target virtual-mic $inventory }
+        if ($UserDataDirectory -and (Test-Path -LiteralPath $UserDataDirectory)) {
+            Write-Warning "TD_RETAINED:用户配置缺少安装散列，已保留 $UserDataDirectory"
         }
     } finally {
         $lock.Dispose()

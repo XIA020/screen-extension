@@ -677,6 +677,9 @@ function Remove-FreshInstallDirectory([string]$Path, [string]$LogsPath, [bool]$L
 function Invoke-AppUninstall {
     # 1. 验证 app 路径合法性（拒绝误删外部或不明归属路径）
     $fullApp = Assert-SafeAppDirectory $app
+    Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs')
+    Assert-PurgeTree $app
+    $registration = Get-AppUninstallRegistration
 
     # 2. 终止应用归属的运行进程（若已执行宿主迁移，先可逆回滚至原 SunshineService）
     if ((Get-ProductService) -and (Get-ServiceExecutablePath (Get-ProductService).PathName) -eq $productServiceExe) {
@@ -702,14 +705,18 @@ function Invoke-AppUninstall {
 
     Remove-PurgeIntegrations $fullApp
     # 7. 清理注册表卸载入口
-    Remove-AppUninstallRegistration
+    if ($registration.InstallLocation -eq $app -and $registration.UninstallString -eq ('"{0}" --uninstall' -f (Join-Path $app 'TabletDisplay-Setup.exe'))) {
+        Remove-AppUninstallRegistration
+    } elseif ($registration) { $script:cleanupRemainders.Add('未知卸载注册信息') }
     Remove-OrdinaryFiles
+    foreach ($entry in $script:cleanupRemainders) { Write-Host "TD_RETAINED:$entry" }
+    if ($script:cleanupRemainders.Count) { exit 13 }
 }
 
 function Remove-PurgeIntegrations([string]$FullApp) {
     # 3. 注销虚拟摄像头 COM 并移除可选麦克风插件（保留第三方驱动与声音跟随）
-    if (!$Purge -or (Test-PurgeAddon 'virtual-camera')) { Remove-CameraAddon $app ${function:Unregister-CameraCom} }
-    if ((Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) -and (!$Purge -or (Test-PurgeAddon 'virtual-mic'))) { Remove-MicAddon $app }
+    if (Test-PurgeAddon 'virtual-camera') { Remove-CameraAddon $app ${function:Unregister-CameraCom} }
+    if ((Get-Command Remove-MicAddon -ErrorAction SilentlyContinue) -and (Test-PurgeAddon 'virtual-mic')) { Remove-MicAddon $app }
 
     # 4. 清理本项目创建的防火墙规则
     $ownedLegacyPrograms = @((Join-Path $app 'CameraPreview.exe'), (Join-Path $sunshine 'sunshine.exe'),
@@ -743,7 +750,7 @@ function Remove-PurgeIntegrations([string]$FullApp) {
     foreach ($name in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
         if ($isolatedBase) {
             $matches = @((Read-StandinState).scheduledTasks | Where-Object TaskName -eq $name)
-            if (!$Purge -or ($matches.Count -eq 1 -and $matches[0].Execute -eq $tool)) { Remove-ScheduledTasksByName @($name) }
+            if (($matches.Count -eq 1 -and $matches[0].Execute -eq $tool)) { Remove-ScheduledTasksByName @($name) }
             elseif ($matches.Count) { $script:cleanupRemainders.Add("未知计划任务 $name") }
         }
         else {
@@ -766,51 +773,13 @@ function Remove-PurgeIntegrations([string]$FullApp) {
 
 }
 function Remove-OrdinaryFiles {
-    # 8. 清理本应用自有文件，保留配对、用户配置与不明归属文件
-    if (Test-Path -LiteralPath $app -PathType Container) {
-        Remove-CapturePayload $app (Join-Path $PSScriptRoot 'app')
-        $appItemsToRemove = @(
-            'CameraPreview.exe',
-            'TabletDisplayHostService.exe',
-            'VirtualAdapterTask.exe',
-            'ControlPanel.html',
-            'DisplayPaths.cs',
-            'Start-SecondDisplay.ps1',
-            'launch.ps1',
-            'TextFiles.ps1',
-            'build-info.txt',
-            'launch.cmd',
-            'MonitorProbe.cs',
-            'ScreenArrangement.cs',
-            'ThirdParty.md',
-            'managed.json',
-            'TabletDisplay-Setup.exe',
-            'CameraAddon.ps1',
-            'CameraDesktopRuntime.ps1',
-            'Install-VirtualCameraAddon.ps1',
-            'MicAddon.ps1',
-            'Install-VirtualMicAddon.ps1'
-        )
-        foreach ($item in $appItemsToRemove) {
-            $itemPath = Join-Path $app $item
-            if (Test-Path -LiteralPath $itemPath) {
-                try {
-                    Remove-Item -LiteralPath $itemPath -Recurse -Force -ErrorAction SilentlyContinue
-                } catch {}
-            }
-        }
-        Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -like 'TabletDisplay-*.lnk'
-        } | ForEach-Object {
-            try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-        }
-
-        # 检查是否还有剩余文件（如 pairing-secret、用户保留配置、不明归属文件）
-        $remainingItems = @(Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue)
-        if ($remainingItems.Count -eq 0) {
-            try { Remove-Item -LiteralPath $app -Force -ErrorAction SilentlyContinue } catch {}
-        }
+    if (!(Test-Path -LiteralPath $app -PathType Container)) { return }
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'app')) { Remove-PurgeAppFiles }
+    Remove-VerifiedFile (Join-Path $app 'TabletDisplay-Setup.exe') (Read-CleanupRecord).setupHash
+    foreach ($item in Get-ChildItem -LiteralPath $app -Force) {
+        Write-Host "TD_RETAINED:$($item.FullName)"
     }
+    Remove-PurgePath $app -EmptyDirectory
 }
 
 function Invoke-Installer([string]$File, [string]$Arguments, [int[]]$Allowed = @(0)) {
@@ -1028,27 +997,6 @@ function Remove-CapturePayload([string]$Target, [string]$Source) {
         } elseif (!$item.PSIsContainer -and (Get-FileHash -LiteralPath $destination).Hash -eq
             (Get-FileHash -LiteralPath $entry.FullName).Hash) {
             [IO.File]::Delete($destination)
-        }
-    }
-    $stagedConfigDir = Join-Path $hostRoot 'config'
-    if (Test-Path -LiteralPath $stagedConfigDir -PathType Container) {
-        Assert-RegularPath $stagedConfigDir
-        $genPath = Join-Path $stagedConfigDir 'sunshine.conf'
-        if (Test-Path -LiteralPath $genPath -PathType Leaf) {
-            $genItem = Get-Item -LiteralPath $genPath -Force
-            if (!($genItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                try { [IO.File]::Delete($genPath) } catch {}
-            }
-        }
-        foreach ($pattern in 'sunshine.log','sunshine.log.*','service.log*') {
-            Get-ChildItem -LiteralPath $stagedConfigDir -Filter $pattern -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                if (!($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    try { [IO.File]::Delete($_.FullName) } catch {}
-                }
-            }
-        }
-        if (!(Get-ChildItem -LiteralPath $stagedConfigDir -Force | Select-Object -First 1)) {
-            try { [IO.Directory]::Delete($stagedConfigDir) } catch {}
         }
     }
     foreach ($dir in ($safeDirs.Keys | Sort-Object Length -Descending)) {
@@ -1752,7 +1700,7 @@ function Update-ExistingPanel([string]$Target, [string]$Source, [switch]$Registe
     if (Test-Path -LiteralPath (Join-Path $Source 'Install-VirtualCameraAddon.ps1') -PathType Leaf) {
         $files += 'CameraAddon.ps1','CameraDesktopRuntime.ps1','Install-VirtualCameraAddon.ps1'
     }
-    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt','TabletDisplayHostService.exe','MicAddon.ps1','Install-VirtualMicAddon.ps1') | Where-Object {
+    $newPayloadFiles = @(@('TextFiles.ps1','build-info.txt','TabletDisplayHostService.exe','AddonOwnership.ps1','CleanupPath.cs','MicAddon.ps1','Install-VirtualMicAddon.ps1') | Where-Object {
         Test-Path -LiteralPath (Join-Path $Source $_) -PathType Leaf
     })
     $files += $newPayloadFiles
@@ -1956,21 +1904,32 @@ function Initialize-ProductDisplay {
             }
         }
     }
+    Resolve-DisplayInstall
+    if (!@(Get-MttDevices).Count) {
+        $rec = Read-CleanupRecord
+        if (!$rec) { throw 'TD_MTT_RECORD（无法保存驱动归属，已停止）。' }
+        $before = @(Get-MttPackages)
+        $inf = Join-Path $driver 'MttVDD.inf'
+        $hash = (Get-FileHash -LiteralPath $inf).Hash
+        $started = [DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
+        $instance = ''
+        if ($isolatedBase) {
+            $state = Read-StandinState
+            $instance = 'ROOT\MTTVDD\0000'
+            $state | Add-Member displayDevices @(@{InstanceId=$instance;DriverInf='oem17.inf';FirstInstallDate=$started}) -Force
+            $state | Add-Member displayPackages @($before + 'oem17.inf') -Force
+            $state | Add-Member driverHashes @{'oem17.inf'=$(if ($state.faultInjection.MttMismatch) { 'F'*64 } else { $hash })} -Force
+            $restart = $state.faultInjection.MttRestart
+            Write-StandinState $state
+            Add-StandinHistory "InstallDisplay:$instance"
+        } else { $restart = [VirtualDisplayDevice]::Install($inf, [ref]$instance) }
+        $rec | Add-Member pendingDisplay ([pscustomobject]@{id=$instance;before=$before;hash=$hash;started=$started}) -Force
+        if ($restart) { $rec.restartBoot = Get-CableBoot }
+        Write-CleanupRecord $rec
+        if ($restart) { Write-Host 'TD_MTT_RESTART'; exit 3010 }
+        Resolve-DisplayInstall
+    }
     if (!$isolatedBase) {
-        $device = Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-            $ids = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue
-            $ids.Data -contains 'Root\MttVDD'
-        } | Select-Object -First 1
-        if (!$device) {
-            $before = @(Get-MttPackages)
-            $inf = Join-Path $driver 'MttVDD.inf'
-            $instance = ''
-            $restart = [VirtualDisplayDevice]::Install($inf, [ref]$instance)
-            $created = Get-PnpDevice -InstanceId $instance -ErrorAction SilentlyContinue
-            Save-DriverOwnership display $created @(Get-MttPackages | Where-Object { $_ -notin $before }) (Get-FileHash -LiteralPath $inf).Hash
-            if ($restart) { Write-Host 'TD_MTT_RESTART'; exit 3010 }
-        }
-
         Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
         Initialize-MttTargets {
             [TabletDisplay.DisplayPaths]::AvailableMttCount()
@@ -2093,15 +2052,18 @@ if (!$LegacyFixture) {
     $ownedLegacy = Test-OwnedLegacyService $legacy $profile
     $product = Get-ProductService
     $knownProduct = $product -and (Get-ServiceExecutablePath $product.PathName) -eq $productServiceExe
-    if ($ReleaseUpdate -and !$product -and !$ownedLegacy -and $legacy) {
+    if ($ReleaseUpdate -and $legacy) {
         $prototype = if ($isolatedBase) { $localPrototypeDir } else { 'D:\Projects\TabletDisplayLauncher' }
         $expectedService = Join-Path $prototype 'live-audio-host\tools\sunshinesvc.exe'
-        if ($legacy.PathName -in $expectedService,('"'+$expectedService+'"')) {
-            Assert-PrototypeUpgrade $prototype
-            Assert-ReleaseUpdateIdle $prototype
-            Update-ExistingPanel $prototype (Join-Path $PSScriptRoot 'app')
-            exit 11
+        if ((Get-ServiceExecutablePath $legacy.PathName) -eq $expectedService) { Assert-PrototypeUpdateTarget }
+    }
+    if ($ReleaseUpdate -and $knownProduct) {
+        if (!(Test-Path -LiteralPath $profileFile -PathType Leaf) -or !(Test-Path -LiteralPath $productServiceExe -PathType Leaf)) {
+            throw 'TD_UPDATE_INCOMPLETE（受管安装不完整）。'
         }
+        Add-Type -Path (Join-Path $PSScriptRoot 'CleanupPath.cs')
+        Assert-CleanupWriterAcl $app
+        Assert-PurgeTree $app
     }
     $ownedPrograms = @()
     if ($knownProduct -or $ownedLegacy) {
@@ -2157,7 +2119,7 @@ if (!$LegacyFixture) {
                 throw
             }
         } else {
-            if (!$isolatedBase) { Initialize-ProductDisplay }
+            if (!$isolatedBase -or $standin.simulateDisplay) { Initialize-ProductDisplay }
             [void]@(Get-CapturePayload (Join-Path $PSScriptRoot 'app'))
             $null = New-Item -ItemType Directory -Path $app,$logs -Force
             if ($freshInstall) { $freshAppCreated = $true }
@@ -2176,6 +2138,7 @@ if (!$LegacyFixture) {
         $shortcutCreated = $true
         Set-AppUninstallRegistration $app
         $uninstallRegistered = $true
+        Save-AppInventory $freshInstall
     } catch {
         $currentProduct = Get-ProductService
         if ($resumeProduct -and $currentProduct -and $currentProduct.State -ne 'Running') {

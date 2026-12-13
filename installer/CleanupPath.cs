@@ -30,6 +30,11 @@ public static class TabletDisplayCleanupPath
     // Keep every ancestor open without FILE_SHARE_DELETE until the operation returns.
     public static bool Check(string path, bool directory, bool remove)
     {
+        return Check(path, directory, remove, null);
+    }
+
+    public static bool Check(string path, bool directory, bool remove, string expected)
+    {
         string full = Path.GetFullPath(path);
         string root = Path.GetPathRoot(full);
         if (root.Length != 3 || root[1] != ':' || !string.Equals(full, path, StringComparison.OrdinalIgnoreCase))
@@ -48,8 +53,8 @@ public static class TabletDisplayCleanupPath
                     throw new IOException("TD_CLEANUP_PATH: invalid path component");
                 current = Path.Combine(current, part);
                 bool deleting = leaf && remove;
-                var handle = CreateFile(current, ReadAttributes | (deleting ? Delete : 0),
-                    FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, OpenReparse | DirectoryAccess, IntPtr.Zero);
+                var handle = CreateFile(current, ReadAttributes | (deleting ? Delete : 0) | (leaf && expected != null ? 0x80000000u : 0u),
+                    leaf && expected != null ? FileShare.Read : FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, OpenReparse | DirectoryAccess, IntPtr.Zero);
                 if (handle.IsInvalid)
                 {
                     int code = Marshal.GetLastWin32Error();
@@ -63,12 +68,24 @@ public static class TabletDisplayCleanupPath
                 if ((leaf && !directory && info.Links != 1) || (info.Attributes & Reparse) != 0 || ((info.Attributes & Directory) != 0) != (!leaf || directory))
                     throw new IOException("TD_CLEANUP_PATH: link or unexpected file type");
             }
+            // Verify bytes and mark for deletion on the same locked file object.
+            FileStream stream = null;
+            if (expected != null)
+            {
+                stream = new FileStream(handles[handles.Count - 1], FileAccess.Read);
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                {
+                    string actual = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+                    if (!String.Equals(actual, expected, StringComparison.OrdinalIgnoreCase)) return false;
+                }
+            }
             if (remove)
             {
                 int disposition = 1;
                 if (!SetFileInformationByHandle(handles[handles.Count - 1], 4, ref disposition, 4))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
             }
+            if (stream != null) stream.Dispose();
             return true;
         }
         finally

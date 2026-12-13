@@ -517,6 +517,9 @@ internal sealed class ReleaseUpdateManager : IDisposable
 
     private static Process StartSetup(string path)
     {
+        if (String.Equals(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'),
+                @"D:\Projects\TabletDisplayLauncher", StringComparison.OrdinalIgnoreCase))
+            throw new UpdateError("旧原型请退出控制台，用普通用户运行新版随附的 Update-Prototype.ps1，保留配对和服务。");
         return Process.Start(new ProcessStartInfo {
             FileName = path, Arguments = "--release-update", WorkingDirectory = Path.GetDirectoryName(path),
             UseShellExecute = true, Verb = "runas"

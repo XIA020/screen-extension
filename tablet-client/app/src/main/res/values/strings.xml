@@ -326,4 +326,5 @@
     <string name="mic_return_permission_denied">Microphone permission denied</string>
     <string name="mic_return_unsupported">Microphone return requires Android 6.0 or higher</string>
     <string name="mic_return_capture_failed">Unable to initialize 48 kHz mono microphone capture</string>
+    <string name="display_copy_error">Copy error details</string>
 </resources>
