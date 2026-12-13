@@ -183,6 +183,17 @@ function Wait-ProductHost([int]$Port, [string]$Certificate) {
     throw '独立串流服务健康检查失败。'
 }
 
+function Invoke-PostProbeVirtualDisplayCleanup([scriptblock]$CleanupAction = { [TabletDisplay.DisplayPaths]::RemoveOrphanedTargets($null, { $false }, $null, $null) }) {
+    try {
+        $removed = & $CleanupAction
+        if ($removed -gt 0) {
+            Write-Host "已自动关闭安装探测期间临时点亮的虚拟扩展屏（$removed 个）。"
+        }
+    } catch {
+        Write-Warning "安装探测完成后未能自动关闭临时虚拟扩展屏：$($_.Exception.Message)"
+    }
+}
+
 function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) {
     $profileFile = Join-Path $app 'managed.json'
     $configDir = Join-Path $productRoot 'config'
@@ -255,6 +266,7 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
         if ($restart -or !$wasRunning) { $touched = $true; Set-ProductServiceState Start }
         $displayId = $PreviousProfile.primaryDisplayId
         $primaryTarget = $PreviousProfile.primaryTarget
+        $probedVirtualDisplay = $false
         if (!$displayId) {
             if ($isolatedBase) {
                 $displayId = '{11111111-2222-3333-4444-555555555555}'
@@ -279,9 +291,11 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
                 Set-ProductServiceState Stop
                 [IO.File]::AppendAllText($configFile, 'output_name = ' + $displayId + [Environment]::NewLine, $script:TabletUtf8)
                 Set-ProductServiceState Start
+                $probedVirtualDisplay = $true
             }
         }
-        if ($restart -or !$wasRunning) { Wait-ProductHost $Plan.Primary $certificate }
+        if ($restart -or !$wasRunning -or $probedVirtualDisplay) { Wait-ProductHost $Plan.Primary $certificate }
+        if ($probedVirtualDisplay -and !$isolatedBase) { Invoke-PostProbeVirtualDisplayCleanup }
         $firewallTouched = $true
         Set-ProductFirewallRules $Plan
         $profile = @{sunshineConfig=$configFile; sunshineCertificate=$certificate; primaryDisplayId=$displayId; primaryTarget=$primaryTarget

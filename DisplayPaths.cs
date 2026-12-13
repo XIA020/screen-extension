@@ -585,20 +585,21 @@ namespace TabletDisplay
                     layout.Targets.Count(other => other.Key == target.Key) == 1).ToArray();
         }
 
-        internal static int RemoveOrphanedTargets(string retainedTarget, Func<bool> isProtected,
+        public static int RemoveOrphanedTargets(string retainedTarget, Func<bool> isProtected,
             Func<DesktopLayout, DesktopTarget[], Action> prepareWindowRecovery, string expectedRevision)
         {
+            Func<bool> protectedCheck = isProtected ?? (() => false);
             var layout = new DesktopLayout();
             if (expectedRevision != null && expectedRevision != layout.Revision) return 0;
-            var targets = RemovableOrphanedTargets(layout, isProtected(), retainedTarget);
+            var targets = RemovableOrphanedTargets(layout, protectedCheck(), retainedTarget);
             if (targets.Length == 0) return 0;
-            var recover = prepareWindowRecovery(layout, targets);
+            var recover = prepareWindowRecovery == null ? null : prepareWindowRecovery(layout, targets);
             var current = new DesktopLayout();
-            if (isProtected() || current.Revision != layout.Revision) return 0;
+            if (protectedCheck() || current.Revision != layout.Revision) return 0;
             var keys = new HashSet<string>(targets.Select(target => target.Key), StringComparer.Ordinal);
-            if (!current.RemoveTargets(keys, () => !isProtected() && new DesktopLayout().Revision == current.Revision))
+            if (!current.RemoveTargets(keys, () => !protectedCheck() && new DesktopLayout().Revision == current.Revision))
                 return 0;
-            recover();
+            if (recover != null) recover();
             return targets.Length;
         }
 

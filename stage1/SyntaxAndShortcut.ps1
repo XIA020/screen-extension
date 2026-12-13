@@ -3,7 +3,7 @@ $root = Split-Path $PSScriptRoot
 . (Join-Path $root 'TextFiles.ps1')
 $artifact = Join-Path $PSScriptRoot 'artifacts'
 $null = New-Item -ItemType Directory -Path $artifact -Force
-foreach ($name in 'launch.ps1','Start-SecondDisplay.ps1','installer/Install.ps1') {
+foreach ($name in 'launch.ps1','Start-SecondDisplay.ps1','installer/ProductHost.ps1','installer/Install.ps1') {
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $name), [ref] $tokens, [ref] $errors)
@@ -110,3 +110,47 @@ if ((Get-Content -LiteralPath $shortcut -Raw -Encoding UTF8).Trim() -ne $panel) 
 Invoke-FixtureUninstall
 if (Test-Path -LiteralPath $shortcut) { throw 'Isolated text shortcut survived uninstall' }
 'PASS isolated text shortcut still migrates and is removed on uninstall'
+
+if (!('TabletDisplay.DisplayPaths' -as [type])) {
+    Add-Type -Path (Join-Path $root 'DisplayPaths.cs')
+}
+$removeMethod = [TabletDisplay.DisplayPaths].GetMethod('RemoveOrphanedTargets', [Reflection.BindingFlags]'Public,Static')
+if (!$removeMethod -or $removeMethod.GetParameters().Count -ne 4) {
+    throw 'DisplayPaths.RemoveOrphanedTargets must be public static with 4 parameters'
+}
+$noopRemoved = [TabletDisplay.DisplayPaths]::RemoveOrphanedTargets($null, { $true }, $null, $null)
+if ($noopRemoved -ne 0) {
+    throw "Expected protected RemoveOrphanedTargets call to return 0, got $noopRemoved"
+}
+'PASS DisplayPaths.RemoveOrphanedTargets is public static and accepts PowerShell ScriptBlock with null recovery'
+
+$productHostPath = Join-Path $root 'installer\ProductHost.ps1'
+$phTokens = $null
+$phErrors = $null
+$phAst = [Management.Automation.Language.Parser]::ParseFile($productHostPath, [ref]$phTokens, [ref]$phErrors)
+if ($phErrors.Count) { throw ($phErrors | Out-String) }
+$cleanupFn = $phAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-PostProbeVirtualDisplayCleanup'
+}, $true)
+$installFn = $phAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-ProductHostInstall'
+}, $true)
+if (!$cleanupFn -or !$installFn) { throw 'Missing post-probe virtual display cleanup functions in ProductHost.ps1' }
+if ($cleanupFn.Extent.Text -notmatch '\[TabletDisplay\.DisplayPaths\]::RemoveOrphanedTargets\(\$null,\s*\{\s*\$false\s*\},\s*\$null,\s*\$null\)') {
+    throw 'Invoke-PostProbeVirtualDisplayCleanup must invoke DisplayPaths.RemoveOrphanedTargets($null, { $false }, $null, $null)'
+}
+if ($installFn.Extent.Text -notmatch '\$probedVirtualDisplay\s*=\s*\$true' -or
+    $installFn.Extent.Text -notmatch 'Wait-ProductHost' -or
+    $installFn.Extent.Text -notmatch 'if\s*\(\$probedVirtualDisplay\s*-and\s*!\$isolatedBase\)\s*\{\s*Invoke-PostProbeVirtualDisplayCleanup\s*\}') {
+    throw 'Invoke-ProductHostInstall must run post-probe virtual display cleanup only after first probe in non-isolated mode'
+}
+& {
+    . $productHostPath
+    $warnings = @(Invoke-PostProbeVirtualDisplayCleanup { throw 'simulated display cleanup failure' } 3>&1)
+    if (!$warnings.Count -or ($warnings -join ' ') -notmatch 'simulated display cleanup failure') {
+        throw 'Invoke-PostProbeVirtualDisplayCleanup did not absorb failure with warning'
+    }
+}
+'PASS ProductHost.ps1 post-probe virtual display cleanup syntax, gating, and non-throwing catch verified'

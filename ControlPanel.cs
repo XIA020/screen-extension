@@ -28,6 +28,15 @@ internal sealed class ControlPanel : IDisposable
     internal Func<Guid, int> ConnectFixture { private get; set; }
     internal Func<Tuple<int, string, string>> PairingFixture { private get; set; }
     internal static Action<ProcessStartInfo> DisplayProcessFixture { private get; set; }
+    internal Func<string, Func<bool>, Func<DisplayPaths.DesktopLayout, DisplayPaths.DesktopTarget[], Action>, string, int> RemoveOrphanedTargetsFixture { private get; set; }
+    internal Action<string, int> ExitScriptFixture { private get; set; }
+    internal Func<int, bool> SlotOccupiedFixture { private get; set; }
+    internal Func<int, CameraPreview.DeviceState> DeviceStateFixture { private get; set; }
+    internal Func<int, string, object, bool> DisconnectFixture { private get; set; }
+    internal Func<string> RetainedTargetFixture { private get; set; }
+    internal Func<bool> HasSecondaryRuntimeFixture { private get; set; }
+    internal Func<string> SecondaryAudioEndpointFixture { private get; set; }
+    internal Func<bool> HasPrimaryIdentityFixture { private get; set; }
 #endif
     private readonly NearbyDevices nearby = new NearbyDevices();
     private readonly string token = LoadPanelKey();
@@ -2063,7 +2072,8 @@ internal sealed class ControlPanel : IDisposable
 
     private bool OrphanCleanupProtected(bool exiting)
     {
-        return closing && !exiting || DisplayPreparationProtected() || HasStreamForUpdate();
+        if (exiting) return false;
+        return closing || DisplayPreparationProtected() || HasStreamForUpdate();
     }
 
     private object DescribeOrphanedDisplays()
@@ -2091,6 +2101,24 @@ internal sealed class ControlPanel : IDisposable
             DisplayPreparationProtected());
     }
 
+    private string ReadRetainedTarget()
+    {
+#if PANEL_HTTP_CHECKS
+        if (RetainedTargetFixture != null) return RetainedTargetFixture();
+#endif
+        return RetainedTarget();
+    }
+
+    private int InvokeRemoveOrphanedTargets(string retainedTarget, Func<bool> isProtected,
+        Func<DisplayPaths.DesktopLayout, DisplayPaths.DesktopTarget[], Action> prepareWindowRecovery, string expectedRevision)
+    {
+#if PANEL_HTTP_CHECKS
+        if (RemoveOrphanedTargetsFixture != null)
+            return RemoveOrphanedTargetsFixture(retainedTarget, isProtected, prepareWindowRecovery, expectedRevision);
+#endif
+        return DisplayPaths.RemoveOrphanedTargets(retainedTarget, isProtected, prepareWindowRecovery, expectedRevision);
+    }
+
     private int CleanOrphanedDisplays(bool exiting, string expectedRevision = null)
     {
         if (!Monitor.TryEnter(connectLifecycle)) return -1;
@@ -2098,8 +2126,9 @@ internal sealed class ControlPanel : IDisposable
         {
             lock (displayLifecycle)
             {
-                if (idleCleanupActive || OrphanCleanupProtected(exiting)) return -1;
-                return DisplayPaths.RemoveOrphanedTargets(RetainedTarget(),
+                if ((!exiting && idleCleanupActive) || OrphanCleanupProtected(exiting)) return -1;
+                string retained = exiting ? null : ReadRetainedTarget();
+                return InvokeRemoveOrphanedTargets(retained,
                     () => OrphanCleanupProtected(exiting), ScreenArrangement.PrepareWindowRecovery, expectedRevision);
             }
         }
@@ -3608,7 +3637,7 @@ internal sealed class ControlPanel : IDisposable
 
     private static DisplayScriptResult ExecuteDisplayScript(string scriptName, string arguments)
     {
-        try { return RunDisplayScript(scriptName, arguments); }
+        try { return RunDisplayScript(scriptName, arguments, 150000); }
         catch (Exception error)
         {
             NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
@@ -3616,7 +3645,17 @@ internal sealed class ControlPanel : IDisposable
         }
     }
 
-    private static DisplayScriptResult RunDisplayScript(string scriptName, string arguments)
+    private static DisplayScriptResult ExecuteDisplayScriptWithTimeout(string scriptName, string arguments, int timeoutMs)
+    {
+        try { return RunDisplayScript(scriptName, arguments, timeoutMs); }
+        catch (Exception error)
+        {
+            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            throw new DisplayPreparationException(error);
+        }
+    }
+
+    private static DisplayScriptResult RunDisplayScript(string scriptName, string arguments, int timeoutMs)
     {
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string script = Path.Combine(directory, scriptName);
@@ -3632,7 +3671,7 @@ internal sealed class ControlPanel : IDisposable
         {
             var output = launcher.StandardOutput.ReadToEndAsync();
             var diagnostics = launcher.StandardError.ReadToEndAsync();
-            if (!launcher.WaitForExit(150000))
+            if (!launcher.WaitForExit(timeoutMs))
             {
                 try { launcher.Kill(); }
                 catch (InvalidOperationException) { }
@@ -3860,14 +3899,126 @@ internal sealed class ControlPanel : IDisposable
         response.Abort();
     }
 
-    private static void MaintainCaptureIdentity(string operation)
+    private const int ExitDisconnectTimeoutMs = 2000;
+    private const int ExitScriptTimeoutMs = 12000;
+    private const int ExitLockTimeoutMs = 2000;
+
+    private static void MaintainCaptureIdentity(string operation, int timeoutMs = 150000)
     {
         try
         {
-            var result = ExecuteDisplayScript("Start-SecondDisplay.ps1", operation);
+            var result = timeoutMs == 150000
+                ? ExecuteDisplayScript("Start-SecondDisplay.ps1", operation)
+                : ExecuteDisplayScriptWithTimeout("Start-SecondDisplay.ps1", operation, timeoutMs);
             if (!result.status) Trace.TraceWarning(result.error);
         }
         catch (Exception error) { Trace.TraceWarning(error.Message); }
+    }
+
+    private void RunExitSecondaryScript(string operation)
+    {
+#if PANEL_HTTP_CHECKS
+        if (ExitScriptFixture != null)
+        {
+            ExitScriptFixture(operation, ExitScriptTimeoutMs);
+            return;
+        }
+#endif
+        MaintainCaptureIdentity(operation, ExitScriptTimeoutMs);
+    }
+
+    private bool IsExitSlotOccupied(int slot)
+    {
+#if PANEL_HTTP_CHECKS
+        if (SlotOccupiedFixture != null) return SlotOccupiedFixture(slot);
+#endif
+        return IsSlotOccupied(slot);
+    }
+
+    private void DisconnectActiveSlotsOnExit()
+    {
+        bool waitSlot1 = false, waitSlot2 = false;
+        for (int slot = 1; slot <= 2; slot++)
+        {
+            try
+            {
+#if PANEL_HTTP_CHECKS
+                CameraPreview.DeviceState device = DeviceStateFixture != null
+                    ? DeviceStateFixture(slot)
+                    : (owner == null ? new CameraPreview.DeviceState() : owner.GetDeviceState(slot));
+#else
+                if (owner == null) return;
+                CameraPreview.DeviceState device = owner.GetDeviceState(slot);
+#endif
+                if (!device.Available || string.IsNullOrEmpty(device.Id)) continue;
+#if PANEL_HTTP_CHECKS
+                bool sent = DisconnectFixture != null
+                    ? DisconnectFixture(slot, device.Id, device.Session)
+                    : (owner != null && owner.Disconnect(slot, device.Id, device.Session));
+#else
+                bool sent = owner.Disconnect(slot, device.Id, device.Session);
+#endif
+                if (sent)
+                {
+                    if (slot == 1) waitSlot1 = true;
+                    else waitSlot2 = true;
+                }
+            }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+        }
+        if (!waitSlot1 && !waitSlot2) return;
+        var wait = Stopwatch.StartNew();
+        while (wait.ElapsedMilliseconds < ExitDisconnectTimeoutMs)
+        {
+            bool occupied = false;
+            try
+            {
+                occupied = (waitSlot1 && IsExitSlotOccupied(1)) || (waitSlot2 && IsExitSlotOccupied(2));
+            }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+            if (!occupied) break;
+            Thread.Sleep(50);
+        }
+    }
+
+    private void StopSecondaryDisplayOnExit()
+    {
+        try
+        {
+#if PANEL_HTTP_CHECKS
+            bool hasRuntime = HasSecondaryRuntimeFixture != null
+                ? HasSecondaryRuntimeFixture()
+                : File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json"));
+            SecondaryRuntime parsedRuntime = SecondaryAudioEndpointFixture == null && hasRuntime ? ReadSecondaryRuntime() : null;
+            string audioEndpoint = SecondaryAudioEndpointFixture != null
+                ? SecondaryAudioEndpointFixture()
+                : (parsedRuntime == null ? null : parsedRuntime.audioEndpoint);
+            bool hasIdentity = HasPrimaryIdentityFixture != null
+                ? HasPrimaryIdentityFixture()
+                : HasPrimaryIdentityRecovery(AudioCaptureData);
+#else
+            bool hasRuntime = File.Exists(Path.Combine(SecondaryRuntimeDirectory, "runtime.json"));
+            var runtime = hasRuntime ? ReadSecondaryRuntime() : null;
+            string audioEndpoint = runtime == null ? null : runtime.audioEndpoint;
+            bool hasIdentity = HasPrimaryIdentityRecovery(AudioCaptureData);
+#endif
+            if (!hasRuntime && !hasIdentity) return;
+            using (var current = Process.GetCurrentProcess())
+            {
+                string ownerArgs = " -IdentityOwnerPid " + current.Id +
+                    " -IdentityOwnerStarted " + current.StartTime.ToUniversalTime().Ticks;
+                if (hasRuntime && !string.IsNullOrEmpty(audioEndpoint))
+                {
+                    RunExitSecondaryScript("-StopCaptureOnExit -KeepDisplay" + ownerArgs);
+                    return;
+                }
+                if (hasRuntime)
+                    RunExitSecondaryScript("-Stop -KeepDisplay");
+                if (hasIdentity)
+                    RunExitSecondaryScript("-StopCaptureOnExit -KeepDisplay" + ownerArgs);
+            }
+        }
+        catch (Exception ex) { Trace.TraceWarning(ex.Message); }
     }
 
     public void Dispose()
@@ -3876,33 +4027,58 @@ internal sealed class ControlPanel : IDisposable
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         if (topologyRecovery != null) topologyRecovery.Dispose();
-        releaseUpdate.Dispose();
-        lock (panelPageLock) Monitor.PulseAll(panelPageLock);
-        identityCancellation.Set();
-        lock (connectLifecycle)
-        using (var current = Process.GetCurrentProcess())
+        if (releaseUpdate != null) releaseUpdate.Dispose();
+        if (panelPageLock != null) lock (panelPageLock) Monitor.PulseAll(panelPageLock);
+        if (identityCancellation != null) identityCancellation.Set();
+        DisconnectActiveSlotsOnExit();
+        bool enteredConnect = connectLifecycle != null && Monitor.TryEnter(connectLifecycle, ExitLockTimeoutMs);
+        try
         {
-            if (!HasStreamForUpdate() && RetainedTarget() == null)
-                MaintainCaptureIdentity("-StopCaptureOnExit -IfIdle -KeepDisplay -IdentityOwnerPid " + current.Id +
-                    " -IdentityOwnerStarted " + current.StartTime.ToUniversalTime().Ticks);
+            StopSecondaryDisplayOnExit();
+            try
+            {
+                int removed = enteredConnect && displayLifecycle != null
+                    ? CleanOrphanedDisplays(true)
+                    : -1;
+                if (removed < 0 && !enteredConnect)
+                    InvokeRemoveOrphanedTargets(null, () => false, ScreenArrangement.PrepareWindowRecovery, null);
+            }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
         }
-        identityCancellation.Dispose();
-        try { CleanOrphanedDisplays(true); }
-        catch (Exception ex) { Trace.TraceWarning(ex.Message); }
-        lock (displayLifecycle)
+        finally
         {
-            displayTimer.Dispose();
-            lock (audioFollowLock) audioFollow.Restore();
+            if (enteredConnect) Monitor.Exit(connectLifecycle);
+        }
+        if (identityCancellation != null) identityCancellation.Dispose();
+        bool enteredDisplay = displayLifecycle != null && Monitor.TryEnter(displayLifecycle, ExitLockTimeoutMs);
+        try
+        {
+            if (displayTimer != null) displayTimer.Dispose();
+            bool enteredAudio = audioFollowLock != null && Monitor.TryEnter(audioFollowLock, ExitLockTimeoutMs);
+            try { if (audioFollow != null) audioFollow.Restore(); }
+            catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+            finally { if (enteredAudio) Monitor.Exit(audioFollowLock); }
+        }
+        finally
+        {
+            if (enteredDisplay) Monitor.Exit(displayLifecycle);
         }
         if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
         if (locationHook != IntPtr.Zero) UnhookWinEvent(locationHook);
-        audioWindowRefresh.Dispose();
-        lease.Dispose();
-        tray.Visible = false;
-        tray.ContextMenuStrip.Dispose();
-        tray.Dispose();
+        if (audioWindowRefresh != null) audioWindowRefresh.Dispose();
+        if (lease != null) lease.Dispose();
+        if (tray != null)
+        {
+            tray.Visible = false;
+            if (tray.ContextMenuStrip != null) tray.ContextMenuStrip.Dispose();
+            tray.Dispose();
+        }
         if (trayIcon != null) trayIcon.Dispose();
-        server.Close();
+        if (server != null)
+        {
+            try { server.Close(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 }
 
