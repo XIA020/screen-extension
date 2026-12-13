@@ -76,12 +76,24 @@ function Remove-AddonInventory($Target,$Name,$Items) {
 
 function Assert-CleanupWriterAcl([string]$Path) {
     if ($isolatedBase) { return }
-    $acl = Get-Acl -LiteralPath $Path
+    $isRegistry = $Path.StartsWith('HKLM:', [StringComparison]::OrdinalIgnoreCase) -or
+                  $Path.StartsWith('HKCU:', [StringComparison]::OrdinalIgnoreCase) -or
+                  $Path.StartsWith('Registry::', [StringComparison]::OrdinalIgnoreCase)
+    if ($isRegistry) {
+        $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+        try {
+            $acl = $key.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+        } finally {
+            $key.Close()
+        }
+    } else {
+        $acl = Get-Acl -LiteralPath $Path
+    }
     $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
         throw 'TD_CLEANUP_ACL（无法验证安装目录或注册表的管理员归属）。'
     }
-    $mask = if ($Path.StartsWith('HKLM:', [StringComparison]::OrdinalIgnoreCase)) { 0xD0026 } else { 0xD0156 }
+    $mask = if ($isRegistry) { 0xD0026 } else { 0xD0156 }
     foreach ($entry in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         $rights = if ($entry -is [Security.AccessControl.RegistryAccessRule]) { $entry.RegistryRights } else { $entry.FileSystemRights }
         if ($entry.AccessControlType -eq 'Allow' -and !($entry.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and

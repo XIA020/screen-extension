@@ -69,6 +69,20 @@ foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink'
             Confirm ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -match '-500$' -and $writable.Count) 'real inherited RID 500 and authenticated user write'
             try { Assert-CleanupWriterAcl $path; throw 'ACL accepted' } catch { Confirm ($_ -match 'TD_CLEANUP_ACL') 'real ACL rejected' }
         }
+        $savedIsolatedBase = $isolatedBase
+        $isolatedBase = $null
+        try {
+            Assert-CleanupWriterAcl 'HKLM:\Software\Microsoft'
+            Confirm $true 'real non-isolated registry ACL accepted'
+            try {
+                Assert-CleanupWriterAcl 'HKLM:\Software\TabletDisplayNonExistentProbe_NoWrite'
+                throw 'missing registry key accepted'
+            } catch {
+                Confirm ($_ -notmatch '^missing registry key accepted$') 'real non-isolated missing registry key rejected'
+            }
+        } finally {
+            $isolatedBase = $savedIsolatedBase
+        }
         $svc = (Read-State).service.PathName
         $digest = (Get-FileHash $Setup).Hash
         function Update-Panel($approve) { Invoke-PrototypePanel $target $app $svc $false $Setup $digest $approve }
