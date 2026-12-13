@@ -141,3 +141,26 @@
 ### 待验收
 
 下一步由主会话独立复核后安排隔离真机。两端未签名，安卓不能直接覆盖正式包。没有验证实际 UAC、管理员 ACL、驱动安装与共用判定、重启、声音默认设备、摄像头 COM、REDMI K Pad 实机、真实旧原型权限及桌面布局。隔离模式跳过实际 ACL，真实旧原型若目录可写或日志不匹配会拒绝升级。其他账户数据、仍受服务引用的旧原型、归属不明项目及临时自复制卸载器可能保留，按安装说明核对。
+
+## 2026-12-13 屏幕扩展复核整改（feedback-remediation 第 2 代）
+
+- Windows 台式机，独立工作树 `F:/orca/workspaces/TabletDisplayLauncher/feedback-v042`，分支 `XIA020/feedback-v042`，基线提交 `7b1a038`，整改代码提交 `0f4e6bd30a8002f240830af180461a345a7755bc`。规则 `2026-12-05.1`，工单 `task_9d90c9db0b1c`，派发 `ctx_eddfdfa122cd`（跨服务续接第 1 代 `ctx_7f23fd95551c`）。主工作区 `F:/Workspace/Apps/TabletDisplayLauncher` 保持只读，原 `out/review` 证据完整保留；未改动宿主机真实安装、权限、服务、驱动或配对，未发布、未推送。
+- 整改要点：
+  1. **普通卸载、彻底卸载与插件独立卸载防误删**：新增 `installer/AddonOwnership.ps1` 将插件清单与逐文件 SHA-256 存入管理员 ACL 保护的 `HKLM:\Software\TabletDisplayAddonInventory`（隔离模式存替身状态），`CameraAddon.ps1`、`MicAddon.ps1` 与 `Purge.ps1` 删除前通过 `CleanupPath.cs` 在同一锁定句柄上核验字节散列并防硬链接/重解析点；`Install.ps1` 普通卸载改走逐文件散列校验的 `Remove-PurgeAppFiles` / `Remove-VerifiedFile`，拒绝同名目录、替换文件、伪造记录与旧注册表单独授权删除，保留项以 `TD_RETAINED:` 明确报告并返回 `13`。
+  2. **驱动独占证据、迟枚举/重启恢复与 VB-CABLE 异常修复**：`Purge.ps1` 增加 `Test-ExclusiveInf`（枚举全类及离线 PnP 设备，枚举失败即中止）与 `new-exclusive-v2` 证据标记，INF 不匹配时不记录归属，删设备及删包前均二次复验；`Install.ps1` 与 `Resolve-DisplayInstall` 持久化 `pendingDisplay` 及 `restartBoot`，覆盖迟枚举轮询、重启前后（`3010`）及失败重试恢复；`VBCableOneClick.ps1` 增加 `Get-ExistingCableResult`，异常设备、多设备或孤立 `vb-cable-device.json` 收据均返回 `21` 而不误报成功；`Check-Feedback.ps1` 补齐从安装到卸载的完整隔离闭环测试。
+  3. **现场旧原型非提权安全更新与目录区分**：核实宿主机现场 `C:\Program Files\TabletDisplay` 仅含 `VirtualAdapterTask.exe`（非完整受管安装），`D:\Projects` 及 `D:\Projects\TabletDisplayLauncher` 由 RID 500 拥有且 `Authenticated Users` 可修改，`SunshineService` 指向该旧原型。`ReleaseUpdateManager.cs`、`Install.ps1` 与 `Purge.ps1` 区分辅助目录、完整受管安装与旧原型，拒绝提权覆盖旧原型及放宽 ACL；新增非提权脚本 `installer/Update-Prototype.ps1`（随 `Build-Setup.ps1` 输出）校验包散列、服务、迁移日志、无链接、无双安装冲突后经确认原子替换 `ControlPanel.html` 与 `CameraPreview.exe`（失败回滚，取消返回 `1223`，保留配对、服务与辅助文件），操作说明已同步至 `installer/README.md`。
+  4. **安卓端错误码与脱敏预览复制**：`PcView.java` 为配对、邀请、桌面缺失、401 鉴权与重连补齐 `TD_ANDROID_PAIR` / `TD_ANDROID_INVITE` / `TD_ANDROID_DESKTOP_MISSING` / `TD_ANDROID_AUTH` / `TD_ANDROID_RECONNECT` 与本地 `AlertDialog` 脱敏预览及复制按钮（仅复制白名单错误码与 `Android v12.12 (325)`，无新增遥测）；核对横竖屏布局（`layout/activity_pc_view.xml` 与 `layout-land/activity_pc_view.xml`）均含 `buildVersion` 并在 `onConfigurationChanged` 重建时刷新。
+
+### 整改构建与回归证据（`out/remediation`）
+
+- Windows 安装包：`out/remediation/TabletDisplay-Setup.exe`（`51,910,144` 字节，载荷 `build-info.txt` 为 `0f4e6bd30a80`，SHA-256 `74BDA18F7E1C35DBA877B52F0E01855DFE15304095CA80B87459CFC5B925A35B`）。
+- 旧原型非提权更新脚本：`out/remediation/Update-Prototype.ps1`（`5,059` 字节，SHA-256 `B6476888453D5B2E1E72DDB59BBF5BD0FC673C55231079E4DFE427389E4F24DA`）。
+- 安卓未签名 APK：`out/remediation/TabletDisplay-Android-12.12-unsigned.apk`（`6,784,886` 字节，12.12 / 325，SHA-256 `3756C992A711DB02A117A9B7867519076EDC7393B68B45F05F2EBFC274FE05A0`）。
+- 校验清单：`out/remediation/SHA256SUMS.txt`；各回归日志均落盘于 `out/remediation/*.log`。
+- 全量 12 项回归全部退出 `0`：`stage2b/Check-Feedback.ps1`、`stage2b/Check-OldUpdater.ps1`、`stage2b/Check-PanelHttp.ps1`、`node stage2b/check-ui.js`、`stage2a/Check-MicAddon.ps1`、`stage2a/Check.ps1`、`stage1/Check-P1.ps1`、`stage2b/Check.ps1`、`stage1/SyntaxAndShortcut.ps1`、`stage1/Check-P0.ps1`、`stage1/Check.ps1`、`stage2b/Check-DiagnosticUpload.ps1`。反例覆盖：替换二进制/同名目录/伪造插件记录/未知文件保留、硬链接与目录联接拒绝、INF 不匹配/跨类设备共享/伪造散列保留、迟枚举与重启前后恢复、孤立收据与异常声卡返回 `21`、真实继承 RID 500 + `Authenticated Users` 写 ACL 被 `Assert-CleanupWriterAcl` 拒绝、旧原型双安装冲突拒绝、取消（`1223`）与第二文件占用回滚。
+
+### 残余风险与未验收项
+
+- 以上均为离线隔离与受控夹具验证，**不得代替真实系统环境结论**。
+- 未验收项：真实 UAC 提权流程、真实 `HKLM` 注册表与 `%ProgramFiles%` 管理员 ACL 写验、真实 MttVDD / VB-CABLE 驱动安装及 PnP 全类枚举与重启恢复、真实 6 角色音频默认设备恢复、虚拟摄像头 COM 注册、宿主机旧原型 `D:\Projects\TabletDisplayLauncher` 实操 `Update-Prototype.ps1` 升级、正式签名与安卓覆盖安装、以及 REDMI K Pad / MatePad / GT6 横竖屏与错误码对话框真机实测。
+- 残余风险：隔离模式未执行真实 `pnputil` / `Get-PnpDevice` / 系统重启边界；安卓 APK 未签名不能直接覆盖正式签名包；旧原型升级后生成的 `.panel-backup-<id>` 备份目录需用户在确认正常后人工清理。
