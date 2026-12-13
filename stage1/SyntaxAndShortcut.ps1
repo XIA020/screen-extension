@@ -1,5 +1,31 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+$addTypeCheck = @'
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+    throw 'Expected Windows PowerShell 5.1'
+}
+$root = '__ROOT__'
+Add-Type -Path (Join-Path $root 'DisplayPaths.cs')
+Add-Type -Path (Join-Path $root 'installer/AudioDefaultEndpoints.cs')
+if (!('TabletDisplay.DisplayPaths' -as [type]) -or !('AudioDefaultEndpoints' -as [type])) {
+    throw 'Expected both installer types to load'
+}
+'Both installer types loaded'
+'@.Replace('__ROOT__', $root.Replace("'", "''"))
+$encodedCheck = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($addTypeCheck))
+try {
+    $ErrorActionPreference = 'Continue'
+    $checkOutput = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedCheck 2>&1)
+    $checkExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = 'Stop'
+}
+if ($checkExit -ne 0 -or $checkOutput.Count -ne 1 -or $checkOutput[0] -cne 'Both installer types loaded') {
+    throw "Sequential Add-Type check failed (exit $checkExit): $checkOutput"
+}
+'PASS Windows PowerShell 5.1 loads both installer types in one clean process with no errors'
+
 . (Join-Path $root 'TextFiles.ps1')
 $artifact = Join-Path $PSScriptRoot 'artifacts'
 $null = New-Item -ItemType Directory -Path $artifact -Force

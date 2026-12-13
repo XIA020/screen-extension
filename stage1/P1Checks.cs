@@ -6,6 +6,7 @@ using System.Linq;
 using TabletDisplay;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Ccd = TabletDisplay.DisplayPaths;
 
 internal static class P1Checks
 {
@@ -93,6 +94,97 @@ internal static class P1Checks
             "independent sessions accept only matching target, source and topology generation");
     }
 
+    private static Ccd.DisplayPath CcdPath(uint id, uint flags, uint sourceMode, uint targetMode)
+    {
+        return new Ccd.DisplayPath {
+            Source = new Ccd.Source { Adapter = 1, Id = id, Mode = sourceMode },
+            Target = new Ccd.Target { Adapter = 1, Id = id, Mode = targetMode },
+            Flags = flags
+        };
+    }
+
+    private static Ccd.DesktopLayout CcdLayout(Ccd.Mode[] modes, params Ccd.DisplayPath[] paths)
+    {
+        return new Ccd.DesktopLayout(paths, modes, source => @"\\.\DISPLAY" + source.Id,
+            target => new Ccd.TargetName {
+                FriendlyName = target.Id == 1 ? "VMware SVGA" : "VDD by MTT",
+                DevicePath = "monitor-fixture-" + target.Id
+            }, target => null);
+    }
+
+    private static void CheckCcdModeIndexes()
+    {
+        var modes = new[] {
+            new Ccd.Mode { Type = 2, TargetWidth = 1024, TargetHeight = 519 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 1, Width = 1024, Height = 519 },
+            new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080 },
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 2, Width = 1920, Height = 1080, X = 1024 }
+        };
+        var main = CcdPath(1, 0x1, 0x1ffff, 0xffff);
+        var secondary = CcdPath(2, 0x1, 0x3ffff, 0x2ffff);
+        var paths = new[] { main, secondary };
+        var layout = CcdLayout(modes, paths);
+        var primary = layout.Sources.Single(source => source.Name == @"\\.\DISPLAY1");
+        Check(layout.Sources.Length == 2 && primary.Primary && primary.Width == 1024 && primary.Height == 519,
+            "CCD A: VMware packed indexes without VirtualPath identify both sources and the 1024x519 primary");
+        var primaryTarget = layout.Targets.Single(target => target.TargetId == 1);
+        var virtualTarget = layout.Targets.Single(target => target.TargetId == 2);
+        Check(Ccd.TargetIndex(main, modes) == 0 && Ccd.TargetIndex(secondary, modes) == 2 &&
+            primaryTarget.PrimarySource && virtualTarget.Mtt && !virtualTarget.PrimarySource,
+            "CCD A: packed target indexes resolve and only the physical target uses the primary source");
+        Check(Ccd.RemovableOrphanedTargets(layout, false, null).SequenceEqual(new[] { virtualTarget }),
+            "CCD A: orphan cleanup selects only the independent MTT target");
+        Check(Ccd.CanDisableTarget(new[] { main }, modes, secondary) &&
+            !Ccd.CanDisableTarget(new[] { secondary }, modes, main),
+            "CCD A: disable permits the MTT target and protects the sole primary");
+        Check(paths[0].Source.Mode == 0x1ffff && paths[0].Target.Mode == 0xffff &&
+            paths[1].Source.Mode == 0x3ffff && paths[1].Target.Mode == 0x2ffff,
+            "CCD A: parsing preserves raw mode fields for SetDisplayConfig");
+
+        var virtualMain = CcdPath(1, 0x9, 0x1ffff, 0xffff);
+        var cloneOne = CcdPath(2, 0x9, 0xffff0002, 0x2ffff);
+        var cloneTwo = CcdPath(3, 0x9, 0xffff0002, 0x2ffff);
+        layout = CcdLayout(modes, virtualMain, cloneOne, cloneTwo);
+        Check(Ccd.SourceIndex(virtualMain, modes) == 1 && Ccd.TargetIndex(virtualMain, modes) == 0 &&
+            layout.Sources.Single().Primary && layout.Targets.Single(target => target.TargetId == 1).PrimarySource,
+            "CCD B: VirtualPath reads and validates packed source and target indexes");
+        Check(Ccd.SourceIndex(cloneOne, modes) == uint.MaxValue &&
+            layout.Targets.Where(target => target.TargetId != 1)
+                .All(target => target.CloneGroup == "group:2" && !target.PrimarySource),
+            "CCD B: VirtualPath sentinel still groups clones without a source mode");
+        var wrongVirtual = CcdPath(1, 0x9, 0xffff, 0x1ffff);
+        Check(Ccd.SourceIndex(wrongVirtual, modes) == uint.MaxValue && Ccd.TargetIndex(wrongVirtual, modes) == uint.MaxValue,
+            "CCD B: packed entries of the wrong mode type are rejected");
+
+        var legacy = CcdPath(1, 0x1, 1, 0);
+        layout = CcdLayout(modes, legacy);
+        Check(Ccd.SourceIndex(legacy, modes) == 1 && Ccd.TargetIndex(legacy, modes) == 0 &&
+            layout.Sources.Single().Primary && layout.Targets.Single().PrimarySource,
+            "CCD C: ordinary nonvirtual source and target indexes resolve directly");
+        var wrongLegacy = CcdPath(1, 0x1, 2, 1);
+        var sourceFirst = new[] { modes[1], modes[0], modes[2] };
+        Check(Ccd.SourceIndex(wrongLegacy, sourceFirst) == uint.MaxValue &&
+            Ccd.TargetIndex(wrongLegacy, modes) == uint.MaxValue &&
+            CcdLayout(sourceFirst, wrongLegacy).Sources.Length == 0,
+            "CCD C: wrong-type small indexes do not shift to the valid mode at index zero");
+        var desktopImage = CcdPath(1, 0x1, 0x1ffff, 2);
+        var imageModes = new[] { modes[0], modes[1], new Ccd.Mode { Type = 3 } };
+        Check(Ccd.TargetIndex(desktopImage, imageModes) == 0,
+            "CCD C: a desktop-image entry permits the packed target index fallback");
+
+        var wrongTypeFirst = new[] { new Ccd.Mode { Type = 3 }, modes[1] };
+        foreach (uint invalid in new uint[] { 0xffffffff, 0xffff0000, 0x0000ffff, 0x0009ffff })
+        {
+            var path = CcdPath(1, 0x1, invalid, invalid);
+            layout = CcdLayout(wrongTypeFirst, path);
+            Check(Ccd.SourceIndex(path, wrongTypeFirst) == uint.MaxValue &&
+                Ccd.TargetIndex(path, wrongTypeFirst) == uint.MaxValue &&
+                layout.Sources.Length == 0 && !layout.Targets.Single().PrimarySource &&
+                !Ccd.CanDisableTarget(new Ccd.DisplayPath[0], wrongTypeFirst, path),
+                "CCD D: invalid mode 0x" + invalid.ToString("X8") + " adds no source or primary");
+        }
+    }
+
     private static void CheckProbe()
     {
         var cache = new DisplayPaths.TopologyCache();
@@ -176,6 +268,7 @@ internal static class P1Checks
             Check(count == 1, "disposing topology scheduler cancels callback");
         }
         CheckTargetTopology(new JavaScriptSerializer());
+        CheckCcdModeIndexes();
         CheckProbe();
         string file = Path.Combine(args[0], "fixture.log");
         File.WriteAllText(file, "Info: Found encoder NVENC private=secret-fixture\nError: encoder AMF failed C:\\Users\\private-user\n");

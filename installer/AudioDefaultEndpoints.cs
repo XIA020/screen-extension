@@ -265,6 +265,18 @@ public static class AudioDefaultEndpoints
         return (endpoint.Id ?? "").Trim().ToLowerInvariant();
     }
 
+    private struct VirtualMicCandidate
+    {
+        public readonly Endpoint Endpoint;
+        public readonly string Kind;
+
+        public VirtualMicCandidate(Endpoint endpoint)
+        {
+            Endpoint = endpoint;
+            Kind = VirtualMicKind(endpoint);
+        }
+    }
+
     public static VirtualMicEvaluation EvaluateVirtualMicPairs(
         IEnumerable<Endpoint> endpoints,
         string[] defaultEndpoints,
@@ -296,7 +308,7 @@ public static class AudioDefaultEndpoints
 
         var pairs = new List<VirtualMicPair>();
         var grouped = all
-            .Select(endpoint => new { Endpoint = endpoint, Kind = VirtualMicKind(endpoint) })
+            .Select(endpoint => new VirtualMicCandidate(endpoint))
             .Where(item => item.Kind != null)
             .GroupBy(item => item.Kind + "|" + (item.Endpoint.ContainerId ?? "").Trim().ToLowerInvariant(), StringComparer.OrdinalIgnoreCase);
 
