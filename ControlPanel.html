@@ -102,10 +102,23 @@ p{color:#bbbdc2;margin-bottom:12px}
 .audio-modes { display:flex; flex-wrap:wrap; gap:3px; }
 .audio-modes button[aria-checked="true"] { background:#146382; color:white; }
 [data-audio-status]:empty { display:none; }
-#release-tools { margin: 0 0 12px; }
-#release-details { margin-top: 6px; max-width: 68ch; }
+#release-tools { margin: 0 0 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+#release-details { flex-basis: 100%; margin-top: 2px; max-width: 68ch; }
 #release-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 #release-summary, #release-time { font-size: .9em; }
+#plugins { background: none; border: 0; padding: 8px 0 0; }
+.plugins-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.plugin-card { background: #21242a; border: 1px solid #363e49; border-radius: 12px; padding: 20px; display: grid; gap: 12px; align-content: start; }
+.plugin-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.plugin-header p { margin: 4px 0 0; font-size: 13px; color: #aebacb; }
+.plugin-badge { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #191b1d; border: 1px solid #363e49; color: #aebacb; }
+.plugin-badge.installed { background: #123e2e; border-color: #2f8f69; color: #8fe3be; }
+.plugin-body { display: grid; gap: 10px; }
+.camera-slot-card { background: #191b1d; border: 1px solid #323842; border-radius: 8px; padding: 12px; display: grid; gap: 10px; }
+.camera-slot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.camera-slot-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.camera-slot-card input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: #79c3fb; }
+.camera-slot-card .preview { height: min(32vh, 280px); }
 .mic-control-group { position: relative; display: inline-flex; align-items: center; gap: 6px; }
 .mic-split { display: inline-flex; align-items: stretch; }
 .mic-split #mic-toggle-btn { display: inline-flex; align-items: center; gap: 6px; border-top-right-radius: 0; border-bottom-right-radius: 0; padding: 8px 12px; transition: background .15s, border-color .15s, box-shadow .15s; }
@@ -113,14 +126,15 @@ p{color:#bbbdc2;margin-bottom:12px}
 .mic-split #mic-toggle-btn.mic-active { background: #136f52; border-color: #44e5a5; color: #fff; box-shadow: 0 0 0 2px rgba(68,229,165,.35); }
 .mic-split #mic-toggle-btn.mic-waiting { background: #6f5213; border-color: #f2c14e; color: #fff; box-shadow: 0 0 0 2px rgba(242,193,78,.3); }
 .mic-split #mic-menu-toggle { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: 0; padding: 8px 10px; line-height: 1; }
-#mic-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: min(320px, 86vw); background: #222427; border: 1px solid #45474b; border-radius: 10px; padding: 14px; box-shadow: 0 10px 28px rgba(0,0,0,.45); display: grid; gap: 10px; }
+#mic-menu { background: #191b1d; border: 1px solid #363e49; border-radius: 8px; padding: 14px; display: grid; gap: 10px; margin-top: 4px; }
 #mic-menu label { display: grid; gap: 4px; font-size: 13px; color: #c1c8d2; }
 #mic-menu select { width: 100%; background: #171a20; color: #f4f6fa; border-color: #363e49; padding: 6px 8px; }
 #mic-menu .mic-menu-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
-#mic-driver-guide { font-size: 12px; color: #e7bf81; line-height: 1.5; background: #191b1d; border-radius: 6px; padding: 8px 10px; }
+#mic-driver-guide { font-size: 12px; color: #e7bf81; line-height: 1.5; background: #222427; border-radius: 6px; padding: 8px 10px; }
 #mic-driver-guide a { color: #79c3fb; }
-#mic-status-bar { margin: -8px 0 12px; font-size: 13px; color: #9bd0fa; }
+#mic-status-bar { margin: 0; font-size: 13px; color: #9bd0fa; }
 #mic-status-bar.mic-error { color: #f29b9b; }
+#camera-addon-status, #camera-empty-hint { margin: 0; font-size: 13px; color: #aebacb; }
 </style>
 </head>
 <body>
@@ -131,17 +145,7 @@ p{color:#bbbdc2;margin-bottom:12px}
   <small id="stream-address" hidden></small>
   <button id="release-check" type="button">检查正式版</button>
   <button id="release-check-beta" type="button">手动检查内测版</button>
-  <button id="diagnostics-download" type="button">导出脱敏诊断</button>
-  <button id="feedback-preview" type="button">预览脱敏反馈</button>
-  <dialog id="feedback-dialog">
-    <h2>本地反馈摘要</h2>
-    <pre id="feedback-summary"></pre>
-    <button id="feedback-copy" type="button">一键复制反馈</button>
-    <button id="feedback-close" type="button">关闭</button>
-    <span id="feedback-result" role="status"></span>
-  </dialog>
   <button id="diagnostics-upload" type="button">上传诊断反馈</button>
-  <span id="diagnostics-status" role="status"></span>
   <details id="release-details">
     <summary id="release-summary">更新状态</summary>
     <p id="release-status" role="status"></p>
@@ -158,8 +162,9 @@ p{color:#bbbdc2;margin-bottom:12px}
   </details>
 </div>
 <nav aria-label="设置分类">
-<button aria-selected="false" data-tab="layout">屏幕排列</button>
 <button aria-selected="true" data-tab="devices">设备</button>
+<button aria-selected="false" data-tab="layout">屏幕排列</button>
+<button aria-selected="false" data-tab="plugins">插件</button>
 </nav>
 <section id="orphan-displays" hidden>
   <p id="orphan-displays-summary" role="status"></p>
@@ -176,53 +181,21 @@ p{color:#bbbdc2;margin-bottom:12px}
 <div class="device-heading">
 <h2>设备</h2>
 <div class="actions">
-<span id="mic-install-wrap" class="mic-control-group">
-<button id="mic-install-btn" type="button">安装麦克风插件</button>
-</span>
-<span id="mic-toolbar" class="mic-control-group" hidden>
-<span class="mic-split">
-<button id="mic-toggle-btn" type="button" aria-pressed="false" title="点击开启或关闭设备麦克风">
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.93V20h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-2.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0z"/></svg>
-<span id="mic-toggle-label">麦克风</span>
-</button>
-<button id="mic-menu-toggle" type="button" aria-expanded="false" aria-controls="mic-menu" aria-label="选择麦克风与设备">▾</button>
-</span>
-<div id="mic-menu" hidden>
-<label>采集设备（默认记住常用设备）
-<select id="mic-source-select" aria-label="选择麦克风采集设备"></select>
-</label>
-<label>虚拟麦克风通道（与声音跟随隔离）
-<select id="mic-endpoint-select" aria-label="选择虚拟麦克风通道"></select>
-</label>
-<label>输入增益 <span id="mic-gain-value">0 dB</span>
-<input id="mic-gain" type="range" min="-12" max="12" step="1" value="0">
-</label>
-<div id="mic-driver-guide" hidden>
-未检测到独立虚拟麦克风驱动。可安装官方 <a id="mic-vbcable-link" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener noreferrer">VB-Audio Cable A+B</a> 或通过 <a id="mic-steam-link" href="https://store.steampowered.com/" target="_blank" rel="noopener noreferrer">Steam</a> 获取 Steam Streaming Microphone（标准 VB-CABLE 保留给声音跟随，避免回声）。
-</div>
-<div class="mic-menu-actions">
-<button id="mic-mute-btn" type="button" disabled>静音停止</button>
-<button id="mic-uninstall-btn" type="button">卸载插件</button>
-</div>
-</div>
-</span>
-<button id="scan-devices" type="button">扫描网络上的设备</button>
-<button id="scan-usb" type="button">扫描 USB 设备</button>
+<button id="scan-devices" type="button">扫描设备</button>
 <button id="paired-toggle" type="button" aria-expanded="false" aria-controls="paired-panel">已配对设备</button>
 </div>
 </div>
-<p id="mic-status-bar" role="status" hidden></p>
 <details id="connection-guide" class="connection-guide">
 <summary>首次连接指引</summary>
 <ul>
-<li><strong>无线：</strong>在 Windows「设置 → 网络和 Internet → 移动热点」开启热点，在手机或平板的 Wi-Fi 设置里加入该热点。回到控制台点「扫描网络上的设备」。</li>
-<li><strong>USB 有线：</strong>用数据线连接电脑，在安卓系统设置开启「USB 共享网络」即可走有线串流，无需开启 Windows 移动热点（真我 GT6 已实测通过；若设备无该入口如 MatePad，请改用无线热点）。若遇到断开或重新插拔数据线，安卓系统通常会自动关闭该开关，请重新进入设置开启并稍候片刻，再点「扫描 USB 设备」。</li>
+<li><strong>无线：</strong>在 Windows「设置 → 网络和 Internet → 移动热点」开启热点，在手机或平板的 Wi-Fi 设置里加入该热点（或连入同一局域网）。</li>
+<li><strong>USB 有线：</strong>用数据线连接电脑，在安卓系统设置开启「USB 共享网络」即可走有线串流（若重插数据线，系统可能会自动关闭该开关，请重新开启）。</li>
 </ul>
-<p>让安卓端「屏幕扩展」停在首页。在电脑选择设备并点「连接」，首次请在安卓端确认，再把它显示的配对码输入电脑控制台。</p>
+<p>让安卓端「屏幕扩展」停在首页，点击「扫描设备」选择设备并连接；首次请在安卓端确认，再将配对码输入电脑控制台。</p>
 </details>
 <div class="pair-tools" id="discovered" hidden>
 <p id="scan-status" role="status"></p>
-<ul id="discovered-list" aria-label="网络上的设备"></ul>
+<ul id="discovered-list" aria-label="可连接的设备"></ul>
 </div>
 <form class="settings" id="pair-access" method="post" hidden>
 <label>Sunshine 用户名<input name="username" autocomplete="username" required></label>
@@ -261,16 +234,11 @@ p{color:#bbbdc2;margin-bottom:12px}
 <button type="button" role="radio" aria-checked="false" data-audio-mode="follow" disabled>声音跟随窗口</button>
 </div>
 <p data-audio-status role="status"></p>
-<label><input type="checkbox" data-camera disabled>开启摄像头</label>
-<button type="button" data-lens hidden disabled>切换前后摄像头</button>
-<button type="button" data-camera-install>下载并安装摄像头组件</button>
-<p data-camera-status role="status">虚拟摄像头组件默认未安装，可按需下载安装</p>
 <button type="button" data-disconnect hidden>断开连接</button>
 <button type="button" data-open-pairing hidden>解除配对</button>
 </div>
 <small data-disconnect-hint hidden></small>
 <p data-device-feedback role="status" hidden></p>
-<div class="preview" hidden><span>等待设备回传画面</span><img alt="设备摄像头实时画面" hidden></div>
 </div>
 </template>
 <template id="pair-tools-template">
@@ -287,6 +255,92 @@ p{color:#bbbdc2;margin-bottom:12px}
 </div>
 </div>
 </template>
+</section>
+<section id="plugins" hidden>
+<div class="plugins-grid">
+<article class="plugin-card" id="plugin-mic">
+  <div class="plugin-header">
+    <div>
+      <h2>麦克风插件</h2>
+      <p>将安卓设备麦克风经加密通道回传为 Windows 虚拟麦克风。</p>
+    </div>
+    <span id="mic-plugin-badge" class="plugin-badge">未安装</span>
+  </div>
+  <div class="plugin-body">
+    <div id="mic-install-wrap" class="mic-control-group">
+      <button id="mic-install-btn" type="button">安装麦克风插件</button>
+    </div>
+    <div id="mic-toolbar" hidden>
+      <span class="mic-split">
+        <button id="mic-toggle-btn" type="button" aria-pressed="false" title="点击开启或关闭设备麦克风">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.93V20h3a1 1 0 1 1 0 2H8a1 1 0 1 1 0-2h3v-2.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0z"/></svg>
+          <span id="mic-toggle-label">麦克风</span>
+        </button>
+        <button id="mic-menu-toggle" type="button" aria-expanded="false" aria-controls="mic-menu" aria-label="展开麦克风设置">▾</button>
+      </span>
+      <div id="mic-menu" hidden>
+        <label>采集设备（默认记住常用设备）
+          <select id="mic-source-select" aria-label="选择麦克风采集设备"></select>
+        </label>
+        <label>虚拟麦克风通道（与声音跟随隔离）
+          <select id="mic-endpoint-select" aria-label="选择虚拟麦克风通道"></select>
+        </label>
+        <label>输入增益 <span id="mic-gain-value">0 dB</span>
+          <input id="mic-gain" type="range" min="-12" max="12" step="1" value="0">
+        </label>
+        <div id="mic-driver-guide" hidden>
+          未检测到独立虚拟麦克风驱动。可安装官方 <a id="mic-vbcable-link" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener noreferrer">VB-Audio Cable A+B</a> 或通过 <a id="mic-steam-link" href="https://store.steampowered.com/" target="_blank" rel="noopener noreferrer">Steam</a> 获取 Steam Streaming Microphone（标准 VB-CABLE 保留给声音跟随，避免回声）。
+        </div>
+        <div class="mic-menu-actions">
+          <button id="mic-mute-btn" type="button" disabled>静音停止</button>
+          <button id="mic-uninstall-btn" type="button">卸载插件</button>
+        </div>
+      </div>
+    </div>
+    <p id="mic-status-bar" role="status" hidden></p>
+  </div>
+</article>
+<article class="plugin-card" id="plugin-camera">
+  <div class="plugin-header">
+    <div>
+      <h2>摄像头插件</h2>
+      <p>将安卓设备摄像头画面回传为 Windows 虚拟摄像头。</p>
+    </div>
+    <span id="camera-plugin-badge" class="plugin-badge">未安装</span>
+  </div>
+  <div class="plugin-body">
+    <div id="camera-install-wrap">
+      <button id="camera-install-btn" type="button">下载并安装摄像头组件</button>
+    </div>
+    <p id="camera-addon-status" role="status">虚拟摄像头组件默认未安装，可按需下载安装</p>
+    <p id="camera-empty-hint" hidden>连接扩展设备后，可在此开启设备摄像头并查看画面。</p>
+    <div id="camera-slots">
+      <div class="camera-slot-card" id="camera-slot-1" hidden>
+        <div class="camera-slot-row">
+          <strong data-camera-device-name>扩展屏设备</strong>
+          <div class="camera-slot-controls">
+            <label><input type="checkbox" data-camera disabled>开启摄像头</label>
+            <button type="button" data-lens hidden disabled>切换前后摄像头</button>
+          </div>
+        </div>
+        <p data-camera-slot-feedback role="status" hidden></p>
+        <div class="preview" hidden><span>等待设备回传画面</span><img alt="设备摄像头实时画面" hidden></div>
+      </div>
+      <div class="camera-slot-card" id="camera-slot-2" hidden>
+        <div class="camera-slot-row">
+          <strong data-camera-device-name>扩展屏</strong>
+          <div class="camera-slot-controls">
+            <label><input type="checkbox" data-camera disabled>开启摄像头</label>
+            <button type="button" data-lens hidden disabled>切换前后摄像头</button>
+          </div>
+        </div>
+        <p data-camera-slot-feedback role="status" hidden></p>
+        <div class="preview" hidden><span>等待设备回传画面</span><img alt="设备摄像头实时画面" hidden></div>
+      </div>
+    </div>
+  </div>
+</article>
+</div>
 </section>
 
 <p id="notice" role="status"></p><p id="reconnect-stage" role="status" hidden></p>
@@ -393,41 +447,6 @@ async function readPanelJson(response, fallback, {emptyStatus, validate} = {}) {
 }
 
 const endpoint = (route, data = {}) => '/' + route + '?' + new URLSearchParams({key, ...data});
-byId('feedback-preview').addEventListener('click', () => {
-    byId('feedback-summary').textContent = JSON.stringify(localSummary(), null, 2);
-    byId('feedback-result').textContent = '';
-    byId('feedback-dialog').showModal();
-});
-byId('feedback-close').addEventListener('click', () => byId('feedback-dialog').close());
-byId('feedback-copy').addEventListener('click', async () => {
-    try {
-        await navigator.clipboard.writeText(byId('feedback-summary').textContent);
-        byId('feedback-result').textContent = '已复制，未上传。';
-    } catch { byId('feedback-result').textContent = '无法访问剪贴板，请选中摘要手动复制。'; }
-});
-byId('diagnostics-download').addEventListener('click', async event => {
-    const button = event.currentTarget;
-    const status = byId('diagnostics-status');
-    button.disabled = true;
-    status.textContent = '正在生成诊断…';
-    try {
-        const response = await fetchPanel(endpoint('diagnostics'));
-        if (!response.ok) await readPanelJson(response, '暂时无法下载诊断。');
-        const report = await readPanelJson(response, '诊断数据不完整。');
-        report.panelFailure = recentFailure;
-        const url = URL.createObjectURL(new Blob([JSON.stringify(report)], {type:'application/json'}));
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'TabletDisplay-diagnostics.json';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        status.textContent = '已生成脱敏诊断。';
-    } catch {
-        status.textContent = '导出失败，请重试。';
-    } finally {
-        button.disabled = false;
-    }
-});
 const diagnosticDialog = byId('diagnostic-dialog');
 const diagnosticNote = byId('diagnostic-note');
 const diagnosticContact = byId('diagnostic-contact');
@@ -463,14 +482,14 @@ async function previewDiagnostic() {
             note: diagnosticNote.value, contact: diagnosticContact.value
         });
         if (revision !== diagnosticRevision) return;
-        diagnosticMessage.textContent = preview.IsValid ? '' : preview.Message + ' 可改用本地导出。';
+        diagnosticMessage.textContent = preview.IsValid ? '' : preview.Message;
         byId('diagnostic-preview-size').textContent = preview.Utf8ByteCount + ' / 65,536 字节';
         byId('diagnostic-json').textContent = preview.Json || '';
         diagnosticTicket = ticket;
         diagnosticConfirm.disabled = !ticket;
     } catch (error) {
         if (revision === diagnosticRevision)
-            diagnosticMessage.textContent = '无法生成预览。' + error.message + ' 可改用本地导出。';
+            diagnosticMessage.textContent = '无法生成预览。' + error.message;
     } finally {
         diagnosticPreview.disabled = false;
     }
@@ -506,10 +525,10 @@ diagnosticConfirm.addEventListener('click', async () => {
         } else {
             const wait = result.ErrorCode === 'rate_limited' && result.RetryAfterSeconds != null ?
                 ' 请等待 ' + result.RetryAfterSeconds + ' 秒。' : '';
-            diagnosticMessage.textContent = result.Message + wait + ' 可改用本地导出。';
+            diagnosticMessage.textContent = result.Message + wait;
         }
     } catch (error) {
-        diagnosticMessage.textContent = '上传失败。' + error.message + ' 可改用本地导出。';
+        diagnosticMessage.textContent = '上传失败。' + error.message;
     } finally {
         diagnosticBusy = false;
         diagnosticPreview.disabled = diagnosticNote.disabled = diagnosticContact.disabled = false;
@@ -618,6 +637,11 @@ function updateMicControls(snapshot) {
     const addon = snapshot?.micAddon || null;
     const mic = snapshot?.mic || null;
     const installed = addon?.state === 'installed';
+    const micBadge = byId('mic-plugin-badge');
+    if (micBadge) {
+        micBadge.textContent = installed ? '已安装' : '未安装';
+        micBadge.classList.toggle('installed', installed);
+    }
     micInstallWrap.hidden = installed;
     micToolbar.hidden = !installed;
     if (!installed) {
@@ -985,15 +1009,15 @@ pairAccess.onsubmit = async event => {
     }
 };
 
-const scanButton = byId('scan-devices'), usbScanButton = byId('scan-usb'), scanPanel = byId('discovered');
+const scanButton = byId('scan-devices'), scanPanel = byId('discovered');
 const scanStatus = byId('scan-status'), scanList = byId('discovered-list');
 const discovered = new Map();
-let scanning = false, connecting = false, scanTransport = 'network';
+let scanning = false, connecting = false;
 let showInitialGuide = true;
 let needsInitialScan = true;
 
 function enableScanning(enabled) {
-    scanButton.disabled = usbScanButton.disabled = !enabled;
+    scanButton.disabled = !enabled;
 }
 
 function sessionFor(slot,snapshot = state) {
@@ -1024,17 +1048,16 @@ function drawDiscovered() {
     }));
 }
 
-async function scanDevices(transport = scanTransport) {
+async function scanDevices() {
     if (scanning || connecting || state?.startupPending || state?.startupFailed) return;
-    scanTransport = transport;
     scanning = true;
     enableScanning(false);
     scanPanel.hidden = false;
-    showStatus(scanStatus,transport === 'usb' ? '正在扫描 USB 设备…' : '正在扫描网络上的设备…');
+    showStatus(scanStatus,'正在扫描局域网与 USB 设备…');
     try {
-        const response = await fetchPanel(endpoint('devices/scan',{transport}),{method:'POST'});
+        const response = await fetchPanel(endpoint('devices/scan',{transport:'all'}),{method:'POST'});
         const result = await readPanelJson(response, response.status === 404
-            ? '请先安装新版 Windows 端，再扫描网络上的设备。' : '暂时无法扫描网络上的设备。', {
+            ? '请先安装新版 Windows 端，再扫描设备。' : '暂时无法扫描设备。', {
             validate: data => Array.isArray(data.devices)
         });
         discovered.clear();
@@ -1043,15 +1066,14 @@ async function scanDevices(transport = scanTransport) {
         }
         drawDiscovered();
         showStatus(scanStatus,scanList.children.length ? '' :
-            (transport === 'usb' ? '未发现 USB 扩展设备。请保持安卓端在「屏幕扩展」首页；若刚重新插线，请检查「USB 共享网络」是否开启。' : '未发现可连接设备。请打开手机或平板上的「屏幕扩展」。'));
+            '未发现可连接设备。请保持手机或平板在「屏幕扩展」首页，确认已加入同一 Wi-Fi / 热点或已开启「USB 共享网络」。');
     } catch (error) {
         discovered.clear();
         drawDiscovered();
-        showStatus(scanStatus,panelMessage(error, '暂时无法扫描网络上的设备。'));
+        showStatus(scanStatus,panelMessage(error, '暂时无法扫描设备。'));
     } finally { scanning = false; enableScanning(true); }
 }
-scanButton.onclick = () => scanDevices('network');
-usbScanButton.onclick = () => scanDevices('usb');
+scanButton.onclick = () => scanDevices();
 
 async function connectDevice(device) {
     if (connecting || scanning) return;
@@ -1135,7 +1157,7 @@ function setupResolution(widget,slot) {
     const select = widget.querySelector('[data-desktop-resolution]');
     const refresh = widget.querySelector('[data-desktop-rate]');
     const note = widget.querySelector('[data-resolution-note]');
-    let target, modes = null, current, currentRate, stream, saving = false, expanded = false, retryAfter = 0;
+    let target, modes = null, current, currentRate, stream, saving = false, expanded = false, retryAfter = 0, pending = null;
     const modeKey = mode => mode.w + 'x' + mode.h;
     const modeLabel = key => key.replace('x',' × ');
 
@@ -1177,18 +1199,25 @@ function setupResolution(widget,slot) {
         const request = target;
         const [width,height] = mode.split('x');
         saving = true;
+        pending = {mode, rate: rate ? Number(rate) : null, expires: Date.now() + 6000};
         updateOptions();
         showStatus(note,'正在应用显示设置…');
         try {
             const parameters = rate ? {...request,width,height,rate} : {...request,width,height};
             const response = await fetchPanel(endpoint('resolution',parameters),{method:'POST'});
-            await readPanelJson(response, 'Windows 无法应用此显示模式。', {validate: data => data.result === 0});
+            const applied = await readPanelJson(response, 'Windows 无法应用此显示模式。', {validate: data => data.result === 0});
             if (target !== request) return;
-            current = mode;
-            if (rate) currentRate = Number(rate);
+            const appliedMode = applied.w && applied.h ? applied.w + 'x' + applied.h : mode;
+            const appliedRate = applied.rate || (rate ? Number(rate) : currentRate);
+            current = appliedMode;
+            if (appliedRate) currentRate = appliedRate;
+            pending = {mode: appliedMode, rate: appliedRate || null, expires: Date.now() + 3500};
             showStatus(note,'');
         } catch (error) {
-            if (target === request) showStatus(note,error.message);
+            if (target === request) {
+                pending = null;
+                showStatus(note,error.message);
+            }
         } finally {
             if (target === request) {
                 saving = false;
@@ -1211,14 +1240,25 @@ function setupResolution(widget,slot) {
     refresh.onchange = () => apply(current,refresh.value);
 
     return (session,desktop,rate) => {
-        current = desktop?.w && desktop?.h ? desktop.w + 'x' + desktop.h : '';
-        currentRate = rate;
+        const observed = desktop?.w && desktop?.h ? desktop.w + 'x' + desktop.h : '';
+        if (pending) {
+            const modeMatched = observed === pending.mode;
+            const rateMatched = !pending.rate || rate === pending.rate;
+            if (modeMatched && rateMatched) {
+                pending = null;
+            } else if (!saving && Date.now() >= pending.expires) {
+                pending = null;
+            }
+        }
+        current = pending ? pending.mode : observed;
+        currentRate = pending && pending.rate ? pending.rate : rate;
         stream = session.activeMode;
         const id = session.available && desktop?.id ? session.deviceId : null;
         if (id !== (target?.id ?? null) || id && desktop.id !== target.display) {
             target = id ? {screen:slot,id,display:desktop.id} : null;
             modes = null;
             saving = false;
+            pending = null;
             expanded = false;
             retryAfter = 0;
             showStatus(note,'');
@@ -1239,13 +1279,50 @@ function setupResolution(widget,slot) {
     };
 }
 
+const cameraInstallBtn = byId('camera-install-btn');
+const cameraInstallWrap = byId('camera-install-wrap');
+const cameraAddonStatus = byId('camera-addon-status');
+const cameraPluginBadge = byId('camera-plugin-badge');
+const cameraEmptyHint = byId('camera-empty-hint');
+let cameraSubmission = false, cameraRequestMessage = '';
+cameraInstallBtn.onclick = async () => {
+    cameraSubmission = cameraInstallBtn.disabled = true;
+    cameraRequestMessage = '';
+    try {
+        const response = await fetchPanel(endpoint('camera-addon/install'), {method:'POST'});
+        await readPanelJson(response, '无法提交摄像头插件安装请求。', {emptyStatus:202});
+    } catch (error) {
+        cameraRequestMessage = panelMessage(error, '无法提交摄像头安装请求，请重试。');
+        showStatus(cameraAddonStatus, cameraRequestMessage);
+    } finally {
+        cameraSubmission = false;
+    }
+};
+
+function updateCameraAddonPanel(snapshot) {
+    const addon = snapshot?.cameraAddon;
+    const cameraReady = addon?.state === 'installed';
+    cameraPluginBadge.textContent = cameraReady ? '已安装' : '未安装';
+    cameraPluginBadge.classList.toggle('installed', cameraReady);
+    cameraInstallWrap.hidden = cameraReady;
+    cameraInstallBtn.disabled = !addon || addon.busy || cameraSubmission;
+    if (addon?.busy || cameraReady) cameraRequestMessage = '';
+    const progress = addon?.state === 'downloading' && addon.total > 0
+        ? ' ' + Math.floor(100 * addon.received / addon.total) + '%' : '';
+    showStatus(cameraAddonStatus, cameraReady ? '' : (cameraRequestMessage || addon?.message || '虚拟摄像头组件默认未安装，可按需下载安装') + progress);
+    const hasConnected = Boolean(snapshot?.available || snapshot?.secondary?.available);
+    cameraEmptyHint.hidden = !cameraReady || hasConnected;
+}
+
 function setupDeviceControls(card,slot) {
     const widget = byId('device-controls-template').content.firstElementChild.cloneNode(true);
     card.insertBefore(widget,card.querySelector('.touch-setting'));
-    const audio = widget.querySelectorAll('[data-audio-mode]'), camera = widget.querySelector('[data-camera]');
-    const lens = widget.querySelector('[data-lens]');
-    const installCamera = widget.querySelector('[data-camera-install]');
-    const cameraStatus = widget.querySelector('[data-camera-status]');
+    const audio = widget.querySelectorAll('[data-audio-mode]');
+    const cameraCard = byId('camera-slot-' + slot);
+    const cameraName = cameraCard.querySelector('[data-camera-device-name]');
+    const camera = cameraCard.querySelector('[data-camera]');
+    const lens = cameraCard.querySelector('[data-lens]');
+    const cameraSlotFeedback = cameraCard.querySelector('[data-camera-slot-feedback]');
     const disconnect = widget.querySelector('[data-disconnect]');
     const disconnectHint = widget.querySelector('[data-disconnect-hint]');
     const openPairing = widget.querySelector('[data-open-pairing]');
@@ -1257,9 +1334,9 @@ function setupDeviceControls(card,slot) {
     const desktopSettings = widget.querySelectorAll('[data-desktop-setting]');
     const fps = widget.querySelector('[data-fps]'), fpsNote = widget.querySelector('[data-fps-note]');
     const feedback = widget.querySelector('[data-device-feedback]');
-    const preview = widget.querySelector('.preview'), image = preview.querySelector('img');
+    const preview = cameraCard.querySelector('.preview'), image = preview.querySelector('img');
     const placeholder = preview.querySelector('span');
-    let savingAudio = null, savingFps = null, fpsError = '', changing = false, frameUrl, message = '', disconnecting = null;
+    let savingAudio = null, savingFps = null, fpsError = '', changing = false, frameUrl, message = '', cameraMessage = '', disconnecting = null;
 
     fps.onchange = async () => {
         const previous = sessionFor(slot).savedMode, value = Number(fps.value);
@@ -1334,27 +1411,13 @@ function setupDeviceControls(card,slot) {
     async function cameraCommand(command) {
         if (changing) return;
         changing = camera.disabled = lens.disabled = true;
-        message = '';
+        cameraMessage = '';
         try {
             const response = await fetchPanel(endpoint('camera',{screen:slot,command}),{method:'POST'});
             await readPanelJson(response, '无法更改摄像头状态。', {emptyStatus:204});
-        } catch (error) { message = panelMessage(error, '无法更改摄像头状态。'); }
+        } catch (error) { cameraMessage = panelMessage(error, '无法更改摄像头状态。'); }
         finally { changing = false; }
     }
-    let cameraSubmission = false, cameraRequestMessage = '';
-    installCamera.onclick = async () => {
-        cameraSubmission = installCamera.disabled = true;
-        cameraRequestMessage = '';
-        try {
-            const response = await fetchPanel(endpoint('camera-addon/install'), {method:'POST'});
-            await readPanelJson(response, '无法提交摄像头插件安装请求。', {emptyStatus:202});
-        } catch (error) {
-            cameraRequestMessage = panelMessage(error, '无法提交摄像头安装请求，请重试。');
-            showStatus(cameraStatus, cameraRequestMessage);
-        } finally {
-            cameraSubmission = false;
-        }
-    };
     camera.onchange = () => cameraCommand(camera.checked ? 1 : 0);
     lens.onclick = () => cameraCommand(2);
 
@@ -1429,16 +1492,13 @@ function setupDeviceControls(card,slot) {
         showStatus(widget.querySelector('[data-audio-status]'), audioStatusText);
         const addon = state?.cameraAddon;
         const cameraReady = addon?.state === 'installed';
+        cameraCard.hidden = !cameraReady || !session.available;
+        cameraName.textContent = readableDeviceName(session.device) || ('扩展屏 ' + slot);
         camera.disabled = !cameraReady || changing || !session.available;
         if (!changing || !cameraReady) camera.checked = cameraReady && session.enabled === true;
         lens.disabled = !cameraReady || changing || !session.enabled || !session.switchable || !session.receiving;
         lens.hidden = !cameraReady || !session.enabled || !session.switchable;
-        installCamera.hidden = cameraReady;
-        installCamera.disabled = !addon || addon.busy || cameraSubmission;
-        if (addon?.busy || cameraReady) cameraRequestMessage = '';
-        const progress = addon?.state === 'downloading' && addon.total > 0
-            ? ' ' + Math.floor(100 * addon.received / addon.total) + '%' : '';
-        showStatus(cameraStatus, cameraReady ? '' : (cameraRequestMessage || addon?.message || '虚拟摄像头组件默认未安装，可按需下载安装') + progress);
+        showStatus(cameraSlotFeedback, cameraMessage);
         const pendingAudio = supported && session.audio !== session.savedAudio
             ? '声音设置已保存，重连后生效。' : '';
         showStatus(feedback,disconnecting ? '正在断开连接…' :
@@ -1449,7 +1509,7 @@ function setupDeviceControls(card,slot) {
 
     async function refreshFrame(session) {
         let next;
-        if (session.receiving && !document.hidden && !byId('devices').hidden) {
+        if (session.receiving && !document.hidden && !byId('plugins').hidden) {
             try {
                 const response = await fetchPanel(endpoint('frame',{screen:slot}));
                 if (response.status === 200) next = URL.createObjectURL(await response.blob());
@@ -1624,6 +1684,7 @@ async function refresh() {
                 : state.supportLevel === 'full' ? '完整模式' : '';
         updateTouchMode();
         updateMicControls(state);
+        updateCameraAddonPanel(state);
         for (const control of pairControls) control.poll();
         updateCards();
         if (openPairedOnLoad) {

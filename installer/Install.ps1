@@ -2064,6 +2064,54 @@ function Clear-CopiedReadOnly([string]$Path) {
 
 # ----------------- 执行入口 -----------------
 
+function Set-VddMonitorCount([string]$ConfigPath, [int]$MinCount = 2) {
+    if (!(Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { return $false }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $rawBytes = [IO.File]::ReadAllBytes($ConfigPath)
+    $hasBom = $rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF
+    $text = try { [Text.Encoding]::UTF8.GetString($rawBytes, $(if ($hasBom) { 3 } else { 0 }), $rawBytes.Length - $(if ($hasBom) { 3 } else { 0 })) } catch { return $false }
+    $pattern = '(<monitors>\s*<count>)([0-9]+)(</count>\s*</monitors>)'
+    $match = [regex]::Match($text, $pattern)
+    if (!$match.Success) { return $false }
+    $current = 0
+    if (![int]::TryParse($match.Groups[2].Value, [ref]$current) -or $current -ge $MinCount) { return $false }
+    $updated = [regex]::Replace($text, $pattern, ('${1}' + $MinCount + '${3}'), 1)
+    $outEncoding = [Text.UTF8Encoding]::new($hasBom)
+    $stage = $ConfigPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($stage, $updated, $outEncoding)
+        [IO.File]::Replace($stage, $ConfigPath, [NullString]::Value)
+        return $true
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-MttDeviceProblemCode([string]$InstanceId) {
+    try {
+        $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue
+        if ($prop -and $null -ne $prop.Data) { return [int]$prop.Data }
+    } catch {}
+    return -1
+}
+
+function Get-MttDiagnosticsSummary {
+    try {
+        [TabletDisplay.DisplayPaths]::InvalidateAvailableCache()
+        $mttCount = [TabletDisplay.DisplayPaths]::AvailableMttCount()
+        $devs = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+        if (!$devs.Count) { return "targets=$mttCount,dev=0" }
+        $parts = foreach ($d in $devs) {
+            $prob = Get-MttDeviceProblemCode $d.InstanceId
+            "$($d.Status):$prob"
+        }
+        return "targets=$mttCount,dev=$($devs.Count),state=$($parts -join ';')"
+    } catch {
+        return ''
+    }
+}
+
 function Initialize-ProductDisplay {
     if (!$isolatedBase) {
         Add-Type -Path (Join-Path $PSScriptRoot 'app\MonitorProbe.cs')
@@ -2075,6 +2123,7 @@ function Initialize-ProductDisplay {
         $null = New-Item -ItemType Directory -Path (Split-Path $driverConfig) -Force
         if (Test-Path -LiteralPath (Join-Path $driver 'vdd_settings.xml')) {
             Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
+            $null = Set-VddMonitorCount $driverConfig 2
             $rec = Read-CleanupRecord
             if ($rec) {
                 $settingsBytes = [IO.File]::ReadAllBytes($driverConfig)
@@ -2118,9 +2167,28 @@ function Initialize-ProductDisplay {
     if (!$isolatedBase) {
         $existingMtt = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
             Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+        foreach ($mttDev in $existingMtt) {
+            $prob = Get-MttDeviceProblemCode $mttDev.InstanceId
+            if ($prob -eq 14) {
+                $rec = Read-CleanupRecord
+                if ($rec) {
+                    $rec.restartBoot = Get-CableBoot
+                    Write-CleanupRecord $rec
+                }
+                Write-Host 'TD_MTT_RESTART'
+                exit 3010
+            }
+        }
         if ($existingMtt.Count -eq 1 -and $existingMtt[0].Status -ne 'OK') {
             $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $existingMtt[0].InstanceId) @(0, 3010)
-            Start-Sleep -Milliseconds 600
+            Start-Sleep -Milliseconds 1000
+        } elseif ($existingMtt.Count -gt 1) {
+            foreach ($mttDev in $existingMtt) {
+                if ($mttDev.Status -ne 'OK' -and (Get-MttDeviceProblemCode $mttDev.InstanceId) -eq 22) {
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $mttDev.InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 600
+                }
+            }
         }
         Write-SetupProgress 28 '正在等待虚拟显示器就绪…'
         Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
@@ -2135,7 +2203,19 @@ function Initialize-ProductDisplay {
                 $command = [Text.Encoding]::Unicode.GetBytes('SETDISPLAYCOUNT 2' + [char]0)
                 $pipe.Write($command,0,$command.Length)
             } finally { $pipe.Dispose() }
-        }
+        } -MaxAttempts 5 -Fallback {
+            $updated = Set-VddMonitorCount $driverConfig 2
+            $singleMtt = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
+                Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+            if ($singleMtt.Count -eq 1) {
+                if ($updated -or $singleMtt[0].Status -ne 'OK') {
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/disable-device "{0}"' -f $singleMtt[0].InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 600
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $singleMtt[0].InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 1000
+                }
+            }
+        } -Detail { Get-MttDiagnosticsSummary }
         $display = $null
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')

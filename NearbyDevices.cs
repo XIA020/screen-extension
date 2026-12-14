@@ -136,6 +136,42 @@ internal sealed class NearbyDevices
                 !address.ToString().StartsWith("169.254.", StringComparison.Ordinal));
     }
 
+    public Device[] ScanAll(IPAddress localAddress)
+    {
+        lock (discovery)
+        {
+            var targets = new List<IPAddress>();
+            IPAddress wifi = IPAddress.IsLoopback(localAddress) ? ActiveHotspotAddress() : localAddress;
+            var usbAddresses = UsbAddresses().Distinct().ToArray();
+            if (wifi != null && !usbAddresses.Contains(wifi)) targets.Add(wifi);
+            // Scan USB adapters after Wi-Fi so a device reachable on both prefers wired USB.
+            foreach (var usbAddress in usbAddresses) targets.Add(usbAddress);
+            if (targets.Count == 0)
+            {
+                if (HasPendingUsbAdapter())
+                    throw new InvalidOperationException("USB 网络正在连接或尚未就绪，请稍候再试；或开启移动热点 / 连接同一局域网后重试。");
+                throw new InvalidOperationException("未检测到可用局域网、移动热点或 USB 共享网络。请连接同一 Wi-Fi、开启移动热点，或在安卓端开启「USB 共享网络」。");
+            }
+            var devices = new Dictionary<string, Device>();
+            Exception firstError = null;
+            int succeeded = 0;
+            foreach (var address in targets)
+            {
+                try
+                {
+                    foreach (var device in ScanNetwork(address)) devices[device.id] = device;
+                    succeeded++;
+                }
+                catch (Exception error)
+                {
+                    if (firstError == null) firstError = error;
+                }
+            }
+            if (succeeded == 0 && firstError != null) throw firstError;
+            return devices.Values.OrderBy(device => device.name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+    }
+
     public Device[] Scan(IPAddress localAddress, bool usb)
     {
         lock (discovery)

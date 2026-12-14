@@ -211,6 +211,42 @@ internal static class P1Checks
             }, target => null);
     }
 
+    private static void CheckApplyPositionsFallback()
+    {
+        const uint Active = 1, SetVirtual = 0x8000, Validate = 0x40, Apply = 0x80;
+        var layout = new Ccd.DesktopLayout(
+            new[] {
+                CcdPath(1, Active, 0x1ffff, 0xffff),
+                CcdPath(2, Active, 0x3ffff, 0x2ffff)
+            },
+            new[] {
+                new Ccd.Mode { Type = 2, TargetWidth = 2560, TargetHeight = 1600 },
+                new Ccd.Mode { Type = 1, Adapter = 1, Id = 1, Width = 2560, Height = 1600, X = 0, Y = 0 },
+                new Ccd.Mode { Type = 2, TargetWidth = 1920, TargetHeight = 1080 },
+                new Ccd.Mode { Type = 1, Adapter = 1, Id = 2, Width = 1920, Height = 1080, X = 2560, Y = 0 }
+            },
+            s => @"\\.\DISPLAY" + s.Id,
+            t => new Ccd.TargetName { FriendlyName = t.Id == 2 ? "VDD by MTT" : "Physical 1", DevicePath = "dev-" + t.Id },
+            t => null);
+        uint appliedFlags = 0;
+        Ccd.Mode[] appliedModes = null;
+        int result = layout.ApplyPositionsCore(
+            new Dictionary<string, Tuple<int, int>> { { @"\\.\DISPLAY2", Tuple.Create(320, 1600) } },
+            (pathCount, paths, modeCount, modes, flags) => {
+                if ((flags & SetVirtual) != 0) return 87;
+                if ((flags & Apply) != 0)
+                {
+                    appliedFlags = flags;
+                    appliedModes = modes;
+                }
+                return (flags & Validate) != 0 || (flags & Apply) != 0 ? 0 : 87;
+            },
+            () => { });
+        Check(result == 0 && (appliedFlags & SetVirtual) == 0 && appliedModes != null &&
+            appliedModes[3].X == 320 && appliedModes[3].Y == 1600,
+            "ApplyPositionsCore unpacks to standard CCD when SetVirtual returns Win32 87");
+    }
+
     private static void CheckOrphanRemovalPhysicalSafety()
     {
         const uint Active = 1, VirtualPath = 8, Validate = 0x40, Apply = 0x80, SaveToDatabase = 0x200, AllowChanges = 0x400, SetVirtual = 0x8000;
@@ -545,6 +581,7 @@ internal static class P1Checks
         CheckTargetTopology(new JavaScriptSerializer());
         CheckCcdModeIndexes();
         CheckEnableVirtualStandardFallback();
+        CheckApplyPositionsFallback();
         CheckOrphanRemovalPhysicalSafety();
         CheckProbe();
         string file = Path.Combine(args[0], "fixture.log");

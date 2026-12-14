@@ -578,6 +578,15 @@ namespace TabletDisplay
             {
                 if (positions.Count == 0) return 0;
                 if (ReadDesktopLayout(true).Generation != Generation) return InsufficientBuffer;
+                return ApplyPositionsCore(positions, SetDisplayConfig, Invalidate);
+            }
+
+            internal int ApplyPositionsCore(
+                IDictionary<string, Tuple<int, int>> positions,
+                Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
+                Action invalidate)
+            {
+                if (positions == null || positions.Count == 0) return 0;
                 var updated = (Mode[])modes.Clone();
                 foreach (var position in positions)
                 {
@@ -587,12 +596,100 @@ namespace TabletDisplay
                         updated[index].Y = position.Value.Item2;
                     }
                 }
-                uint pathCount = (uint)paths.Length, modeCount = (uint)updated.Length;
-                int result = SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Validate | SetVirtual);
-                result = result != 0 ? result :
-                    SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Apply | SaveToDatabase | SetVirtual);
-                Invalidate();
-                return result;
+                var candidates = BuildPositionCandidates(paths, updated);
+                int lastError = 87;
+                foreach (var candidate in candidates)
+                {
+                    var validatePaths = (DisplayPath[])candidate.Paths.Clone();
+                    var validateModes = (Mode[])candidate.Modes.Clone();
+                    int validateResult = setConfig((uint)validatePaths.Length, validatePaths,
+                        (uint)validateModes.Length, validateModes, candidate.BaseFlags | Validate);
+                    if (validateResult != 0)
+                    {
+                        lastError = validateResult;
+                        continue;
+                    }
+                    var applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                    var applyModes = (Mode[])candidate.Modes.Clone();
+                    int applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                        (uint)applyModes.Length, applyModes, candidate.BaseFlags | Apply | SaveToDatabase);
+                    if (applyResult != 0)
+                    {
+                        lastError = applyResult;
+                        continue;
+                    }
+                    if (invalidate != null) invalidate();
+                    return 0;
+                }
+                if (invalidate != null) invalidate();
+                return lastError;
+            }
+
+            private static List<RemovalCandidate> BuildPositionCandidates(DisplayPath[] currentPaths, Mode[] updatedModes)
+            {
+                var list = new List<RemovalCandidate>
+                {
+                    new RemovalCandidate {
+                        Paths = (DisplayPath[])currentPaths.Clone(),
+                        Modes = (Mode[])updatedModes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = false
+                    }
+                };
+
+                bool anyPackedNormalized = false;
+                var virtualNormalized = (DisplayPath[])currentPaths.Clone();
+                for (int i = 0; i < virtualNormalized.Length; i++)
+                {
+                    if (IsPackedWithoutVirtualFlag(virtualNormalized[i], updatedModes))
+                    {
+                        virtualNormalized[i].Flags |= VirtualPath;
+                        anyPackedNormalized = true;
+                    }
+                }
+                if (anyPackedNormalized)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = virtualNormalized,
+                        Modes = (Mode[])updatedModes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = true
+                    });
+                }
+
+                bool canUnpackAll = currentPaths.Length > 0;
+                var unpacked = (DisplayPath[])currentPaths.Clone();
+                var standardModes = new List<Mode>();
+                var standardIndexes = new uint[updatedModes.Length];
+                for (int i = 0; i < updatedModes.Length; i++)
+                {
+                    if (updatedModes[i].Type == DesktopImageMode) continue;
+                    standardIndexes[i] = (uint)standardModes.Count;
+                    standardModes.Add(updatedModes[i]);
+                }
+                for (int i = 0; i < unpacked.Length; i++)
+                {
+                    uint sIdx = SourceIndex(unpacked[i], updatedModes);
+                    uint tIdx = TargetIndex(unpacked[i], updatedModes);
+                    if (sIdx == InvalidMode || tIdx == InvalidMode)
+                    {
+                        canUnpackAll = false;
+                        break;
+                    }
+                    unpacked[i].Flags &= ~VirtualPath;
+                    unpacked[i].Source.Mode = standardIndexes[sIdx];
+                    unpacked[i].Target.Mode = standardIndexes[tIdx];
+                }
+                if (canUnpackAll)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = unpacked,
+                        Modes = standardModes.ToArray(),
+                        BaseFlags = Supplied,
+                        IsFallback = true
+                    });
+                }
+                return list;
             }
         }
 

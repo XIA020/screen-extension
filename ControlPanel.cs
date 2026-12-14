@@ -746,8 +746,14 @@ internal sealed class ControlPanel : IDisposable
                     response.StatusCode = 204;
                     return;
                 case "/devices/scan":
-                    ReplyDeviceAction(response, () => new { devices = nearby.Scan(IPAddress.Parse(owner.LocalAddress),
-                        request.QueryString["transport"] == "usb") });
+                    ReplyDeviceAction(response, () => {
+                        string transport = request.QueryString["transport"];
+                        IPAddress localAddress = IPAddress.Parse(owner.LocalAddress);
+                        NearbyDevices.Device[] found = string.IsNullOrEmpty(transport) || transport == "all"
+                            ? nearby.ScanAll(localAddress)
+                            : nearby.Scan(localAddress, transport == "usb");
+                        return new { devices = found };
+                    });
                     return;
                 case "/devices/connect":
                     Guid discoveredId;
@@ -3531,7 +3537,7 @@ internal sealed class ControlPanel : IDisposable
             string second = ReadSecondaryDisplay();
             string display = slot == 1 ? ReadPrimaryDisplay(second) : second;
             var device = owner.GetDeviceState(slot);
-            var layout = DisplayPaths.ReadDesktopLayout();
+            var layout = DisplayPaths.ReadDesktopLayout(true);
             var target = layout.FindTarget(ReadSlotTarget(slot));
             if (!device.Available || string.IsNullOrEmpty(device.Id) || device.Id != request.QueryString["id"] ||
                 (target != null && target.CloneGroup != null) || string.IsNullOrEmpty(display) || !string.Equals(display, request.QueryString["display"], StringComparison.OrdinalIgnoreCase) ||
@@ -3585,7 +3591,15 @@ internal sealed class ControlPanel : IDisposable
             }
             if (result != 0)
                 ReplyError(response, 422, "resolution_rejected", "Windows 无法应用此显示模式。");
-            else Reply(response, new JavaScriptSerializer().Serialize(new { result }));
+            else
+            {
+                DisplayPaths.Invalidate();
+                int actualRate;
+                Rectangle actual = ScreenArrangement.Read(display, out actualRate);
+                Reply(response, new JavaScriptSerializer().Serialize(new {
+                    result, w = actual.Width, h = actual.Height, rate = actualRate
+                }));
+            }
         }
     }
 

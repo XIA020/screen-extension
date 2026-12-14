@@ -167,9 +167,10 @@ public static class ScreenArrangement
 
         const uint updateRegistry = 1, test = 2;
         const uint modeFields = 0x00040000 | 0x00080000 | 0x00100000 | 0x00400000;
+        long preferredFrequency = current.Frequency >= 60 ? current.Frequency : 60;
         foreach (var candidate in AvailableModes(display).Where(mode => mode.Width == width && mode.Height == height &&
             (!refreshRate.HasValue || mode.Frequency == refreshRate.Value))
-            .OrderBy(mode => Math.Abs((long)mode.Frequency - current.Frequency)))
+            .OrderBy(mode => Math.Abs((long)mode.Frequency - preferredFrequency)))
         {
             var requested = candidate;
             requested.Fields &= modeFields;

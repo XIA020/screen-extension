@@ -512,7 +512,14 @@ function Invoke-AppPurge {
                     $reference = Join-Path $driver 'vdd_settings.xml'
                     if ([TabletDisplayCleanupPath]::Check($reference,$false,$false)) {
                         $referenceBytes = [IO.File]::ReadAllBytes($reference)
-                        if ((Get-VddSettingsHash $referenceBytes) -eq $record.settingsHash) {
+                        $referenceMatches = (Get-VddSettingsHash $referenceBytes) -eq $record.settingsHash
+                        if (!$referenceMatches) {
+                            $refUtf8 = [Text.UTF8Encoding]::new($false)
+                            $refText = $refUtf8.GetString($referenceBytes)
+                            $refCount2 = [regex]::Replace($refText, '(<monitors>\s*<count>)[0-9]+(</count>\s*</monitors>)', '${1}2${2}', 1)
+                            $referenceMatches = (Get-VddSettingsHash ($refUtf8.GetBytes($refCount2))) -eq $record.settingsHash
+                        }
+                        if ($referenceMatches) {
                             $canonical = Get-VddSettingsCanonicalHash $referenceBytes
                         }
                     }
