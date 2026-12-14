@@ -18,7 +18,7 @@ internal static class DiagnosticUploadChecks
     private static int passed;
 
     private static DiagnosticUploadRequest Request(string payload = "{\"显示器\":[1,true,null,{}]}",
-        string app = "screen-extension", string version = "0.4.2", string channel = "stable",
+        string app = "screen-extension", string version = "0.4.3", string channel = "stable",
         string note = "  屏幕闪烁  ", string contact = "  群昵称  ")
     {
         return new DiagnosticUploadRequest(app, version, channel, payload, note, contact);
@@ -119,12 +119,12 @@ internal static class DiagnosticUploadChecks
                 Check(incoming.HttpMethod == "POST" && incoming.RawUrl == Path, "POST exact path");
                 Check(incoming.ContentType == "application/json; charset=utf-8", "Content-Type");
                 Check(incoming.Headers["Accept"] == "application/json", "Accept");
-                Check(incoming.UserAgent == "screen-extension/0.4.2", "User-Agent");
+                Check(incoming.UserAgent == "screen-extension/0.4.3", "User-Agent");
                 Check(bytes.SequenceEqual(Utf8.GetBytes(preview.Json)) &&
                     bytes.Length == preview.Utf8ByteCount && bytes[0] == '{', "preview equals wire bytes, no BOM");
                 var body = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Utf8.GetString(bytes));
                 Check(body.Count == 7 && 1.Equals(body["schemaVersion"]) &&
-                    "screen-extension".Equals(body["app"]) && "0.4.2".Equals(body["version"]) &&
+                    "screen-extension".Equals(body["app"]) && "0.4.3".Equals(body["version"]) &&
                     "stable".Equals(body["channel"]) && "屏幕闪烁".Equals(body["note"]) &&
                     "群昵称".Equals(body["contact"]), "all v1 envelope fields and trimmed Unicode values");
                 var payload = body["payload"] as Dictionary<string, object>;

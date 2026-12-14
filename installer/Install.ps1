@@ -970,7 +970,18 @@ function Enable-SecondDisplayPorts([string]$Executable, [switch]$ForceUpdate) {
     }
 }
 
-function Install-SecondDisplayTasks {
+function Assert-SecondDisplayTaskOwnership([string]$TaskName, [object[]]$Registered, [string]$Tool) {
+    if (!$Registered.Count) { return }
+    $actions = @($Registered[0].Actions)
+    $execute = if ($actions.Count -eq 1) { ([string]$actions[0].Execute).Trim('"') }
+    if ($Registered.Count -ne 1 -or !$execute -or
+        [IO.Path]::GetFileName($execute) -ine 'VirtualAdapterTask.exe' -or
+        ($existingManagedDir -and $existingManagedDir -ine (Split-Path -Parent $Tool))) {
+        throw "同名计划任务由其他程序使用：$TaskName"
+    }
+}
+
+function Install-SecondDisplayTasks([string]$PrimaryTarget) {
     if ($isolatedBase) {
         $state = Read-StandinState
         if (!$state) { $state = [pscustomobject]@{} }
@@ -989,24 +1000,45 @@ function Install-SecondDisplayTasks {
         Add-StandinHistory 'Install-SecondDisplayTasks'
         return
     }
-    $adapter = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
-    if ($adapter.Count -ne 1) { return }
+    $adapter = Resolve-MttAdapterInstance $PrimaryTarget
+    if (!$adapter) { return }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest
+    $tool = Join-Path $app 'VirtualAdapterTask.exe'
+    $previous = @{}
+    foreach ($verb in 'Enable','Disable') {
+        $taskName = "TabletDisplay-SecondDisplay-$verb"
+        $registered = @(Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue)
+        Assert-SecondDisplayTaskOwnership $taskName $registered $tool
+        if ($registered.Count) { $previous[$taskName] = $registered[0] }
+    }
     Assert-RegularPath $app
     $null = New-Item -Path $app -ItemType Directory -Force
-    $tool = Join-Path $app 'VirtualAdapterTask.exe'
     Assert-RegularPath $tool
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe') -Destination $tool -Force
-    foreach ($verb in 'Enable','Disable') {
-        $registered = @(Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -TaskPath '\' -ErrorAction SilentlyContinue)
-        if ($registered.Count -and (@($registered[0].Actions).Count -ne 1 -or
-            ([string]$registered[0].Actions[0].Execute).Trim('"') -ne $tool)) {
-            throw "同名计划任务由其他程序使用：TabletDisplay-SecondDisplay-$verb"
+    $updated = @()
+    try {
+        foreach ($verb in 'Enable','Disable') {
+            $taskName = "TabletDisplay-SecondDisplay-$verb"
+            $action = New-ScheduledTaskAction -Execute $tool -Argument ('{0} "{1}"' -f $verb.ToLowerInvariant(), $adapter)
+            $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Principal $principal -Force -ErrorAction Stop
+            $updated += $taskName
         }
-        $action = New-ScheduledTaskAction -Execute $tool -Argument ('{0} "{1}"' -f $verb.ToLowerInvariant(), $adapter[0].InstanceId)
-        $null = Register-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -Action $action -Principal $principal -Force
+    } catch {
+        foreach ($taskName in $updated) {
+            try {
+                if ($previous.ContainsKey($taskName)) {
+                    $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -InputObject $previous[$taskName] -Force -ErrorAction Stop
+                } else {
+                    Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+                }
+            } catch {
+                Write-Warning "未能恢复计划任务 ${taskName}：$($_.Exception.Message)"
+            }
+        }
+        throw
     }
+    return $adapter
 }
 
 function Add-WideDisplayMode([string]$ConfigPath) {
@@ -2269,7 +2301,7 @@ if (!$LegacyFixture) {
         !(Test-Path -LiteralPath $app) -and !(Test-Path -LiteralPath $sunshine)
     $freshLogsCreated = $freshInstall -and !(Test-Path -LiteralPath $logs)
     $freshAppCreated = $false
-    $tasksCreated = $false
+    $taskRegistration = @{ Created = $false }
     $shortcutCreated = $false
     $uninstallRegistered = $false
     # Do not enroll an unrelated pre-existing directory into the ownership record.
@@ -2300,12 +2332,17 @@ if (!$LegacyFixture) {
             }
         }
         $report.Ports | Add-Member Isolation $report.Isolation -Force
-        Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) $(if ($knownProduct -or $ownedLegacy) { $profile })
-        Write-SetupProgress 82 '正在注册计划任务、桌面快捷方式与卸载入口…'
-        if (!$isolatedBase -and !$knownProduct) {
-            Install-SecondDisplayTasks
-            $tasksCreated = $true
+        $registerDisplayTasks = if (!$isolatedBase) {
+            {
+                param($target)
+                $adapter = Install-SecondDisplayTasks -PrimaryTarget $target
+                $taskRegistration.Created = [bool]$adapter
+                return $adapter
+            }
         }
+        Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) `
+            $(if ($knownProduct -or $ownedLegacy) { $profile }) -RegisterDisplayTasks $registerDisplayTasks
+        Write-SetupProgress 82 '正在注册计划任务、桌面快捷方式与卸载入口…'
         New-DesktopShortcut $app $desktop
         $shortcutCreated = $true
         Set-AppUninstallRegistration $app
@@ -2324,7 +2361,7 @@ if (!$LegacyFixture) {
                     Set-ProductFirewallRules $report.Ports -Remove
                 }
             } catch {}
-            if ($tasksCreated) {
+            if ($taskRegistration.Created) {
                 $tool = Join-Path $app 'VirtualAdapterTask.exe'
                 foreach ($taskName in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
                     try {
@@ -2428,7 +2465,11 @@ if ($PrepareSecondDisplay) {
         Update-ExistingPanel $localPrototypeDir (Join-Path $PSScriptRoot 'app') -RegisterUninstall:$ReleaseUpdate
         if ($ReleaseUpdate) { exit 11 }
         if (Test-Path -LiteralPath $driverConfig -PathType Leaf) { Add-WideDisplayMode $driverConfig }
-        Install-SecondDisplayTasks
+        $prototypeProfile = Join-Path $localPrototypeDir 'existing-sunshine.json'
+        $prototypeTarget = if (Test-Path -LiteralPath $prototypeProfile -PathType Leaf) {
+            (Get-TabletText $prototypeProfile | ConvertFrom-Json).primaryTarget
+        }
+        $null = Install-SecondDisplayTasks -PrimaryTarget $prototypeTarget
         Enable-SecondDisplayPorts $existingExe
         if ($MigrateIndependentSunshine -or $localMigrated) {
             Invoke-StagedHostMigration -Target $localPrototypeDir -OriginalRoot $existingRoot `

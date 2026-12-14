@@ -256,8 +256,70 @@ $postProbeDef = $productHostAst.Find({ param($n) $n -is [System.Management.Autom
 if (!$postProbeDef) { throw 'Invoke-PostProbeVirtualDisplayCleanup definition not found' }
 Invoke-Expression $postProbeDef.Extent.Text
 $postProbeOrder = [Collections.Generic.List[string]]::new()
-Invoke-PostProbeVirtualDisplayCleanup -CleanupAction { $postProbeOrder.Add('ccd'); return 2 } -DisableAdapterAction { $postProbeOrder.Add('disable-adapter'); return $true }
-Confirm (($postProbeOrder -join ',') -eq 'ccd,disable-adapter') 'Invoke-PostProbeVirtualDisplayCleanup detaches CCD then disables idle MttVDD adapter'
+& {
+    $installAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $payload 'Install.ps1'), [ref]$null, [ref]$null)
+    $definitions = foreach ($name in 'Resolve-MttAdapterInstance','Assert-SecondDisplayTaskOwnership','Install-SecondDisplayTasks') {
+        $ast = if ($name -eq 'Resolve-MttAdapterInstance') { $productHostAst } else { $installAst }
+        $definition = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        if (!$definition) { throw "Missing function $name" }
+        $definition.Extent.Text
+    }
+    $bindingFixture = Join-Path $box 'DisplayTaskBinding.ps1'
+    $definitions | Set-Content -LiteralPath $bindingFixture -Encoding UTF8
+    . $bindingFixture
+    $app = Join-Path $box 'custom-app'
+    $isolatedBase = $null
+    $existingManagedDir = $null
+    $writes = [Collections.Generic.List[object]]::new()
+    $registeredTasks = @{
+        'TabletDisplay-SecondDisplay-Enable' = @{Actions=@(@{Execute='"C:\Old\VirtualAdapterTask.exe"'})}
+        'TabletDisplay-SecondDisplay-Disable' = @{Actions=@(@{Execute='C:\Old\VirtualAdapterTask.exe'})}
+    }
+    function Get-PnpDevice {
+        param([switch]$PresentOnly,[string]$Class)
+        @{InstanceId='ROOT\MTTVDD\0000';Status='OK'}
+        @{InstanceId='ROOT\MTTVDD\0001';Status='OK'}
+    }
+    function Get-PnpDeviceProperty {
+        param($InstanceId,$KeyName)
+        if ($InstanceId -eq 'DISPLAY\MTT1337\TEST&UID256' -and $KeyName -eq 'DEVPKEY_Device_Parent') {
+            @{Data='ROOT\MTTVDD\0001'}
+        }
+    }
+    function Get-ScheduledTask { param($TaskName,$TaskPath) if ($registeredTasks.ContainsKey($TaskName)) { $registeredTasks[$TaskName] } }
+    function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) @{} }
+    function New-ScheduledTaskAction { param($Execute,$Argument) @{Execute=$Execute;Argument=$Argument} }
+    function Register-ScheduledTask { param($TaskName,$TaskPath,$Action,$Principal,[switch]$Force) $writes.Add($Action) }
+    function Copy-Item { param($LiteralPath,$Destination,[switch]$Force) }
+    function Assert-RegularPath {}
+    $target = '\\?\DISPLAY#MTT1337#TEST&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}'
+    $adapter = Install-SecondDisplayTasks -PrimaryTarget $target
+    Confirm ($adapter -eq 'ROOT\MTTVDD\0001' -and $writes.Count -eq 2 -and
+        $writes[0].Execute -eq (Join-Path $app 'VirtualAdapterTask.exe') -and
+        $writes[1].Execute -eq $writes[0].Execute -and $writes[0].Argument -eq 'enable "ROOT\MTTVDD\0001"' -and
+        $writes[1].Argument -eq 'disable "ROOT\MTTVDD\0001"') 'bound monitor selects second MttVDD and safely takes over both old helper tasks'
+
+    Invoke-PostProbeVirtualDisplayCleanup -AdapterInstanceId $adapter -CleanupAction {
+        $postProbeOrder.Add('ccd'); return 2
+    } -DisableAdapterAction { param($id) $postProbeOrder.Add($id); return $true }
+    Confirm (($postProbeOrder -join ',') -eq 'ccd,ROOT\MTTVDD\0001') 'post-probe cleanup disables only the instance registered by the installer'
+
+    $writes.Clear()
+    $postProbeOrder.Clear()
+    $messages = @(Install-SecondDisplayTasks -PrimaryTarget 'unknown-target' 3>&1)
+    Confirm ($messages.Count -eq 1 -and $messages[0] -is [Management.Automation.WarningRecord] -and
+        $writes.Count -eq 0) 'ambiguous MttVDD emits a warning and leaves tasks alone'
+    Invoke-PostProbeVirtualDisplayCleanup -AdapterInstanceId $null -CleanupAction {
+        $postProbeOrder.Add('ccd'); return 1
+    } -DisableAdapterAction { $postProbeOrder.Add('disable-adapter') }
+    Confirm (($postProbeOrder -join ',') -eq 'ccd') 'ambiguous MttVDD still detaches orphan paths and skips adapter disable'
+
+    $registeredTasks['TabletDisplay-SecondDisplay-Disable'].Actions[0].Execute = 'C:\ThirdParty.exe'
+    $blocked = $false
+    try { $null = Install-SecondDisplayTasks -PrimaryTarget $target }
+    catch { $blocked = $_.Exception.Message -match 'TabletDisplay-SecondDisplay-Disable' }
+    Confirm ($blocked -and $writes.Count -eq 0) 'third-party scheduled task blocks both replacements'
+}
 
 foreach ($fail in $false,$true) {
     $target = Join-Path $box "legacy-$fail"

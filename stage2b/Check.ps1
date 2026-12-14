@@ -33,7 +33,9 @@ for ($i = 0; $i -lt $inline.Count; $i++) {
     & node --check $path
     Confirm ($LASTEXITCODE -eq 0) "node --check ControlPanel.html script $i"
 }
-$fixture = Join-Path $PSScriptRoot 'release-fixture.js'
+$fixture = Join-Path $lab 'release-fixture.js'
+$fixtureSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'release-fixture.js'))
+[IO.File]::WriteAllText($fixture, $fixtureSource.Replace('v0.4.4','v0.4.5').Replace('v0.4.3','v0.4.4').Replace('v0.4.2','v0.4.3'))
 & node --check $fixture
 Confirm ($LASTEXITCODE -eq 0) 'node --check release-fixture.js'
 $uiCheck = Join-Path $PSScriptRoot 'check-ui.js'
@@ -49,7 +51,10 @@ $refs = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Fo
     '/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
 & $csc /nologo /codepage:65001 /warnaserror /target:winexe /platform:x64 "/out:$lab\CameraPreview.exe" @refs @files
 Confirm ($LASTEXITCODE -eq 0) 'csc /warnaserror CameraPreview.exe'
-& $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:anycpu "/out:$lab\InstallerStub.exe" (Join-Path $PSScriptRoot 'InstallerStub.cs')
+$stubSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'InstallerStub.cs'))
+$stub = Join-Path $lab 'InstallerStub.cs'
+[IO.File]::WriteAllText($stub, $stubSource.Replace('0.4.3','0.4.4'))
+& $csc /nologo /codepage:65001 /warnaserror /target:exe /platform:anycpu "/out:$lab\InstallerStub.exe" $stub
 Confirm ($LASTEXITCODE -eq 0) 'compile AnyCPU unsigned update fixture'
 
 $apiSocket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -82,7 +87,7 @@ try {
     $routeExit = $LASTEXITCODE
     $routeResults | Where-Object { $_ -notlike 'STATE_VERSION *' }
     if ($routeExit) { throw "ReleaseUpdateChecks failed ($routeExit)." }
-    Confirm ($routeResults -ccontains 'STATE_VERSION 0.4.2') 'GET /state returns version 0.4.2'
+    Confirm ($routeResults -ccontains 'STATE_VERSION 0.4.3') 'GET /state returns version 0.4.3'
 } finally { if (!$server.HasExited) { Stop-Process -Id $server.Id } }
 
 # Read the real setup resource without starting the elevated setup entry point.
@@ -95,7 +100,7 @@ try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) 
 $extractedPanel = Join-Path $payload 'app\CameraPreview.exe'
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($extractedPanel).ProductVersion
 $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($setupPath).ProductVersion
-Confirm ($version -eq '0.4.2' -and $version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
+Confirm ($version -eq '0.4.3' -and $version -eq $setupVersion -and $version -eq [Diagnostics.FileVersionInfo]::GetVersionInfo("$lab\CameraPreview.exe").ProductVersion) "one embedded version $version"
 Confirm (!(Test-Path -LiteralPath (Join-Path $payload 'app\virtual-camera')) -and
     !(Get-ChildItem -LiteralPath $payload -Recurse -File -Filter '*windowsdesktop-runtime*')) 'default setup omits camera component and .NET desktop runtime'
 $setupHash = (Get-FileHash -LiteralPath $setupPath).Hash

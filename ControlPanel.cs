@@ -38,6 +38,7 @@ internal sealed class ControlPanel : IDisposable
     internal Func<string> SecondaryAudioEndpointFixture { private get; set; }
     internal Func<bool> HasPrimaryIdentityFixture { private get; set; }
     internal Func<bool, bool> MttAdapterTaskFixture { private get; set; }
+    internal static Action<string> RequestLogFixture { private get; set; }
 #endif
     private readonly NearbyDevices nearby = new NearbyDevices();
     private readonly string token = LoadPanelKey();
@@ -74,6 +75,7 @@ internal sealed class ControlPanel : IDisposable
     private readonly int secondaryBasePort = 49989;
     private readonly string hostIsolation = "legacy";
     private volatile string primaryTarget;
+    private readonly bool mttTasksUnbound;
     private long lastPage;
     private readonly AudioFollowDisplay audioFollow = new AudioFollowDisplay();
     private readonly ILiveAudioHostClient liveAudioClient = new LiveAudioHostClient();
@@ -164,6 +166,7 @@ internal sealed class ControlPanel : IDisposable
             if (profile.TryGetValue("primaryTarget", out savedPrimaryTarget))
                 primaryTarget = savedPrimaryTarget;
             else if (File.Exists(PrimaryTargetPath)) primaryTarget = File.ReadAllText(PrimaryTargetPath);
+            mttTasksUnbound = profile.TryGetValue("mttTasksReady", out setting) && setting == "0";
             string config;
             if (profile.TryGetValue("sunshineConfig", out config))
             {
@@ -574,7 +577,7 @@ internal sealed class ControlPanel : IDisposable
             }
             catch (Exception error)
             {
-                NearbyDevices.LogReconnect("control panel request failed: " + error.GetType().Name);
+                LogRequestFailure("control panel request failed: " + error.GetType().Name);
                 ReplyError(response, 500);
             }
             response.Close();
@@ -1281,6 +1284,18 @@ internal sealed class ControlPanel : IDisposable
         };
     }
 
+    private static void LogRequestFailure(string message)
+    {
+#if PANEL_HTTP_CHECKS
+        if (RequestLogFixture != null)
+        {
+            RequestLogFixture(message);
+            return;
+        }
+#endif
+        NearbyDevices.LogReconnect(message);
+    }
+
     private static void ReplyDeviceAction(HttpListenerResponse response, Func<object> action)
     {
         try { Reply(response, new JavaScriptSerializer().Serialize(action())); }
@@ -1295,7 +1310,7 @@ internal sealed class ControlPanel : IDisposable
         catch (System.ComponentModel.Win32Exception error)
         {
             int code = error.NativeErrorCode;
-            NearbyDevices.LogReconnect("display/device action Win32 error " + code);
+            LogRequestFailure("display/device action Win32 error " + code);
             ReplyError(response, 500, "display_config_error_" + code,
                 "Windows 显示配置操作失败（Win32 错误码 " + code + "），请刷新后重试或在 Windows 显示设置中检查副屏状态。");
         }
@@ -1926,6 +1941,7 @@ internal sealed class ControlPanel : IDisposable
 
     private bool RunMttAdapterTask(bool enable)
     {
+        if (mttTasksUnbound) return false;
 #if PANEL_HTTP_CHECKS
         if (MttAdapterTaskFixture != null)
             return MttAdapterTaskFixture(enable);
@@ -1951,12 +1967,11 @@ internal sealed class ControlPanel : IDisposable
             for (int i = 0; i < attempts; i++)
             {
                 DisplayPaths.InvalidateAvailableCache();
-                int count = DisplayPaths.AvailableMttCount();
-                if (enable ? count > 0 : count == 0) return true;
+                if (IsBoundMttAvailable() == enable) return true;
                 Thread.Sleep(250);
             }
             DisplayPaths.InvalidateAvailableCache();
-            return enable ? DisplayPaths.AvailableMttCount() > 0 : DisplayPaths.AvailableMttCount() == 0;
+            return IsBoundMttAvailable() == enable;
         }
         catch (Exception ex)
         {
@@ -1969,8 +1984,15 @@ internal sealed class ControlPanel : IDisposable
     {
         if (!IsManagedDisplay()) return;
         DisplayPaths.InvalidateAvailableCache();
-        if (DisplayPaths.AvailableMttCount() > 0) return;
+        if (IsBoundMttAvailable()) return;
         RunMttAdapterTask(true);
+    }
+
+    private bool IsBoundMttAvailable()
+    {
+        string target = primaryTarget;
+        return target == null ? DisplayPaths.AvailableMttCount() > 0 :
+            DisplayPaths.AvailableTargets(new[] { target }).Contains(target);
     }
 
     private void DisableMttAdapterIfIdle()
@@ -1988,7 +2010,7 @@ internal sealed class ControlPanel : IDisposable
             var layout = DisplayPaths.ReadDesktopLayout();
             if (layout.Targets.Any(target => target.Mtt)) return;
             DisplayPaths.InvalidateAvailableCache();
-            if (DisplayPaths.AvailableMttCount() == 0) return;
+            if (!IsBoundMttAvailable()) return;
             RunMttAdapterTask(false);
         }
         catch (Exception ex) { Trace.TraceWarning(ex.Message); }
@@ -3733,7 +3755,7 @@ internal sealed class ControlPanel : IDisposable
         try { return RunDisplayScript(scriptName, arguments, 150000); }
         catch (Exception error)
         {
-            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            LogRequestFailure("display preparation failed: " + error.GetType().Name);
             throw new DisplayPreparationException(error);
         }
     }
@@ -3743,7 +3765,7 @@ internal sealed class ControlPanel : IDisposable
         try { return RunDisplayScript(scriptName, arguments, timeoutMs); }
         catch (Exception error)
         {
-            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            LogRequestFailure("display preparation failed: " + error.GetType().Name);
             throw new DisplayPreparationException(error);
         }
     }

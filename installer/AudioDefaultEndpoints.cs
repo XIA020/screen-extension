@@ -16,6 +16,7 @@ public static class AudioDefaultEndpoints
     {
         void EnumAudioEndpoints(int flow, uint state, out IDeviceCollection devices);
         [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IDevice device);
+        void GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IDevice device);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -24,6 +25,7 @@ public static class AudioDefaultEndpoints
         void Activate(ref Guid iid, uint context, IntPtr parameters, out IntPtr instance);
         void OpenPropertyStore(uint access, out IPropertyStore store);
         void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        void GetState(out uint state);
     }
 
     [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -417,6 +419,39 @@ public static class AudioDefaultEndpoints
             return result;
         }
         finally { Marshal.ReleaseComObject(devices); }
+    }
+
+    // Keep MMDevice activation and interfaces in this class. Declaring the
+    // same coclass twice can return an RCW of the other managed type.
+    internal static bool IsActiveNonDefaultRender(string endpoint)
+    {
+        var devices = (IDeviceEnumerator)new DeviceEnumerator();
+        IDevice device = null;
+        try
+        {
+            devices.GetDevice(endpoint, out device);
+            uint status;
+            device.GetState(out status);
+            if (status != 1) return false;
+            for (int role = 0; role < 3; role++)
+            {
+                IDevice current;
+                Marshal.ThrowExceptionForHR(devices.GetDefaultAudioEndpoint(0, role, out current));
+                try
+                {
+                    string id;
+                    current.GetId(out id);
+                    if (string.Equals(id, endpoint, StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                finally { Marshal.ReleaseComObject(current); }
+            }
+            return true;
+        }
+        finally
+        {
+            if (device != null) Marshal.ReleaseComObject(device);
+            Marshal.ReleaseComObject(devices);
+        }
     }
 
     public static void RestoreCableDefaults(string[] expected, Endpoint[] cableEndpoints)

@@ -583,55 +583,8 @@ internal sealed class AudioFollowDisplay
     internal static bool EndpointReady(string endpoint)
     {
         if (!ValidEndpoint(endpoint)) return false;
-        IDeviceEnumerator devices = null;
-        IDevice device = null;
-        try
-        {
-            devices = (IDeviceEnumerator)new DeviceEnumerator();
-            devices.GetDevice(endpoint, out device);
-            uint status;
-            device.GetState(out status);
-            if (status != 1) return false;
-            for (int role = 0; role < 3; role++)
-            {
-                IDevice current;
-                devices.GetDefaultAudioEndpoint(0, role, out current);
-                try
-                {
-                    string id;
-                    current.GetId(out id);
-                    if (Same(id, endpoint)) return false;
-                }
-                finally { Marshal.ReleaseComObject(current); }
-            }
-            return true;
-        }
+        try { return AudioDefaultEndpoints.IsActiveNonDefaultRender(endpoint); }
         catch (COMException) { return false; }
-        finally
-        {
-            if (device != null) Marshal.ReleaseComObject(device);
-            if (devices != null) Marshal.ReleaseComObject(devices);
-        }
-    }
-
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class DeviceEnumerator { }
-
-    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDeviceEnumerator
-    {
-        void EnumAudioEndpoints(int flow, uint mask, out IntPtr collection);
-        void GetDefaultAudioEndpoint(int flow, int role, out IDevice device);
-        void GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IDevice device);
-    }
-
-    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDevice
-    {
-        void Activate(ref Guid iid, uint context, IntPtr parameters, out IntPtr instance);
-        void OpenPropertyStore(uint access, out IntPtr store);
-        void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
-        void GetState(out uint state);
     }
 
     internal interface IAudioPolicy : IDisposable

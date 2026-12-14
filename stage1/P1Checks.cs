@@ -398,6 +398,109 @@ internal static class P1Checks
         }
     }
 
+    private static void CheckEnableVirtualStandardFallback()
+    {
+        var main = new Ccd.DisplayPath {
+            Flags = 9, Source = new Ccd.Source { Adapter = 10, Id = 1, Mode = 0x0001ffff },
+            Target = new Ccd.Target { Adapter = 10, Id = 20, Mode = 2, RefreshNumerator = 120, RefreshDenominator = 1 }
+        };
+        var secondary = new Ccd.DisplayPath {
+            Flags = 1, Source = new Ccd.Source { Adapter = 10, Id = 2, Mode = 3 },
+            Target = new Ccd.Target { Adapter = 10, Id = 21, Mode = 4 }
+        };
+        var mtt = new Ccd.DisplayPath {
+            Flags = 8, Source = new Ccd.Source { Adapter = 11, Id = 2 },
+            Target = new Ccd.Target { Adapter = 11, Id = 256, Available = 1 }
+        };
+        var virtualModes = new[] {
+            new Ccd.Mode { Type = 2, Adapter = 10, Id = 20, VSyncNumerator = 120, VSyncDenominator = 1 },
+            new Ccd.Mode { Type = 1, Adapter = 10, Id = 1, Width = 2560, Height = 1600 },
+            new Ccd.Mode { Type = 3 },
+            new Ccd.Mode { Type = 1, Adapter = 10, Id = 2, X = 2560, Width = 1920, Height = 1080 },
+            new Ccd.Mode { Type = 2, Adapter = 10, Id = 21 }
+        };
+        var standardMain = main;
+        standardMain.Flags = 1; standardMain.Source.Mode = 1; standardMain.Target.Mode = 0;
+        var standardSecondary = secondary;
+        standardSecondary.Source.Mode = 2; standardSecondary.Target.Mode = 3;
+        var standardMtt = mtt;
+        standardMtt.Flags = 0; standardMtt.Source.Id = 4;
+        var original = new[] { standardMain, standardSecondary };
+        var standardModes = virtualModes.Where(mode => mode.Type != 3).ToArray();
+        var other = standardMtt;
+        other.Target.Id = 257;
+        foreach (bool loseSecondary in new[] { false, true })
+        {
+            var current = original;
+            var calls = new List<uint>();
+            Ccd.ReadConfig query = (uint flags, out Ccd.Mode[] modes) => {
+                modes = standardModes;
+                if (flags == 1) return new[] { other, standardMtt };
+                if (flags == 2) return current;
+                throw new Exception("Fallback must query standard CCD.");
+            };
+            Func<uint, Ccd.DisplayPath[], uint, Ccd.Mode[], uint, int> setConfig = (count, paths, modeCount, modes, flags) => {
+                calls.Add(flags);
+                if (flags == 0x8460)
+                    return paths[0].Flags == 9 && modes.Any(mode => mode.Type == 3) ? 87 : 1;
+                if (flags == 0xa0)
+                {
+                    current = paths;
+                    return 0;
+                }
+                if ((flags != 0x460 && flags != 0x4a0) || count != 3 || modeCount != 4 ||
+                    !paths.Take(2).SequenceEqual(original) || !modes.SequenceEqual(standardModes) ||
+                    paths[2].Target.Id != 256 || paths[2].Source.Id != 4 || paths[2].Flags != 1 ||
+                    paths[2].Source.Mode != uint.MaxValue || paths[2].Target.Mode != uint.MaxValue)
+                    return 87;
+                if (flags == 0x4a0)
+                    current = loseSecondary ? new[] { paths[0], paths[2] } : paths;
+                return 0;
+            };
+            string display = null;
+            try
+            {
+                display = Ccd.EnableVirtualCore(new[] { main, secondary }, virtualModes, mtt, query, setConfig,
+                    source => source.Id == 4 ? "DISPLAY4" : null, () => {});
+                if (loseSecondary) throw new Exception("Missing physical secondary was accepted.");
+            }
+            catch (InvalidOperationException)
+            {
+                if (!loseSecondary) throw;
+            }
+            Check(loseSecondary ? calls.SequenceEqual(new uint[] { 0x8460, 0x460, 0x4a0, 0xa0 }) &&
+                current.SequenceEqual(original) : calls.SequenceEqual(new uint[] { 0x8460, 0x460, 0x4a0 }) &&
+                display == "DISPLAY4" && current.Take(2).SequenceEqual(original),
+                loseSecondary ? "standard CCD fallback restores physical secondary after unexpected path loss" :
+                    "Win32 87 falls back to standard CCD and preserves both physical paths and 2560x1600@120 Hz");
+        }
+
+        var activeMtt = CcdPath(256, 1, 5, 6);
+        var disableModes = virtualModes.Concat(new[] {
+            new Ccd.Mode { Type = 1, Adapter = 1, Id = 256, X = -1280, Width = 1280, Height = 720 },
+            new Ccd.Mode { Type = 2, Adapter = 1, Id = 256 }
+        }).ToArray();
+        Func<Ccd.Target, Ccd.TargetName> name = target => new Ccd.TargetName {
+            FriendlyName = target.Id == 256 ? "VDD by MTT" : "Physical monitor"
+        };
+        var beforeDisable = new Ccd.DesktopLayout(new[] { main, secondary, activeMtt }, disableModes,
+            source => "DISPLAY" + source.Id, name, target => null);
+        var afterDisable = new Ccd.DesktopLayout(original, standardModes, source => "DISPLAY" + source.Id,
+            name, target => null);
+        var disableKey = beforeDisable.Targets.Single(target => target.Mtt).Key;
+        bool standardDisableApplied = false;
+        bool disabled = beforeDisable.RemoveTargetsCore(new HashSet<string> { disableKey }, () => true,
+            (count, paths, modeCount, modes, flags) => {
+                if ((flags & 0x8000) != 0) return 87;
+                if ((flags & 0x200) != 0 || count != 2 || !paths.SequenceEqual(original) ||
+                    modes.Any(mode => mode.Type == 3) || modes[2].Width != 1920 || modes[2].X != 2560)
+                    return 87;
+                standardDisableApplied = (flags & 0x80) != 0;
+                return 0;
+            }, () => afterDisable, () => {}, persist: false);
+        Check(disabled && standardDisableApplied, "temporary disable unpacks CCD indexes and drops DESKTOP_IMAGE while retaining both physical targets");
+    }
+
     private static int Main(string[] args)
     {
         Check(WindowsEnvironment.SupportLevel("x64", 26100, false) == "full" &&
@@ -441,6 +544,7 @@ internal static class P1Checks
         }
         CheckTargetTopology(new JavaScriptSerializer());
         CheckCcdModeIndexes();
+        CheckEnableVirtualStandardFallback();
         CheckOrphanRemovalPhysicalSafety();
         CheckProbe();
         string file = Path.Combine(args[0], "fixture.log");
