@@ -208,7 +208,7 @@ internal sealed class ControlPanel : IDisposable
         }
         primaryBasePort = ReadConfiguredBasePort(primaryConfigPath, 47989);
         nearby.SetStreamingPorts(primaryBasePort, secondaryBasePort);
-        releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate);
+        releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate, NotifyRelease);
         if (owner.CompanionPort > 0 && owner.CompanionPort != 47996)
             panelAuthority = "127.0.0.1:" + (owner.CompanionPort + 2).ToString(CultureInfo.InvariantCulture);
         server.Prefixes.Add(Origin + "/");
@@ -224,6 +224,7 @@ internal sealed class ControlPanel : IDisposable
             Icon = trayIcon ?? SystemIcons.Application, Text = "屏幕扩展控制台", Visible = true, ContextMenuStrip = menu
         };
         tray.DoubleClick += (sender, args) => Open();
+        tray.BalloonTipClicked += (sender, args) => Open();
         lease = new System.Threading.Timer(_ => {
             if (closing || !owner.CameraEnabled) return;
             if (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastPage) > Stopwatch.Frequency * 6)
@@ -249,6 +250,17 @@ internal sealed class ControlPanel : IDisposable
             @"TabletDisplay\second-display\audio-capture");
         if (HasPrimaryIdentityRecovery(captureData))
             ThreadPool.QueueUserWorkItem(_ => MaintainCaptureIdentity("-RecoverPrimaryIdentity"));
+    }
+
+    private void NotifyRelease(string version)
+    {
+        if (closing || tray == null) return;
+        try
+        {
+            tray.ShowBalloonTip(8000, "屏幕扩展有新版本",
+                "发现新版本 v" + version + "，点击打开控制台更新。", ToolTipIcon.Info);
+        }
+        catch (Exception) { }
     }
 
     private static bool HasPrimaryIdentityRecovery(string directory)
@@ -888,10 +900,17 @@ internal sealed class ControlPanel : IDisposable
                 case "/update/check":
                 case "/update/check-beta":
                 case "/update/defer":
+                case "/update/ignore":
                 case "/update/apply":
+                    if (route == "/update/ignore" && request.Headers["Origin"] != Origin)
+                    {
+                        ReplyError(response, 403);
+                        return;
+                    }
                     if (route == "/update/check" || route == "/update/check-beta")
                         releaseUpdate.BeginCheck(true, route == "/update/check-beta");
                     else if (route == "/update/defer") releaseUpdate.Defer(request.QueryString["version"]);
+                    else if (route == "/update/ignore") releaseUpdate.Ignore(request.QueryString["version"]);
                     else releaseUpdate.BeginApply(request.QueryString["version"]);
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
                     return;

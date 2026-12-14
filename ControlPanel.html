@@ -106,6 +106,16 @@ p{color:#bbbdc2;margin-bottom:12px}
 #release-details { flex-basis: 100%; margin-top: 2px; max-width: 68ch; }
 #release-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 #release-summary, #release-time { font-size: .9em; }
+#release-dialog { width: calc(100% - 32px); max-width: 520px; max-height: 90vh; box-sizing: border-box; padding: 22px; color: #e8edf5; background: #202631; border: 1px solid #414b5a; border-radius: 14px; box-shadow: 0 16px 48px #0008; }
+#release-dialog::backdrop { background: #080d16b8; }
+#release-dialog header, #release-dialog footer { display: flex; align-items: center; gap: 8px; }
+#release-dialog header { justify-content: space-between; margin-bottom: 12px; }
+#release-dialog h2 { margin: 0; }
+#release-dialog footer { justify-content: flex-end; flex-wrap: wrap; }
+#release-dialog-notes { max-height: 30vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #161c25; border-radius: 8px; padding: 12px; }
+#release-dialog-progress { width: 100%; accent-color: #5299ff; }
+#release-dialog-apply { background: #266bd8; color: #fff; }
+#release-dialog-ignore, #release-dialog-close { background: transparent; }
 #plugins { background: none; border: 0; padding: 8px 0 0; }
 .plugins-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
 .plugin-card { background: #21242a; border: 1px solid #363e49; border-radius: 12px; padding: 20px; display: grid; gap: 12px; align-content: start; }
@@ -344,6 +354,25 @@ p{color:#bbbdc2;margin-bottom:12px}
 </section>
 
 <p id="notice" role="status"></p><p id="reconnect-stage" role="status" hidden></p>
+<dialog id="release-dialog" aria-labelledby="release-dialog-title">
+  <header>
+    <h2 id="release-dialog-title">发现新版本</h2>
+    <button id="release-dialog-close" type="button" aria-label="关闭">×</button>
+  </header>
+  <strong id="release-dialog-version"></strong>
+  <p id="release-dialog-time" hidden></p>
+  <p id="release-dialog-notes" hidden></p>
+  <p id="release-dialog-android" hidden></p>
+  <div id="release-dialog-progress-wrap">
+    <progress id="release-dialog-progress" max="100" value="0" aria-label="更新进度" hidden></progress>
+    <p id="release-dialog-status" role="status"></p>
+  </div>
+  <footer>
+    <button id="release-dialog-ignore" type="button">忽略此版本</button>
+    <button id="release-dialog-defer" type="button">稍后提醒</button>
+    <button id="release-dialog-apply" type="button">立即更新</button>
+  </footer>
+</dialog>
 <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
   <h2 id="diagnostic-title">上传诊断反馈</h2>
   <label>简单描述遇到的问题（可选）
@@ -552,7 +581,15 @@ diagnosticDialog.addEventListener('close', () => {
     diagnosticCode = null;
 });
 const releaseDetails = byId('release-details');
-let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0, lastReleaseReminder;
+const releaseDialog = byId('release-dialog');
+const releaseProgress = byId('release-dialog-progress');
+let releaseSnapshot, releasePoll = false, releaseAction = false, releaseRevision = 0;
+let lastReleaseReminder, shownRelease;
+function openReleaseDialog() {
+    if (diagnosticDialog.open) return;
+    if (!releaseDialog.open) releaseDialog.showModal();
+    shownRelease = releaseSnapshot.newVersion;
+}
 function showRelease(status) {
     releaseSnapshot = status;
     const channel = status.currentChannel === 'beta' ? '内测' : status.currentChannel === 'stable' ? '正式' : '';
@@ -560,25 +597,49 @@ function showRelease(status) {
     const reminder = status.remind ? status.newVersion : null;
     if (reminder && reminder !== lastReleaseReminder) releaseDetails.open = true;
     lastReleaseReminder = reminder;
+    if (!reminder && status.state !== 'checking') shownRelease = null;
     byId('release-offer').hidden = !reminder;
     byId('release-summary').textContent = reminder ? '有可用更新 ' + reminder : '更新状态';
     let progress = status.message;
+    const percent = status.state === 'downloading' && status.total
+        ? Math.min(100, Math.floor(100 * status.received / status.total)) : null;
+    if (percent !== null) progress += ' ' + percent + '%';
     if (status.state === 'downloading' && status.received) {
         const mb = bytes => (bytes / 1048576).toFixed(1) + ' MB';
         progress += ' ' + mb(status.received) + (status.total ? ' / ' + mb(status.total) : '');
     }
     if (byId('release-status').textContent !== progress) byId('release-status').textContent = progress;
-    byId('release-target').textContent = status.newVersion ? status.currentVersion + ' → ' + status.newVersion : '';
+    const version = status.newVersion ? status.currentVersion + ' → ' + status.newVersion : '';
+    byId('release-target').textContent = version;
     const published = status.publishedAt ? new Date(status.publishedAt) : null;
-    showStatus(byId('release-time'), published ? '发布日期 ' + published.toLocaleDateString() : '');
+    const date = published ? '发布日期 ' + published.toLocaleDateString() : '';
+    const android = status.androidHint ? 'Android ' + status.androidVersion + '。' + status.androidHint : '';
+    showStatus(byId('release-time'), date);
     showStatus(byId('release-notes'), status.notes);
-    showStatus(byId('release-android'), status.androidHint ? 'Android ' + status.androidVersion + '。' + status.androidHint : '');
+    showStatus(byId('release-android'), android);
     byId('release-check').disabled = status.busy || status.state === 'complete';
     byId('release-check-beta').disabled = byId('release-check').disabled;
     byId('release-apply').disabled = !status.canApply;
     byId('release-apply').textContent = status.state === 'waiting-stream' ? '继续安装' :
         status.state === 'error' ? '重试更新' : '更新';
     byId('release-defer').disabled = status.busy;
+    byId('release-dialog-title').textContent = status.offerChannel === 'beta' ? '发现内测新版本' : '发现新版本';
+    byId('release-dialog-version').textContent = version;
+    showStatus(byId('release-dialog-time'), date);
+    showStatus(byId('release-dialog-notes'), status.notes);
+    showStatus(byId('release-dialog-android'), android);
+    const dialogStatus = byId('release-dialog-status');
+    if (dialogStatus.textContent !== progress) dialogStatus.textContent = progress;
+    releaseProgress.hidden = !['downloading', 'verifying', 'installing'].includes(status.state);
+    if (percent === null) releaseProgress.removeAttribute('value');
+    else releaseProgress.value = percent;
+    const dialogApply = byId('release-dialog-apply');
+    dialogApply.disabled = !status.canApply;
+    dialogApply.textContent = status.state === 'waiting-stream' ? '继续安装' :
+        status.state === 'error' ? '重试更新' : '立即更新';
+    byId('release-dialog-defer').disabled = !status.canApply;
+    byId('release-dialog-ignore').disabled = !status.canApply;
+    if (reminder && reminder !== shownRelease && status.state !== 'checking') openReleaseDialog();
 }
 async function readRelease(action) {
     if (releaseAction || !action && releasePoll) return;
@@ -591,13 +652,20 @@ async function readRelease(action) {
             : await fetchPanel(endpoint('update'));
         const status = await readPanelJson(response, '暂时无法读取更新状态，请重试。');
         if (revision !== releaseRevision) return;
+        if (action === 'check' || action === 'check-beta') shownRelease = null;
         showRelease(status);
         if (action === 'check' || action === 'check-beta' || action === 'apply') releaseDetails.open = true;
-        if (action === 'defer') releaseDetails.open = false;
+        if (action === 'apply' && status.newVersion) openReleaseDialog();
+        if ((action === 'defer' || action === 'ignore') && !status.remind) {
+            releaseDetails.open = false;
+            releaseDialog.close();
+        }
     } catch (error) {
         if (revision === releaseRevision && (action || releaseDetails.open)) {
             releaseDetails.open = true;
-            showStatus(byId('release-status'), panelMessage(error, '暂时无法读取更新状态，请重试。'));
+            const message = panelMessage(error, '暂时无法读取更新状态，请重试。');
+            showStatus(byId('release-status'), message);
+            if (releaseDialog.open) showStatus(byId('release-dialog-status'), message);
         }
     } finally {
         if (action) releaseAction = false;
@@ -607,6 +675,10 @@ async function readRelease(action) {
 for (const action of ['check', 'check-beta', 'apply', 'defer']) {
     byId('release-' + action).addEventListener('click', () => readRelease(action));
 }
+for (const action of ['apply', 'defer', 'ignore']) {
+    byId('release-dialog-' + action).addEventListener('click', () => readRelease(action));
+}
+byId('release-dialog-close').addEventListener('click', () => releaseDialog.close());
 readRelease();
 setInterval(readRelease, 1500);
 readAudioMode();

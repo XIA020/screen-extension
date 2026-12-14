@@ -18,6 +18,7 @@ internal static class ReleaseUpdateChecks
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     private static string catalog, api, lab;
     private static int installs;
+    private static int notifications;
     private static volatile bool active, cancel;
     private static ControlPanel panel;
 
@@ -62,7 +63,7 @@ internal static class ReleaseUpdateChecks
     private static Dictionary<string, object> Api(string action = null, string version = "0.4.4")
     {
         return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
-            action == null ? "GET" : "POST");
+            action == null ? "GET" : "POST", origin: action == "ignore" ? api : null);
     }
 
     private static Dictionary<string, object> Wait(string state, string text = null)
@@ -90,7 +91,7 @@ internal static class ReleaseUpdateChecks
                 if (cancel) throw new Win32Exception(1223);
                 Interlocked.Increment(ref installs);
                 return null;
-            });
+            }, _ => Interlocked.Increment(ref notifications));
         typeof(ControlPanel).GetField("releaseUpdate", Private).SetValue(panel, manager);
         return manager;
     }
@@ -130,7 +131,7 @@ internal static class ReleaseUpdateChecks
                 !((string)offer["notes"]).Contains("example") && !((string)offer["notes"]).Contains("<b>"),
                 "stable selection, safe notes, publication date and Android guidance");
             Request(api + "/update", "GET", 403);
-            foreach (string action in new[] { "check", "check-beta", "defer", "apply" })
+            foreach (string action in new[] { "check", "check-beta", "defer", "ignore", "apply" })
             {
                 Request(api + "/update/" + action, "POST", 403);
                 Request(api + "/update/" + action + "?key=" + Token, "POST", 403, "http://invalid.example");
@@ -157,6 +158,85 @@ internal static class ReleaseUpdateChecks
             Api("check");
             Pass((bool)Wait("available")["remind"] && (bool)Api()["canApply"] && Hits("slow", "package") == 0,
                 "manual check restores the reminder and update action");
+        }
+    }
+
+    private static void CheckPrimary()
+    {
+        cancel = false;
+        using (var updater = Manager("primary-latest"))
+        {
+            int before = installs;
+            Api("check");
+            var offer = Wait("available");
+            Pass((string)offer["source"] == "primary" && (string)offer["offerChannel"] == "stable" &&
+                (string)offer["androidVersion"] == "12.13" && (string)offer["notes"] == "Primary release notes" &&
+                Hits("primary-latest", "latest.json") == 1 && Hits("primary-latest", "catalog") == 0,
+                "primary-latest offers the stable manifest without requesting GitHub");
+            Api("apply");
+            Pass(!(bool)Wait("complete")["remind"] && installs == before + 1 && Staging() == 0 &&
+                Hits("primary-latest", "v0.4.4/SHA256SUMS.txt") == 1 &&
+                Hits("primary-latest", "v0.4.4/TabletDisplay-Setup-win-x64.exe") == 1,
+                "primary-latest validates the SHA-256 list, PE and signature before launching the setup stub");
+        }
+
+        foreach (string scenario in new[] { "primary-fallback", "primary-fallback-json", "primary-invalid", "primary-invalid-version" })
+        using (var updater = Manager(scenario))
+        {
+            Api("check");
+            var offer = Wait("available");
+            Pass((string)offer["source"] == "github" && (string)offer["androidVersion"] == "12.11" &&
+                Hits(scenario, "latest.json") == 1 && Hits(scenario, "catalog") == 1,
+                scenario + " discards the primary response and falls back to GitHub");
+        }
+
+        using (var updater = Manager("primary-hash-mismatch"))
+        {
+            int before = installs;
+            Api("check");
+            Wait("available");
+            Api("apply");
+            Wait("error", "SHA-256 不一致");
+            Pass(installs == before && Staging() == 0 &&
+                Hits("primary-hash-mismatch", "v0.4.4/TabletDisplay-Setup-win-x64.exe") == 0,
+                "primary manifest hash mismatch stops before package download");
+        }
+    }
+
+    private static void CheckIgnore()
+    {
+        string route = api + "/update/ignore";
+        string authorized = route + "?key=" + Token + "&version=0.4.4";
+        string ignoredPath = Path.Combine(lab, "ignored-update.txt");
+        using (var updater = Manager("primary-latest"))
+        {
+            int before = notifications;
+            updater.BeginCheck(false);
+            Wait("available");
+            Pass(SpinWait.SpinUntil(() => notifications == before + 1, 1000), "startup notifies once for an eligible offer");
+            updater.BeginCheck(false);
+            Wait("available");
+            Request(route, "POST", 403, api);
+            Request(authorized, "POST", 403);
+            Request(authorized, "POST", 403, "http://invalid.example");
+            Request(authorized, "GET", 404, api);
+            Pass(notifications == before + 1 && (bool)Api()["remind"] && !File.Exists(ignoredPath),
+                "duplicate startup notification and invalid ignore requests leave the offer intact");
+            var ignored = Api("ignore");
+            Pass((bool)ignored["ignored"] && !(bool)ignored["remind"] && File.ReadAllText(ignoredPath) == "0.4.4",
+                "authorized ignore POST persists the offered version");
+        }
+        using (var updater = Manager("primary-latest"))
+        {
+            int before = notifications;
+            updater.BeginCheck(false);
+            var ignored = Wait("available");
+            Pass((bool)ignored["ignored"] && !(bool)ignored["remind"] && notifications == before,
+                "restart respects the ignored version and suppresses startup notification");
+            Api("check");
+            var offer = Wait("available");
+            Pass((bool)offer["remind"] && !(bool)offer["ignored"] && !File.Exists(ignoredPath) && notifications == before,
+                "manual check clears the ignored version and restores the in-app reminder");
         }
     }
 
@@ -445,6 +525,7 @@ internal static class ReleaseUpdateChecks
                     CheckOrphanCleanupRoute();
                     CheckDiagnosticRoutes();
                     CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); CheckBeta();
+                    CheckPrimary(); CheckIgnore();
                 }
                 finally { server.Close(); thread.Join(3000); }
             }

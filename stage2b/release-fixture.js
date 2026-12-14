@@ -15,7 +15,7 @@ const packageName = 'TabletDisplay-Setup-win-x64.exe';
 const hits = new Map();
 
 const server = http.createServer((request, response) => {
-    const [scenario, route] = request.url.split('/').slice(1);
+    const [scenario, route, file] = request.url.split('/').slice(1);
     if (request.url === '/api/diagnostics/upload') {
         const chunks = [];
         request.on('data', data => chunks.push(data));
@@ -33,6 +33,26 @@ const server = http.createServer((request, response) => {
     if (scenario === 'stats') return response.end(JSON.stringify(Object.fromEntries(hits)));
     hits.set(request.url, (hits.get(request.url) || 0) + 1);
     const base = 'http://127.0.0.1:' + server.address().port + '/' + scenario;
+    if (scenario.startsWith('primary-')) {
+        if (route === 'latest.json') {
+            if (scenario === 'primary-fallback') {
+                response.writeHead(503);
+                return response.end();
+            }
+            if (scenario === 'primary-fallback-json') return response.end('{');
+            const version = scenario === 'primary-invalid-version' ? 'v9.9.9-beta.1' : 'v0.4.3';
+            const asset = scenario === 'primary-invalid' ? '../' + packageName : packageName;
+            return response.end(JSON.stringify({
+                schemaVersion: 1, version, publishedAt: '2026-12-15T00:00:00Z', notes: 'Primary release notes',
+                windows: {asset, sha256: scenario === 'primary-hash-mismatch' ? '0'.repeat(64) : digest.toUpperCase()},
+                android: {versionName: '12.13', versionCode: 326}
+            }));
+        }
+        if (route === 'v0.4.3') {
+            if (file === packageName) return response.end(bytes);
+            if (file === 'SHA256SUMS.txt') return response.end(digest + '  ' + packageName + '\n');
+        }
+    }
     if (route === 'beta.json') {
         response.setHeader('Content-Type', 'application/json');
         return response.end(JSON.stringify({
