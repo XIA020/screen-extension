@@ -23,6 +23,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.StreamSettings;
 import com.limelight.ui.AdapterFragment;
 import com.limelight.ui.AdapterFragmentCallbacks;
+import com.limelight.update.AppUpdateManager;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.HelpLauncher;
 import com.limelight.utils.ServerHelper;
@@ -125,7 +126,9 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
     private void initializeViews() {
         setContentView(R.layout.activity_pc_view);
         android.widget.TextView version = findViewById(R.id.buildVersion);
-        version.setText("v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")");
+        version.setText("v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ") · "
+                + getString(R.string.update_badge_hint));
+        version.setOnClickListener(v -> AppUpdateManager.getInstance().checkManually(PcView.this));
 
         UiHelper.notifyNewRootView(this);
 
@@ -244,6 +247,10 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         pcGridAdapter = new PcGridAdapter(this, PreferenceConfiguration.readPreferences(this));
 
         initializeViews();
+
+        AppUpdateManager updateManager = AppUpdateManager.getInstance();
+        updateManager.cleanupCacheAsync(this);
+        updateManager.checkSilentlyIfDue(this, () -> inForeground && !pairing && !openingDesktop);
     }
 
     private void startComputerUpdates() {
@@ -293,6 +300,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
     @Override
     public void onDestroy() {
+        AppUpdateManager.getInstance().onActivityDestroy(this);
         super.onDestroy();
 
         if (managerBinder != null) {
@@ -310,6 +318,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
         inForeground = true;
         startComputerUpdates();
+        AppUpdateManager.getInstance().onActivityResume(this);
     }
 
     @Override

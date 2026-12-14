@@ -263,6 +263,13 @@
             android:summary="@string/summary_enable_post_stream_toast"
             android:defaultValue="false"/>
     </PreferenceCategory>
+    <PreferenceCategory android:title="@string/category_about_settings"
+        android:key="category_about_settings">
+        <Preference
+            android:key="pref_check_for_updates"
+            android:title="@string/title_check_for_updates"
+            android:summary="@string/summary_check_for_updates_default" />
+    </PreferenceCategory>
     <!--PreferenceCategory android:title="@string/category_help"
         android:key="category_help">
         <com.limelight.preferences.WebLauncherPreference

@@ -27,10 +27,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 
+import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
 import com.limelight.PcView;
 import com.limelight.R;
 import com.limelight.binding.video.MediaCodecHelper;
+import com.limelight.update.AppUpdateManager;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.UiHelper;
 
@@ -65,6 +67,18 @@ public class StreamSettings extends Activity {
         setContentView(R.layout.activity_stream_settings);
 
         UiHelper.notifyNewRootView(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        AppUpdateManager.getInstance().onActivityResume(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        AppUpdateManager.getInstance().onActivityDestroy(this);
+        super.onDestroy();
     }
 
     @Override
@@ -700,6 +714,18 @@ public class StreamSettings extends Activity {
                     return true;
                 }
             });
+
+            Preference checkUpdatePref = findPreference("pref_check_for_updates");
+            if (checkUpdatePref != null) {
+                checkUpdatePref.setSummary(getString(
+                        R.string.summary_check_for_updates,
+                        BuildConfig.VERSION_NAME,
+                        BuildConfig.VERSION_CODE));
+                checkUpdatePref.setOnPreferenceClickListener(preference -> {
+                    AppUpdateManager.getInstance().checkManually(getActivity());
+                    return true;
+                });
+            }
         }
     }
 }
