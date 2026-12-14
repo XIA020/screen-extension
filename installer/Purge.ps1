@@ -226,14 +226,29 @@ function Invoke-PurgeDriverCommand([string]$Verb, [string]$Id, $Record, [string]
     if ($code) { throw "TD_CLEANUP_DRIVER（Windows 拒绝处理设备或驱动包，退出码 $code。请核对设备占用后重试）。" }
 }
 
+function Test-PathAlive([string]$Path) {
+    try {
+        return [bool](Test-Path -LiteralPath $Path -ErrorAction Stop)
+    } catch {
+        $base = $_.Exception.GetBaseException()
+        if ($_.Exception -is [UnauthorizedAccessException] -or $base -is [UnauthorizedAccessException]) {
+            # Directory marked DELETE_PENDING while Explorer still holds a read/watch handle;
+            # Windows deletes it automatically once the handle closes.
+            return $false
+        }
+        throw
+    }
+}
+
 function Remove-PurgePath([string]$Path, [switch]$EmptyDirectory, [switch]$TolerateInUse) {
     if ($EmptyDirectory) {
         if (![TabletDisplayCleanupPath]::Check($Path, $true, $false)) { return }
         if (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1) { return }
         try {
             $null = [TabletDisplayCleanupPath]::Check($Path, $true, $true)
-        } catch [ComponentModel.Win32Exception] {
-            if ($TolerateInUse -and $_.Exception.NativeErrorCode -in 5, 32, 33) { return }
+        } catch {
+            $base = $_.Exception.GetBaseException()
+            if ($TolerateInUse -and $base -is [ComponentModel.Win32Exception] -and $base.NativeErrorCode -in 5, 32, 33) { return }
             throw
         }
         return
@@ -431,7 +446,7 @@ function Invoke-AppPurge {
         } elseif ($registration) { $script:cleanupRemainders.Add('卸载注册表中的未知或旧版条目') }
         Remove-VerifiedFile $setup $record.setupHash
         Remove-PurgePath $app -EmptyDirectory -TolerateInUse
-        if (Test-Path -LiteralPath $app) {
+        if (Test-PathAlive $app) {
             if (!(Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
                 $script:cleanupRemainders.Add("安装目录 $app 已清空但正被资源管理器等窗口占用，关闭该目录窗口后即可删除")
             } else {
@@ -456,7 +471,7 @@ function Invoke-AppPurge {
     if (Test-Path -LiteralPath $driverConfig) { $script:cleanupRemainders.Add('系统卷 VirtualDisplayDriver 设置；该目录可能由其他程序使用') }
     if ($script:cleanupRemainders.Count) {
         if ($record -and !$record.display -and !$record.cable -and !$record.settingsHash -and
-            !(Test-Path -LiteralPath $app) -and $user -and $user -eq $record.localUser) {
+            !(Test-PathAlive $app) -and $user -and $user -eq $record.localUser) {
             Clear-CleanupRecord
         } elseif ($record) { $script:cleanupRemainders.Add('管理员归属记录（供重试使用）') }
         foreach ($entry in ($script:cleanupRemainders | Select-Object -Unique)) { Write-Host "TD_RETAINED:$entry" }

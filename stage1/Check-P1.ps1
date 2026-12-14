@@ -190,6 +190,24 @@ try {
 }
 Confirm $caughtSharingWithPath 'CleanupPath sharing violation exception includes conflicting path after retry'
 
+# Problem A (Round 4): DELETE_PENDING directory held by Explorer (FILE_SHARE_DELETE) must not fail Test-PathAlive
+$purgeAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\Purge.ps1'), [ref]$null, [ref]$null)
+$testPathAliveDef = $purgeAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PathAlive' }, $true)
+if (!$testPathAliveDef) { throw 'Test-PathAlive definition not found' }
+Invoke-Expression $testPathAliveDef.Extent.Text
+$pendingDir = (New-Item -ItemType Directory -Path (Join-Path $box 'explorer-delete-pending') -Force).FullName
+if (!('ExplorerDirHolder' -as [type])) {
+    Add-Type -TypeDefinition 'using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class ExplorerDirHolder { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern SafeFileHandle CreateFile(string p, uint a, FileShare s, IntPtr sec, FileMode m, uint f, IntPtr t); }'
+}
+$dirHandle = [ExplorerDirHolder]::CreateFile($pendingDir, 0x00100001, [IO.FileShare]'ReadWrite,Delete', [IntPtr]::Zero, [IO.FileMode]::Open, 0x02000000, [IntPtr]::Zero)
+try {
+    $marked = [TabletDisplayCleanupPath]::Check($pendingDir, $true, $true)
+    $aliveWhilePending = Test-PathAlive $pendingDir
+    Confirm ($marked -and !$aliveWhilePending) 'Test-PathAlive treats DELETE_PENDING directory held by Explorer as cleanly removed without Access is denied'
+} finally {
+    $dirHandle.Dispose()
+}
+
 # Problem B: Invoke-PostProbeVirtualDisplayCleanup runs both CCD cleanup and idle MttVDD adapter disable
 $productHostAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\ProductHost.ps1'), [ref]$null, [ref]$null)
 $postProbeDef = $productHostAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PostProbeVirtualDisplayCleanup' }, $true)
