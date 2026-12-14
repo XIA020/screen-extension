@@ -658,6 +658,13 @@ internal static class MicAddonChecks
         using (var panel = new ControlPanel(owner))
         using (micSession)
         {
+            // Keep offline mic HTTP checks isolated from live host displays and adapters on Dispose().
+            panel.RemoveOrphanedTargetsFixture = (retained, canApply, prep, rec) => 0;
+            panel.MttAdapterTaskFixture = enable => false;
+            panel.ExitScriptFixture = (arguments, timeoutMs) => { };
+            panel.HasSecondaryRuntimeFixture = () => false;
+            panel.HasPrimaryIdentityFixture = () => false;
+            panel.DisconnectFixture = (slot, id, session) => false;
             string key = panel.PageUrl.Substring(panel.PageUrl.IndexOf("key=", StringComparison.Ordinal) + 4);
             string origin = "http://127.0.0.1:" + apiPort;
 
