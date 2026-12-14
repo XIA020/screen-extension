@@ -537,8 +537,66 @@ internal static class P1Checks
         Check(disabled && standardDisableApplied, "temporary disable unpacks CCD indexes and drops DESKTOP_IMAGE while retaining both physical targets");
     }
 
+    private static void CheckResolutionApply(Point initialPosition, Point expectedPosition,
+        uint[] expectedCalls, Func<uint, bool, int> response, int commitCode, bool commitChangesMode,
+        bool success, string message)
+    {
+        var current = new ScreenArrangement.DisplayMode {
+            Fields = 0x20, X = initialPosition.X, Y = initialPosition.Y, Width = 800, Height = 600, Frequency = 30
+        };
+        var candidate = new ScreenArrangement.DisplayMode { Width = 1920, Height = 1080, Frequency = 60 };
+        var calls = new List<uint>();
+        var diagnostics = new List<string>();
+        int invalidations = 0;
+        int result = ScreenArrangement.SetResolutionCore(1920, 1080, 60, () => current, new[] { candidate },
+            () => new Rectangle(0, 0, 2560, 1440), (mode, flags) =>
+            {
+                bool positioned = (mode.Fields & 0x20) != 0;
+                if (positioned && new Point(mode.X, mode.Y) != expectedPosition)
+                    throw new InvalidOperationException("Unexpected resolution placement");
+                calls.Add(positioned ? flags | 0x20 : flags);
+                int code = response(flags, positioned);
+                if (code == 0 && (flags == 1 || flags == 0) && success && !commitChangesMode)
+                    current = mode;
+                return code;
+            }, () =>
+            {
+                calls.Add(uint.MaxValue);
+                if (commitChangesMode) current = candidate;
+                return commitCode;
+            }, () => invalidations++, diagnostics.Add);
+        Check(calls.SequenceEqual(expectedCalls) && (success ? result == 0 : result != 0) &&
+            invalidations == (success ? 1 : 0) &&
+            (success || diagnostics.Any(entry => entry.EndsWith("_readback=mismatch"))), message);
+    }
+
+    private static void CheckResolutionFallbacks()
+    {
+        var right = new Point(2560, 0);
+        Func<uint, bool, int> registry = (flags, positioned) => flags == 1 && !positioned ? -1 : 0;
+        CheckResolutionApply(right, right, new uint[] { 0x22, 0x21 }, registry, -1, false, true,
+            "CCD wake applies registry mode with current position when an unpositioned registry write would fail");
+        CheckResolutionApply(right, right, new uint[] { 0x22, 0x21, 0x10000021, uint.MaxValue },
+            (flags, positioned) => flags == 1 ? -1 : 0, 0, true, true,
+            "resolution applies through staging and global commit after a failed direct registry write");
+        CheckResolutionApply(right, right, new uint[] { 0x22, 0x21, 0x10000021, 0x20 },
+            (flags, positioned) => flags == 1 || flags == 0x10000001 ? -1 : 0, -1, false, true,
+            "resolution falls back to a positioned dynamic change when registry writes fail");
+        CheckResolutionApply(right, right, new uint[] { 0x22, 2, 0 },
+            (flags, positioned) => positioned ? -1 : 0, -1, false, true,
+            "resolution tests and applies an unpositioned dynamic change after positioned test rejection");
+        CheckResolutionApply(new Point(-800, 0), new Point(-1920, 0), new uint[] { 0x22, 0x21 },
+            registry, -1, false, true, "resolution growth keeps the left edge adjacent to the primary display");
+        CheckResolutionApply(new Point(0, -600), new Point(0, -1080), new uint[] { 0x22, 0x21 },
+            registry, -1, false, true, "resolution growth keeps the upper display adjacent to the primary display");
+        CheckResolutionApply(right, right, new uint[] { 0x22, 0x21, 0x10000021, uint.MaxValue, 0x20, 2, 0 },
+            (flags, positioned) => 0, 0, false, false,
+            "successful API returns without the requested readback exhaust fallbacks and do not invalidate");
+    }
+
     private static int Main(string[] args)
     {
+        CheckResolutionFallbacks();
         Check(WindowsEnvironment.SupportLevel("x64", 26100, false) == "full" &&
               WindowsEnvironment.SupportsAudioFollow("x64", 26100), "Win11 24H2 enables audio follow");
         Check(WindowsEnvironment.SupportLevel("x64", 22631, false) == "basic" &&

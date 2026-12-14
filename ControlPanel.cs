@@ -3511,13 +3511,18 @@ internal sealed class ControlPanel : IDisposable
                 throw new InvalidOperationException("专用捕获进程未通过端点核验。");
             string currentSecond = ReadSecondaryDisplay();
             string first = ReadPrimaryDisplay(currentSecond);
+            string newlyEnabled = null;
             if (slot == 1 && (first == null || !ScreenArrangement.MovableDisplays().Contains(first) ||
                 primaryTarget != null && DisplayPaths.HasClonedVirtualOutput(IsManagedDisplay(), primaryTarget, null)))
             {
                 bool managed = IsManagedDisplay();
+                var previousSources = DisplayPaths.ReadDesktopLayout(true).Sources;
                 if (managed) EnsureMttAdapterEnabled();
                 string excluded = ReadSlotTarget(2) ?? DisplayPaths.VirtualTarget(currentSecond, true);
                 string display = TabletDisplay.DisplayPaths.EnableVirtual(managed, FindPrimaryTarget(), excluded);
+                if (display != null && !previousSources.Any(source =>
+                    string.Equals(source.Name, display, StringComparison.OrdinalIgnoreCase)))
+                    newlyEnabled = display;
                 if (display == null && !managed)
                 {
                     var result = ExecuteDisplayScript("launch.ps1", "-PrepareDisplay");
@@ -3530,6 +3535,12 @@ internal sealed class ControlPanel : IDisposable
             }
             string targetDisplay = slot == 1 ? ReadPrimaryDisplay(ReadSecondaryDisplay()) : ReadSecondaryDisplay();
             Rectangle bounds = ScreenArrangement.Read(targetDisplay);
+            if (newlyEnabled != null && string.Equals(newlyEnabled, targetDisplay, StringComparison.OrdinalIgnoreCase) &&
+                bounds.Width == 800 && bounds.Height == 600)
+            {
+                ScreenArrangement.SetResolution(targetDisplay, 1920, 1080, null);
+                bounds = ScreenArrangement.Read(targetDisplay);
+            }
             Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
             string expectedTarget = ReadSlotTarget(slot);
             if (bounds.IsEmpty || main.IsEmpty || bounds.IntersectsWith(main) ||
@@ -3599,7 +3610,8 @@ internal sealed class ControlPanel : IDisposable
                 }
                 refreshRate = rate;
             }
-            int result = ScreenArrangement.SetResolution(display, width, height, refreshRate);
+            string diagnostic;
+            int result = ScreenArrangement.SetResolution(display, width, height, refreshRate, out diagnostic);
             var previousMode = layout.Sources.First(source =>
                 string.Equals(source.Name, display, StringComparison.OrdinalIgnoreCase));
             if (result == 0 && (previousMode.Width != width || previousMode.Height != height))
@@ -3609,7 +3621,12 @@ internal sealed class ControlPanel : IDisposable
                 ScreenArrangement.PreservePositions(layout, display);
             }
             if (result != 0)
+            {
+                NearbyDevices.LogReconnect("resolution rejected: width=" + width + ", height=" + height +
+                    ", rate=" + (refreshRate.HasValue ? refreshRate.Value.ToString() : "auto") +
+                    ", result=" + result + ", " + diagnostic);
                 ReplyError(response, 422, "resolution_rejected", "Windows 无法应用此显示模式。");
+            }
             else
             {
                 DisplayPaths.Invalidate();

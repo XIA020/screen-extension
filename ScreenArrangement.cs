@@ -113,7 +113,7 @@ public static class ScreenArrangement
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 220, CharSet = CharSet.Unicode)]
-    private struct DisplayMode
+    internal struct DisplayMode
     {
         [FieldOffset(68)] public ushort Size;
         [FieldOffset(72)] public uint Fields;
@@ -130,6 +130,10 @@ public static class ScreenArrangement
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int ChangeDisplaySettingsEx(string device, ref DisplayMode settings,
+        IntPtr window, uint flags, IntPtr parameters);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")]
+    private static extern int CommitDisplaySettings(string device, IntPtr settings,
         IntPtr window, uint flags, IntPtr parameters);
 
     private static IEnumerable<DisplayMode> AvailableModes(string display)
@@ -160,28 +164,109 @@ public static class ScreenArrangement
 
     public static int SetResolution(string display, int width, int height, int? refreshRate)
     {
-        var current = new DisplayMode { Size = 220 };
-        if (!EnumDisplaySettings(display, -1, ref current)) return -2;
-        if (current.Width == width && current.Height == height &&
-            (!refreshRate.HasValue || current.Frequency == refreshRate.Value)) return 0;
+        string ignored;
+        return SetResolution(display, width, height, refreshRate, out ignored);
+    }
 
-        const uint updateRegistry = 1, test = 2;
-        const uint modeFields = 0x00040000 | 0x00080000 | 0x00100000 | 0x00400000;
-        long preferredFrequency = current.Frequency >= 60 ? current.Frequency : 60;
-        foreach (var candidate in AvailableModes(display).Where(mode => mode.Width == width && mode.Height == height &&
-            (!refreshRate.HasValue || mode.Frequency == refreshRate.Value))
-            .OrderBy(mode => Math.Abs((long)mode.Frequency - preferredFrequency)))
-        {
-            var requested = candidate;
-            requested.Fields &= modeFields;
-            if (ChangeDisplaySettingsEx(display, ref requested, IntPtr.Zero, test, IntPtr.Zero) == 0)
+    internal static int SetResolution(string display, int width, int height, int? refreshRate, out string diagnostic)
+    {
+        var attempts = new List<string>();
+        int result = SetResolutionCore(width, height, refreshRate, () => ReadCurrentMode(display),
+            AvailableModes(display), () =>
             {
-                int result = ChangeDisplaySettingsEx(display, ref requested, IntPtr.Zero, updateRegistry, IntPtr.Zero);
-                if (result == 0) DisplayPaths.Invalidate();
-                return result;
+                var primary = Screen.PrimaryScreen;
+                return primary == null ? Rectangle.Empty : Read(primary.DeviceName);
+            },
+            (mode, flags) => ChangeDisplaySettingsEx(display, ref mode, IntPtr.Zero, flags, IntPtr.Zero),
+            () => CommitDisplaySettings(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero),
+            DisplayPaths.Invalidate, attempts.Add);
+        diagnostic = string.Join(",", attempts);
+        return result;
+    }
+
+    private static DisplayMode? ReadCurrentMode(string display)
+    {
+        var mode = new DisplayMode { Size = 220 };
+        return EnumDisplaySettings(display, -1, ref mode) ? (DisplayMode?)mode : null;
+    }
+
+    internal static int SetResolutionCore(int width, int height, int? refreshRate,
+        Func<DisplayMode?> readCurrent, IEnumerable<DisplayMode> modes, Func<Rectangle> readPrimary,
+        Func<DisplayMode, uint, int> change, Func<int> commit, Action invalidate, Action<string> record)
+    {
+        const int badMode = -2, failed = -1;
+        const uint updateRegistry = 1, test = 2, noReset = 0x10000000, position = 0x20;
+        const uint modeFields = 0x00040000 | 0x00080000 | 0x00100000 | 0x00400000;
+        Func<DisplayMode?, bool> matches = mode => mode.HasValue &&
+            mode.Value.Width == width && mode.Value.Height == height &&
+            (!refreshRate.HasValue || mode.Value.Frequency == refreshRate.Value);
+        var initial = readCurrent();
+        if (!initial.HasValue)
+        {
+            record("current=unavailable");
+            return badMode;
+        }
+        if (matches(initial)) return 0;
+
+        var current = initial.Value;
+        bool hasPosition = (current.Fields & position) != 0 || current.X != 0 || current.Y != 0;
+        var target = new Rectangle(current.X, current.Y, width, height);
+        if (hasPosition)
+        {
+            var primary = readPrimary();
+            if (primary.Width > 0 && primary.Height > 0 && target.IntersectsWith(primary))
+            {
+                if ((long)current.X + current.Width <= primary.Left) target.X = primary.Left - width;
+                else if ((long)current.Y + current.Height <= primary.Top) target.Y = primary.Top - height;
             }
         }
-        return -2;
+
+        int result = badMode;
+        Func<string, int, bool> verify = (stage, code) =>
+        {
+            record(stage + "=" + code);
+            if (code == 0 && matches(readCurrent()))
+            {
+                invalidate();
+                return true;
+            }
+            if (code == 0) record(stage + "_readback=mismatch");
+            result = code == 0 ? failed : code;
+            return false;
+        };
+        long preferredFrequency = current.Frequency >= 60 ? current.Frequency : 60;
+        foreach (var candidate in modes.Where(mode => matches(mode))
+            .OrderBy(mode => Math.Abs((long)mode.Frequency - preferredFrequency)))
+        {
+            var plain = candidate;
+            plain.Fields &= modeFields;
+            if (hasPosition)
+            {
+                var positioned = plain;
+                positioned.Fields |= position;
+                positioned.X = target.X;
+                positioned.Y = target.Y;
+                int testCode = change(positioned, test);
+                record("test_position=" + testCode);
+                if (testCode == 0)
+                {
+                    if (verify("registry", change(positioned, updateRegistry))) return 0;
+                    int staged = change(positioned, updateRegistry | noReset);
+                    record("stage=" + staged);
+                    if (staged == 0 && verify("commit", commit())) return 0;
+                    if (verify("dynamic_position", change(positioned, 0))) return 0;
+                }
+                else result = testCode;
+            }
+            int plainTest = change(plain, test);
+            record("test_dynamic=" + plainTest);
+            if (plainTest == 0)
+            {
+                if (verify("dynamic", change(plain, 0))) return 0;
+            }
+            else result = plainTest;
+        }
+        return result;
     }
 
     public static Rectangle Read(string device)
