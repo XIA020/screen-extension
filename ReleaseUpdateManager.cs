@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -353,14 +353,15 @@ internal sealed class ReleaseUpdateManager : IDisposable
             if (manifest == null || manifest.schemaVersion != 1 || !TryStableVersion(manifest.version, out version) ||
                 manifest.version != "v" + version || manifest.windows == null ||
                 !PackageName.IsMatch(manifest.windows.asset ?? "")) return null;
+            string hash = manifest.windows.sha256;
+            if (hash != null && !Regex.IsMatch(hash, @"\A[0-9a-fA-F]{64}\z")) return null;
             var directory = new Uri(uri, manifest.version + "/");
             return new ReleaseRow {
                 draft = false, prerelease = false, tag_name = manifest.version, body = manifest.notes,
                 published_at = manifest.publishedAt,
                 AndroidVersion = manifest.android == null || string.IsNullOrWhiteSpace(manifest.android.versionName)
                     ? null : manifest.android.versionName,
-                ManifestHash = Regex.IsMatch(manifest.windows.sha256 ?? "", @"\A[0-9a-fA-F]{64}\z")
-                    ? manifest.windows.sha256 : null,
+                ManifestHash = hash,
                 assets = new[] { DirectoryAsset(directory, manifest.windows.asset), DirectoryAsset(directory, SumsName) }
             };
         }

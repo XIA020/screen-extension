@@ -180,7 +180,7 @@ internal static class ReleaseUpdateChecks
                 "primary-latest validates the SHA-256 list, PE and signature before launching the setup stub");
         }
 
-        foreach (string scenario in new[] { "primary-fallback", "primary-fallback-json", "primary-invalid", "primary-invalid-version" })
+        foreach (string scenario in new[] { "primary-fallback", "primary-fallback-json", "primary-invalid", "primary-invalid-version", "primary-invalid-hash" })
         using (var updater = Manager(scenario))
         {
             Api("check");

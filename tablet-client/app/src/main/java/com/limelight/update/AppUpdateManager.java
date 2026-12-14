@@ -107,12 +107,13 @@ public final class AppUpdateManager {
 
     private final AtomicBoolean checkInProgress = new AtomicBoolean(false);
     private final AtomicBoolean downloadInProgress = new AtomicBoolean(false);
-    private final AtomicBoolean downloadCancelled = new AtomicBoolean(false);
+    private volatile AtomicBoolean activeDownloadCancel;
 
     private volatile boolean sessionDeferred = false;
     private volatile Call activeCheckCall = null;
     private volatile Call activeDownloadCall = null;
 
+    private WeakReference<Activity> pendingInstallOwner;
     private volatile File pendingInstallFile = null;
     private volatile String pendingInstallSha256 = null;
     private volatile boolean waitingForInstallPermission = false;
@@ -187,7 +188,7 @@ public final class AppUpdateManager {
      * Low-frequency silent automatic update check on PcView startup (non-debug builds only, max once per 12h).
      */
     public void checkSilentlyIfDue(Activity activity, ForegroundCheck foregroundCheck) {
-        if (activity == null || BuildConfig.DEBUG || sessionDeferred) {
+        if (activity == null || !isOfficialBuild() || sessionDeferred) {
             return;
         }
         if (downloadInProgress.get()) {
@@ -214,32 +215,22 @@ public final class AppUpdateManager {
                 LimeLog.info("AppUpdate: silent check failed: " + e.getClass().getSimpleName());
             } finally {
                 activeCheckCall = null;
-                checkInProgress.set(false);
-            }
-
-            if (info == null) {
-                return;
             }
 
             String ignoredName = prefs.getString(KEY_IGNORED_VERSION_NAME, "");
             int ignoredCode = prefs.getInt(KEY_IGNORED_VERSION_CODE, 0);
-            if (UpdateCatalogParser.isVersionIgnored(info, ignoredName, ignoredCode)) {
-                return;
-            }
-
             final UpdateInfo found = info;
             mainHandler.post(() -> {
-                if (sessionDeferred || downloadInProgress.get()) {
-                    return;
+                try {
+                    Activity host = activityRef.get();
+                    if (found != null && !sessionDeferred && !downloadInProgress.get()
+                            && canPresent(host, foregroundCheck)
+                            && !UpdateCatalogParser.isVersionIgnored(found, ignoredName, ignoredCode)) {
+                        showUpdateAvailableDialog(host, found, foregroundCheck);
+                    }
+                } finally {
+                    checkInProgress.set(false);
                 }
-                Activity host = activityRef.get();
-                if (!isActivityUsable(host)) {
-                    return;
-                }
-                if (foregroundCheck != null && !foregroundCheck.canPresentAutoDialog()) {
-                    return;
-                }
-                showUpdateAvailableDialog(host, found);
             });
         }, "update-auto-check").start();
     }
@@ -248,7 +239,11 @@ public final class AppUpdateManager {
      * Interactive manual check triggered by user tap on version badge or settings item.
      */
     public void checkManually(Activity activity) {
-        if (!isActivityUsable(activity)) {
+        checkManually(activity, () -> hasUpdateWindowFocus(activity));
+    }
+
+    public void checkManually(Activity activity, ForegroundCheck foregroundCheck) {
+        if (!canPresent(activity, foregroundCheck)) {
             return;
         }
         if (downloadInProgress.get()) {
@@ -292,28 +287,29 @@ public final class AppUpdateManager {
                 error = e;
             } finally {
                 activeCheckCall = null;
-                checkInProgress.set(false);
             }
 
             final UpdateInfo found = info;
             final Exception failure = error;
             mainHandler.post(() -> {
-                dismissManagedDialog();
+                Activity host = activityRef.get();
+                boolean canShow = canPresent(host, foregroundCheck);
+                dismissOwnedDialog(checkingDialog);
+                checkInProgress.set(false);
                 if (manualCancelled.get()) {
                     return;
                 }
-                Activity host = activityRef.get();
-                if (!isActivityUsable(host)) {
+                if (!canShow) {
                     return;
                 }
                 if (failure != null) {
-                    showCheckFailedDialog(host, describeError(host, failure));
+                    showCheckFailedDialog(host, describeError(host, failure), foregroundCheck);
                 } else if (found == null) {
                     Toast.makeText(host,
                             host.getString(R.string.update_already_latest, BuildConfig.VERSION_NAME),
                             Toast.LENGTH_SHORT).show();
                 } else {
-                    showUpdateAvailableDialog(host, found);
+                    showUpdateAvailableDialog(host, found, foregroundCheck);
                 }
             });
         }, "update-manual-check").start();
@@ -324,10 +320,15 @@ public final class AppUpdateManager {
      * once the user grants unknown-app-sources permission on Android 8.0+.
      */
     public void onActivityResume(Activity activity) {
-        if (!isActivityUsable(activity)) {
+        onActivityResume(activity, () -> hasUpdateWindowFocus(activity));
+    }
+
+    public void onActivityResume(Activity activity, ForegroundCheck foregroundCheck) {
+        if (!isActivityUsable(activity) || !isOfficialBuild()) {
             return;
         }
-        if (!waitingForInstallPermission || pendingInstallFile == null || pendingInstallSha256 == null) {
+        if (!waitingForInstallPermission || pendingInstallFile == null || pendingInstallSha256 == null
+                || pendingInstallOwner == null || pendingInstallOwner.get() != activity) {
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -355,7 +356,7 @@ public final class AppUpdateManager {
             final boolean ok = valid;
             mainHandler.post(() -> {
                 Activity host = activityRef.get();
-                if (!isActivityUsable(host)) {
+                if (!canPresent(host, foregroundCheck)) {
                     return;
                 }
                 if (ok) {
@@ -389,7 +390,7 @@ public final class AppUpdateManager {
                     false,
                     MAX_PRIMARY_MANIFEST_BYTES,
                     Collections.singletonMap("Accept", "application/json"),
-                    false);
+                    null);
             return UpdateCatalogParser.parsePrimaryManifest(
                     manifestJson, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE);
         } catch (Exception primaryError) {
@@ -413,11 +414,11 @@ public final class AppUpdateManager {
                 false,
                 MAX_GITHUB_RELEASES_BYTES,
                 ghHeaders,
-                false);
+                null);
         return UpdateCatalogParser.parseGitHubReleases(releasesJson, BuildConfig.VERSION_NAME);
     }
 
-    private void showUpdateAvailableDialog(Activity activity, UpdateInfo info) {
+    private void showUpdateAvailableDialog(Activity activity, UpdateInfo info, ForegroundCheck foregroundCheck) {
         if (!isActivityUsable(activity)) {
             return;
         }
@@ -436,7 +437,7 @@ public final class AppUpdateManager {
             msg.append("\n\n").append(activity.getString(R.string.update_notes_header))
                     .append('\n').append(info.notes);
         }
-        if (BuildConfig.DEBUG) {
+        if (!isOfficialBuild()) {
             msg.append("\n\n").append(activity.getString(R.string.update_debug_notice));
         }
 
@@ -456,10 +457,13 @@ public final class AppUpdateManager {
                 .setTitle(activity.getString(R.string.update_available_title, info.versionName))
                 .setView(scrollView)
                 .setPositiveButton(R.string.update_action_now, (d, which) -> {
-                    if (BuildConfig.DEBUG) {
+                    if (!canPresent(activity, foregroundCheck)) {
+                        return;
+                    }
+                    if (!isOfficialBuild()) {
                         showDebugBlockedDialog(activity);
                     } else {
-                        startDownloadFlow(activity, info);
+                        startDownloadFlow(activity, info, foregroundCheck);
                     }
                 })
                 .setNeutralButton(R.string.update_action_ignore, (d, which) -> {
@@ -487,14 +491,15 @@ public final class AppUpdateManager {
         showManagedDialog(activity, dialog);
     }
 
-    private void startDownloadFlow(Activity activity, UpdateInfo info) {
-        if (!isActivityUsable(activity)) {
+    private void startDownloadFlow(Activity activity, UpdateInfo info, ForegroundCheck foregroundCheck) {
+        if (!canPresent(activity, foregroundCheck) || !isOfficialBuild() || checkInProgress.get()) {
             return;
         }
         if (!downloadInProgress.compareAndSet(false, true)) {
             return;
         }
-        downloadCancelled.set(false);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        activeDownloadCancel = cancelled;
 
         View content = LayoutInflater.from(activity).inflate(R.layout.dialog_update_progress, null);
         TextView statusView = content.findViewById(R.id.updateProgressStatus);
@@ -508,10 +513,14 @@ public final class AppUpdateManager {
                 .setTitle(activity.getString(R.string.update_downloading_title, info.versionName))
                 .setView(content)
                 .setCancelable(false)
-                .setNegativeButton(R.string.update_action_cancel, (d, which) -> cancelActiveDownload())
+                .setNegativeButton(R.string.update_action_cancel, null)
                 .create();
         progressDialog.setCanceledOnTouchOutside(false);
         showManagedDialog(activity, progressDialog);
+        progressDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+            cancelActiveDownload(cancelled);
+            dismissOwnedDialog(progressDialog);
+        });
 
         final Context appContext = activity.getApplicationContext();
         final DownloadProgressListener listener = new DownloadProgressListener() {
@@ -557,37 +566,42 @@ public final class AppUpdateManager {
             VerifiedApk verified = null;
             Exception error = null;
             try {
-                verified = downloadAndVerifyBlocking(appContext, info, listener);
+                verified = downloadAndVerifyBlocking(appContext, info, listener, cancelled);
             } catch (Exception e) {
                 error = e;
             } finally {
                 activeDownloadCall = null;
-                downloadInProgress.set(false);
             }
 
             final VerifiedApk result = verified;
             final Exception failure = error;
-            final boolean cancelled = downloadCancelled.get() || (failure instanceof DownloadCancelledException);
 
             mainHandler.post(() -> {
-                dismissManagedDialog();
                 Activity host = activityRef.get();
-                if (!isActivityUsable(host)) {
+                boolean canShow = canPresent(host, foregroundCheck);
+                dismissOwnedDialog(progressDialog);
+                activeDownloadCancel = null;
+                downloadInProgress.set(false);
+                if (!canShow) {
                     return;
                 }
-                if (cancelled) {
-                    Toast.makeText(host, R.string.update_cancelled_toast, Toast.LENGTH_SHORT).show();
-                } else if (failure != null) {
-                    showDownloadFailedDialog(host, info, describeError(host, failure));
+                if (cancelled.get() || failure instanceof DownloadCancelledException) {
+                    return;
+                }
+                if (failure != null) {
+                    showDownloadFailedDialog(host, info, describeError(host, failure), foregroundCheck);
                 } else if (result != null) {
-                    launchInstallOrRequestPermission(host, result.file, result.sha256);
+                    launchInstallOrRequestPermission(host, result.file, result.sha256, foregroundCheck);
                 }
             });
         }, "update-apk-download").start();
     }
 
-    private void cancelActiveDownload() {
-        downloadCancelled.set(true);
+    private void cancelActiveDownload(AtomicBoolean cancelled) {
+        if (activeDownloadCancel != cancelled) {
+            return;
+        }
+        cancelled.set(true);
         Call call = activeDownloadCall;
         if (call != null) {
             call.cancel();
@@ -596,7 +610,7 @@ public final class AppUpdateManager {
 
     private VerifiedApk downloadAndVerifyBlocking(Context appContext,
                                                   UpdateInfo info,
-                                                  DownloadProgressListener listener)
+                                                  DownloadProgressListener listener, AtomicBoolean cancelled)
             throws IOException, UpdateCatalogException {
         if (!UpdateApkProvider.isSafeLocalApkName(info.localFileName)) {
             throw new UpdateCatalogException(UpdateCatalogException.Reason.SOURCE_REJECTED,
@@ -609,7 +623,7 @@ public final class AppUpdateManager {
                 throw new UpdateCatalogException(UpdateCatalogException.Reason.CHECKSUM_MISSING,
                         "Missing SHA256SUMS.txt URL");
             }
-            if (downloadCancelled.get()) {
+            if (cancelled.get()) {
                 throw new DownloadCancelledException();
             }
             listener.onFetchingChecksum();
@@ -620,7 +634,7 @@ public final class AppUpdateManager {
                     true,
                     MAX_SHA256SUMS_BYTES,
                     Collections.emptyMap(),
-                    true);
+                    cancelled);
             expectedSha256 = UpdateCatalogParser.parseSha256Sums(sumsText, info.assetName);
         }
 
@@ -634,6 +648,10 @@ public final class AppUpdateManager {
 
         // Reuse already-verified cached APK if intact and SHA-256 matches exactly.
         if (finalFile.isFile() && finalFile.length() > 0 && finalFile.length() <= MAX_APK_BYTES) {
+            if (cancelled.get()) {
+                partFile.delete();
+                throw new DownloadCancelledException();
+            }
             listener.onVerifying();
             String existingHash = computeFileSha256(finalFile);
             if (constantTimeEquals(existingHash, expectedSha256)) {
@@ -650,7 +668,7 @@ public final class AppUpdateManager {
 
         boolean committed = false;
         try {
-            if (downloadCancelled.get()) {
+            if (cancelled.get()) {
                 throw new DownloadCancelledException();
             }
 
@@ -660,7 +678,7 @@ public final class AppUpdateManager {
                     UpdateUrlValidator::validateApkDownloadUrl,
                     true,
                     Collections.emptyMap(),
-                    true)) {
+                    cancelled)) {
                 if (!response.isSuccessful()) {
                     throw new IOException("HTTP " + response.code());
                 }
@@ -683,7 +701,7 @@ public final class AppUpdateManager {
                      FileOutputStream out = new FileOutputStream(partFile)) {
                     int read;
                     while ((read = in.read(buffer)) != -1) {
-                        if (downloadCancelled.get()) {
+                        if (cancelled.get()) {
                             throw new DownloadCancelledException();
                         }
                         downloaded += read;
@@ -707,7 +725,7 @@ public final class AppUpdateManager {
                 listener.onDownloadProgress(downloaded, contentLength > 0 ? contentLength : downloaded);
             }
 
-            if (downloadCancelled.get()) {
+            if (cancelled.get()) {
                 throw new DownloadCancelledException();
             }
 
@@ -718,16 +736,12 @@ public final class AppUpdateManager {
                         "SHA-256 mismatch");
             }
 
-            if (downloadCancelled.get()) {
+            if (cancelled.get()) {
                 throw new DownloadCancelledException();
             }
 
             if (!partFile.renameTo(finalFile)) {
-                if (finalFile.exists() && finalFile.delete() && partFile.renameTo(finalFile)) {
-                    // replaced successfully
-                } else {
-                    throw new IOException("Atomic rename of verified APK failed");
-                }
+                throw new IOException("Atomic rename of verified APK failed");
             }
             committed = true;
             return new VerifiedApk(finalFile, expectedSha256);
@@ -740,16 +754,18 @@ public final class AppUpdateManager {
         }
     }
 
-    private void launchInstallOrRequestPermission(Activity activity, File apkFile, String expectedSha256) {
+    private void launchInstallOrRequestPermission(Activity activity, File apkFile, String expectedSha256,
+                                                  ForegroundCheck foregroundCheck) {
         if (!isActivityUsable(activity)) {
             return;
         }
-        if (BuildConfig.DEBUG) {
+        if (!isOfficialBuild()) {
             showDebugBlockedDialog(activity);
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && !activity.getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallOwner = new WeakReference<>(activity);
             pendingInstallFile = apkFile;
             pendingInstallSha256 = expectedSha256;
             waitingForInstallPermission = true;
@@ -758,6 +774,9 @@ public final class AppUpdateManager {
                     .setTitle(R.string.update_permission_title)
                     .setMessage(R.string.update_permission_message)
                     .setPositiveButton(R.string.update_action_open_settings, (d, which) -> {
+                        if (!canPresent(activity, foregroundCheck)) {
+                            return;
+                        }
                         try {
                             Intent settingsIntent = new Intent(
                                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -792,7 +811,7 @@ public final class AppUpdateManager {
     }
 
     private void launchSystemInstaller(Activity activity, File apkFile) {
-        if (!isActivityUsable(activity)) {
+        if (!isActivityUsable(activity) || !isOfficialBuild()) {
             return;
         }
         try {
@@ -813,27 +832,27 @@ public final class AppUpdateManager {
         }
     }
 
-    private void showCheckFailedDialog(Activity activity, String message) {
+    private void showCheckFailedDialog(Activity activity, String message, ForegroundCheck foregroundCheck) {
         if (!isActivityUsable(activity)) {
             return;
         }
         AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.update_check_failed_title)
                 .setMessage(message)
-                .setPositiveButton(R.string.update_action_retry, (d, which) -> checkManually(activity))
+                .setPositiveButton(R.string.update_action_retry, (d, which) -> checkManually(activity, foregroundCheck))
                 .setNegativeButton(R.string.update_action_close, null)
                 .create();
         showManagedDialog(activity, dialog);
     }
 
-    private void showDownloadFailedDialog(Activity activity, UpdateInfo info, String message) {
+    private void showDownloadFailedDialog(Activity activity, UpdateInfo info, String message, ForegroundCheck foregroundCheck) {
         if (!isActivityUsable(activity)) {
             return;
         }
         AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.update_failed_title)
                 .setMessage(message)
-                .setPositiveButton(R.string.update_action_retry, (d, which) -> startDownloadFlow(activity, info))
+                .setPositiveButton(R.string.update_action_retry, (d, which) -> startDownloadFlow(activity, info, foregroundCheck))
                 .setNegativeButton(R.string.update_action_cancel, null)
                 .create();
         showManagedDialog(activity, dialog);
@@ -845,10 +864,10 @@ public final class AppUpdateManager {
                                           boolean allowRedirects,
                                           int maxBytes,
                                           Map<String, String> headers,
-                                          boolean isDownloadCall)
+                                          AtomicBoolean downloadCancel)
             throws IOException, UpdateCatalogException {
         try (Response response = executeWithWhitelist(
-                client, initialUrl, validator, allowRedirects, headers, isDownloadCall)) {
+                client, initialUrl, validator, allowRedirects, headers, downloadCancel)) {
             if (!response.isSuccessful()) {
                 throw new IOException("HTTP " + response.code());
             }
@@ -867,7 +886,7 @@ public final class AppUpdateManager {
             try (InputStream in = body.byteStream()) {
                 int read;
                 while ((read = in.read(buffer)) != -1) {
-                    if (isDownloadCall && downloadCancelled.get()) {
+                    if (downloadCancel != null && downloadCancel.get()) {
                         throw new DownloadCancelledException();
                     }
                     total += read;
@@ -887,7 +906,7 @@ public final class AppUpdateManager {
                                           UrlHopValidator validator,
                                           boolean allowRedirects,
                                           Map<String, String> headers,
-                                          boolean isDownloadCall)
+                                          AtomicBoolean downloadCancel)
             throws IOException, UpdateCatalogException {
         int maxHops = allowRedirects ? UpdateUrlValidator.MAX_REDIRECTS : 0;
         String currentUrl = initialUrl;
@@ -910,9 +929,9 @@ public final class AppUpdateManager {
             }
 
             Call call = client.newCall(reqBuilder.build());
-            if (isDownloadCall) {
+            if (downloadCancel != null) {
                 activeDownloadCall = call;
-                if (downloadCancelled.get()) {
+                if (downloadCancel.get()) {
                     call.cancel();
                     throw new DownloadCancelledException();
                 }
@@ -1039,6 +1058,28 @@ public final class AppUpdateManager {
                 // Window already detached
             }
         }
+    }
+
+    private boolean hasUpdateWindowFocus(Activity activity) {
+        return activity != null && (activity.hasWindowFocus()
+                || (activeDialogOwner != null && activeDialogOwner.get() == activity
+                && activeDialog != null && activeDialog.getWindow() != null
+                && activeDialog.getWindow().getDecorView().hasWindowFocus()));
+    }
+
+    private void dismissOwnedDialog(AlertDialog dialog) {
+        if (activeDialog == dialog) {
+            dismissManagedDialog();
+        }
+    }
+
+    private static boolean isOfficialBuild() {
+        return !BuildConfig.DEBUG && !BuildConfig.ROOT_BUILD
+                && "com.tabletdisplay.viewer".equals(BuildConfig.APPLICATION_ID);
+    }
+
+    private static boolean canPresent(Activity activity, ForegroundCheck foregroundCheck) {
+        return isActivityUsable(activity) && foregroundCheck.canPresentAutoDialog();
     }
 
     private static boolean isActivityUsable(Activity activity) {

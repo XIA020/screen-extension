@@ -377,18 +377,15 @@ public final class UpdateCatalogParser {
         text = HTML_TAG_PATTERN.matcher(text).replaceAll("");
 
         StringBuilder sb = new StringBuilder(Math.min(text.length(), MAX_NOTES_LENGTH));
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
+        for (int i = 0; i < text.length();) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
             if (c == '\t') {
                 sb.append(' ');
             } else if (c == '\n') {
                 sb.append('\n');
-            } else if (c < 0x20 || c == 0x7F
-                    || (c >= 0x202A && c <= 0x202E)
-                    || (c >= 0x2066 && c <= 0x2069)) {
-                // strip control and bidi override chars
-            } else {
-                sb.append(c);
+            } else if (!Character.isISOControl(c) && Character.getType(c) != Character.FORMAT) {
+                sb.appendCodePoint(c);
             }
         }
 

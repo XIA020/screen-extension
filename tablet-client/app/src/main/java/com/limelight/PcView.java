@@ -128,7 +128,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
         android.widget.TextView version = findViewById(R.id.buildVersion);
         version.setText("v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ") · "
                 + getString(R.string.update_badge_hint));
-        version.setOnClickListener(v -> AppUpdateManager.getInstance().checkManually(PcView.this));
+        version.setOnClickListener(v -> AppUpdateManager.getInstance().checkManually(PcView.this, this::canPresentUpdateDialog));
 
         UiHelper.notifyNewRootView(this);
 
@@ -250,7 +250,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
         AppUpdateManager updateManager = AppUpdateManager.getInstance();
         updateManager.cleanupCacheAsync(this);
-        updateManager.checkSilentlyIfDue(this, () -> inForeground && !pairing && !openingDesktop);
+        updateManager.checkSilentlyIfDue(this, this::canPresentUpdateDialog);
     }
 
     private void startComputerUpdates() {
@@ -318,7 +318,12 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
 
         inForeground = true;
         startComputerUpdates();
-        AppUpdateManager.getInstance().onActivityResume(this);
+        AppUpdateManager.getInstance().onActivityResume(this, this::canPresentUpdateDialog);
+    }
+
+    private boolean canPresentUpdateDialog() {
+        return inForeground && !pairing && !openingDesktop && !isFinishing()
+                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !isDestroyed());
     }
 
     @Override

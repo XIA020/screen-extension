@@ -42,10 +42,12 @@ const server = http.createServer((request, response) => {
             if (scenario === 'primary-fallback-json') return response.end('{');
             const version = scenario === 'primary-invalid-version' ? 'v9.9.9-beta.1' : 'v0.4.3';
             const asset = scenario === 'primary-invalid' ? '../' + packageName : packageName;
+            const sha256 = scenario === 'primary-invalid-hash' ? 'bad-hash'
+                : scenario === 'primary-hash-mismatch' ? '0'.repeat(64) : digest.toUpperCase();
             return response.end(JSON.stringify({
                 schemaVersion: 1, version, publishedAt: '2026-12-15T00:00:00Z', notes: 'Primary release notes',
-                windows: {asset, sha256: scenario === 'primary-hash-mismatch' ? '0'.repeat(64) : digest.toUpperCase()},
-                android: {versionName: '12.13', versionCode: 326}
+                windows: {asset, sha256},
+                android: {versionName: '12.13', versionCode: 326, asset: 'TabletDisplay-Android-12.13.apk', sha256: 'a'.repeat(64)}
             }));
         }
         if (route === 'v0.4.3') {

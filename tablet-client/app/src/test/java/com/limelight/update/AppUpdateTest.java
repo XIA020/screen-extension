@@ -348,6 +348,10 @@ public final class AppUpdateTest {
                 "control chars, bidi overrides, and style tags removed");
         check(sanitized.startsWith("Hello\nWorld\n\nA"), "line breaks preserved and excess blank lines collapsed");
 
+        check("AB\nC\uD83D\uDE00".equals(UpdateCatalogParser.sanitizeNotes(
+                "A\u0085\u200B\u061C\u202E\uDB40\uDC01B\nC\uD83D\uDE00")),
+                "Unicode control and format code points removed while newline and emoji survive");
+
         // Cache cleanup retention
         long now = 1_765_000_000_000L;
         long recent = now - 60_000L;
