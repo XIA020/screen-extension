@@ -200,3 +200,25 @@
   - `TabletDisplay-VirtualCamera-win-x64.zip`（3,302,038 字节，沿用 0.4.0 兼容包）：`CA9E931DCF34DA297EA770224382D91173590717D330A87574A483D34EDC4AF0`
   - `Update-Prototype.ps1`（5,059 字节，旧原型非提权升级脚本）：`B6476888453D5B2E1E72DDB59BBF5BD0FC673C55231079E4DFE427389E4F24DA`
   - `SHA256SUMS.txt`（覆盖以上 4 项正式附件）。
+
+## 2026-12-15 屏幕扩展 v0.4.3 双端自动更新合入候选版
+
+- 本机 Windows 台式机，独立工作树 `F:/orca/workspaces/TabletDisplayLauncher/fix-v043-ccd87`，分支 `XIA020/fix-v043-ccd87`，协调 Run `run_e7ec6f14a828`（规则 `2026-12-05.1`）：
+  - Windows 实现工单：`task_8d75f74f5e7a` / `ctx_e66693ad51e0`（`codex / gpt-6.2-sol`，提交 `f51d8e6`）
+  - Android 实现工单：`task_3b0c815912c3` / `ctx_6bd4fb63184f`（`antigravity / gemini-4-neon-high`，提交 `07c80c9`）
+  - 异构只读复核：`task_49bcf131da5b` / `ctx_63327f88e047`（`codex / gpt-6.2-sol`，无高危，检出 4 项中危边界并完成收口）
+  - 复核整改与全量重编回归：`task_5a62d3986716` / `ctx_e9f0f527b8f6`（`codex / gpt-6.2-sol`，提交 `f194b63906be`）
+- 核心能力：
+  1. **双端统一正式主备源**：优先读取 `https://dl.xcbkyd.top/files/screen-extension/latest.json`（`schemaVersion: 1`），主源不可达、超时或清单异常时自动静默回退 GitHub Releases；两端均强制 HTTPS 默认 443 端口、固定路径正则、禁自动重定向并校验重定向白名单。
+  2. **Windows 端主流弹窗与托盘提醒**：新增 `<dialog id="release-dialog">` 居中更新弹窗（版本、发布日期、纯文本更新说明、实时下载进度条、立即更新/稍后提醒/忽略此版本）、`/update/ignore` 持久化忽略接口与托盘新版本气泡提醒（点击直接打开控制台）。
+  3. **Android 端 v12.13（326）应用内自动更新**：零新增外部依赖，实现 `UpdateApkProvider` 私有只读安装代理、`AppUpdateManager` 低频首页静默检查（12h 节流、串流中绝不弹窗、前台门禁覆盖所有 UI/安装节点、操作代次绑定防并发串扰）、首页版本号点击与设置页手动检查入口、带进度条与取消能力的应用内下载、强制 `SHA-256` 校验后原子落盘，以及 Android 8.0+ `REQUEST_INSTALL_PACKAGES` 授权引导与返回自动续装。
+- 候选构建与离线验收证据（`out/v043-updater/`，载荷构建提交 `f194b63906be`）：
+  - `TabletDisplay-Setup.exe`：`51,964,928` 字节，SHA-256 `E178117C97CC7412C6D3BD7AB061836F3090971AFE34D9BED15F18C7D4F58229`
+  - `TabletDisplay-Android-12.13.apk`：`6,832,013` 字节（正式签名 v1/v2/v3 + `zipalign -c -p 4`），SHA-256 `E10E291F8E4A871DE1DE7E4848CAC2BD715F8195813A9283CD9CA84AFDF63B5C`
+  - `Update-Prototype.ps1`：SHA-256 `9BD2FED96E7570B0C128ECD0107C8021CBB883F90B1FBF9E0EEE7AF1AA2A77E0`
+  - 同步生成 `out/v043-updater/SHA256SUMS.txt` 与 `out/v043-updater/latest.json`（供发版后部署至 `dl.xcbkyd.top/files/screen-extension/`）。
+  - 回归结果：Android 纯 JVM 单测 75/75 PASS；Windows 全量 11 套离线回归（`check-ui`、`SyntaxAndShortcut`、`Check-PanelHttp`、`Check-P0`、`stage1/Check`、`Check-P1`、`Check-DiagnosticUpload`、`Check-MicAddon`、`Check-OldUpdater`、`stage2b/Check`、`Check-Feedback`）11/11 EXIT=0（`DONE FAILED=0`）。
+- 待实机验收项（发版前由用户确认）：
+  - 真机验证 Android 12.12 → 12.13 首次覆盖安装保留配对，以及后续真实联调 `dl.xcbkyd.top/files/screen-extension/latest.json` 弹窗检测、下载进度、未知来源授权跳转返回续装与覆盖升级；
+  - 真机验证 Windows 控制台居中更新弹窗、系统托盘气泡提醒、忽略版本/稍后提醒与覆盖升级流程；
+  - 待全部实机验收通过并获明确授权后，再合入 `main`、发布 GitHub `v0.4.3` Release，并同步上传 `/files/screen-extension/v0.4.3/` 与 `latest.json` 至 `dl.xcbkyd.top`。

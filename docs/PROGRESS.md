@@ -1,10 +1,10 @@
 # 屏幕扩展 · 进度（PROGRESS）
 
-最后更新：2026-12-15（`XIA020/fix-v043-ccd87` 完成 v0.4.3 分辨率回弹/排列错误 87 修复、安装器 `TD_MTT_PIPE_UNAVAILABLE` 修复与控制台界面极简重构，10 套离线回归全绿）
+最后更新：2026-12-15（`XIA020/fix-v043-ccd87` 完成 v0.4.3 分辨率回弹/排列错误 87 修复、安装器 `TD_MTT_PIPE_UNAVAILABLE` 修复、控制台界面极简重构，以及 Windows + Android v12.13 双端应用内自动更新与异构复核整改；11 套 Windows 离线回归 + 75 项 Android 单测全绿）
 
 ## 本周唯一主线
 
-屏幕扩展 **v0.4.3 候选版**（分支 `XIA020/fix-v043-ccd87`）：修复物理显卡副屏启用/排列/分辨率回弹、安装器 MttVDD 管道超时与控制台界面简化 → 待实机验收后合入发布。
+屏幕扩展 **v0.4.3 候选版**（分支 `XIA020/fix-v043-ccd87`）：物理显卡副屏启用/排列/分辨率回弹修复、安装器 MttVDD 管道超时修复、控制台极简重构，以及 **Windows + Android（12.13 / 326）双端应用内自动更新（`dl.xcbkyd.top` 主源 + GitHub 备源 + 主流弹窗提醒）** → 待实机验收后合入发布并同步上传 `dl.xcbkyd.top/files/screen-extension/latest.json`。
 
 ## 基线与备份
 
