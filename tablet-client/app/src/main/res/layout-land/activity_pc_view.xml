@@ -65,4 +65,9 @@
         android:src="@drawable/ic_add"
         style="?android:attr/borderlessButtonStyle"/>
 
+    <TextView android:id="@+id/buildVersion"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_alignParentEnd="true" android:layout_alignParentBottom="true"
+        android:padding="6dp" android:textSize="12sp" android:textColor="#FFFFFF"
+        android:background="#99000000" />
 </RelativeLayout>

@@ -319,4 +319,12 @@
     <string name="analogscroll_right">Right analog stick</string>
     <string name="analogscroll_left">Left analog stick</string>
     <string name="camera_return_disconnected">摄像头连接已断开</string>
+    <string name="mic_return_consent_message">Allow this PC to use this device\'s microphone?</string>
+    <string name="mic_return_allow">Allow</string>
+    <string name="mic_return_deny">Deny</string>
+    <string name="mic_return_active_indicator">Microphone active · Tap to stop</string>
+    <string name="mic_return_permission_denied">Microphone permission denied</string>
+    <string name="mic_return_unsupported">Microphone return requires Android 6.0 or higher</string>
+    <string name="mic_return_capture_failed">Unable to initialize 48 kHz mono microphone capture</string>
+    <string name="display_copy_error">Copy error details</string>
 </resources>

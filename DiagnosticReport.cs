@@ -26,7 +26,8 @@ internal static class DiagnosticReport
     [DllImport("kernel32.dll")] private static extern uint GetConsoleOutputCP();
 
     internal static object Collect(string primaryLog, string secondaryDirectory, bool audioFollowAvailable, string isolation = "legacy", int primaryPort = 47989, int secondaryPort = 49989,
-        Func<DisplayPaths.DesktopLayout, object[]> capture = null, Func<object> audioState = null)
+        Func<DisplayPaths.DesktopLayout, object[]> capture = null, Func<object> audioState = null,
+        Func<DisplayPaths.DesktopLayout, object> orphanState = null, Func<object> micState = null)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TabletDisplay");
@@ -53,10 +54,11 @@ internal static class DiagnosticReport
             userCulture = CultureInfo.CurrentCulture.Name,
             codePages = new { ansi = GetACP(), oem = GetOEMCP(), consoleInput = GetConsoleCP(), consoleOutput = GetConsoleOutputCP() },
             gpuAdapters = Safe(ReadGpuAdapters, new object[0]),
-            display = Safe(() => ReadDisplays(capture), null),
+            display = Safe(() => ReadDisplays(capture, orphanState), null),
             sunshineServices = Safe(ReadServices, new object[0]),
             ports = Safe(() => ReadPorts(primaryPort, secondaryPort), new object[0]),
             audio = new { vbCableAvailable = Safe(AudioFollowDisplay.HasCableEndpoint, false), audioFollowAvailable, follow = audioState == null ? null : Safe(audioState, null) },
+            micAddon = micState == null ? null : Safe(micState, null),
             textEncoding = "UTF-8",
             logs = new[] {
                 ReadLog("primary-sunshine", primaryLog),
@@ -130,7 +132,19 @@ internal static class DiagnosticReport
         }
     }
 
-    private static object ReadDisplays(Func<DisplayPaths.DesktopLayout, object[]> capture)
+    internal static object DescribeOrphanedDisplays(DisplayPaths.DesktopLayout layout, bool occupied,
+        string retainedTarget, bool protectedNow)
+    {
+        return new {
+            count = DisplayPaths.FindOrphanedTargets(layout, occupied, retainedTarget).Length,
+            cleanupEligible = occupied || protectedNow ? 0 :
+                DisplayPaths.RemovableOrphanedTargets(layout, false, retainedTarget).Length,
+            state = occupied ? "stream-protected" : protectedNow ? "settling" : "idle"
+        };
+    }
+
+    private static object ReadDisplays(Func<DisplayPaths.DesktopLayout, object[]> capture,
+        Func<DisplayPaths.DesktopLayout, object> orphanState)
     {
         var layout = DisplayPaths.ReadDesktopLayout();
         return new
@@ -139,6 +153,7 @@ internal static class DiagnosticReport
             otherVirtualAvailable = DisplayPaths.AvailableVirtualCount(false),
             topologyGeneration = layout.Generation,
             targets = DescribeTargets(layout.Targets),
+            orphaned = Safe(() => orphanState == null ? null : orphanState(layout), null),
             capture = capture == null ? new object[0] : Safe(() => capture(layout), new object[0]),
             paths = layout.Sources.Select((source, index) => {
                 string model = DisplayPaths.AdapterPciModel(source.AdapterLuid);

@@ -1,0 +1,14 @@
+TabletDisplay Virtual Microphone Add-on (TabletDisplay.MicAddon)
+Copyright (c) 2026 XIA020 / TabletDisplay Project
+
+This optional add-on package contains only original TabletDisplay managed
+WASAPI audio output code (TabletDisplay.MicAddon.dll) and package metadata.
+
+Third-Party Driver Notice:
+- This package does NOT bundle, mirror, or redistribute Valve Corporation's
+  Steam Streaming audio driver binaries (SteamStreamingMicrophone/Speakers)
+  or VB-Audio Virtual Cable A+B / C+D binaries.
+- Users may use any already-installed independent virtual microphone pair on
+  Windows (such as Steam Streaming Microphone from an official Steam client
+  installation, or independently obtained VB-Audio Cable A/B), strictly
+  isolated from the standard VB-CABLE used by Audio Follow.

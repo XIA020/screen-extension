@@ -1,4 +1,5 @@
-﻿. (Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1')
+﻿. (Join-Path $PSScriptRoot 'AddonOwnership.ps1')
+. (Join-Path $PSScriptRoot 'CameraDesktopRuntime.ps1')
 $cameraComPath = 'virtual-camera\Source\VCamNetSampleSource.comhost.dll'
 $cameraHostPath = 'virtual-camera\Host\bin\Release\net8.0-windows\TabletCameraHost.exe'
 $cameraComKey = 'HKLM:\SOFTWARE\Classes\CLSID\{ccdbb60f-f432-4c95-854f-2f3925d0d832}\InprocServer32'
@@ -111,7 +112,7 @@ function Open-CameraAddonLock([string]$Target) {
     Assert-CameraRegularPath $Target
     $lockPath = Join-Path $Target 'virtual-camera-addon.lock'
     Assert-CameraRegularPath $lockPath
-    return [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+    return [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
         [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
 }
 
@@ -124,7 +125,7 @@ function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256,
             $PanelVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($panel).ProductVersion
         }
     }
-    if ($PanelVersion -cmatch '\A0\.4\.1(?:-beta\.[1-9][0-9]*)?\z') { $PanelVersion = '0.4.0' }
+    if ($PanelVersion -cmatch '\A0\.4\.[12](?:-beta\.[1-9][0-9]*)?\z') { $PanelVersion = '0.4.0' }
     $parsedVersion = $null
     if ($PanelVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
         ![version]::TryParse($PanelVersion, [ref]$parsedVersion)) {
@@ -156,6 +157,7 @@ function Install-CameraAddon([string]$Target, [string]$Archive, [string]$Sha256,
         $deployed = $true
         & $Register (Join-Path $Target $cameraComPath)
         [IO.File]::Move($stagedReceipt, $receipt)
+        Save-AddonInventory $Target virtual-camera
     } catch {
         $failure = $_
         if ($deployed) {
@@ -180,13 +182,8 @@ function Remove-CameraAddon([string]$Target, [scriptblock]$Unregister) {
         Assert-CameraRegularPath $directory
         Assert-CameraRegularPath $dll
         Assert-CameraRegularPath $receipt
-        if (Test-Path -LiteralPath $directory -PathType Container) {
-            foreach ($item in Get-ChildItem -LiteralPath $directory -Recurse -Force) {
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "Reparse point rejected（禁止使用重解析路径） $($item.FullName)"
-                }
-            }
-        }
+        $inventory = Confirm-AddonInventory $Target virtual-camera
+        if (!$inventory) { return }
         if (Test-Path -LiteralPath $dll -PathType Leaf) {
             $hostExe = Join-Path $Target $cameraHostPath
             if (!$isolatedBase) {
@@ -195,7 +192,6 @@ function Remove-CameraAddon([string]$Target, [scriptblock]$Unregister) {
             }
             & $Unregister $dll
         }
-        if (Test-Path -LiteralPath $directory -PathType Container) { Remove-Item -LiteralPath $directory -Recurse -Force }
-        if (Test-Path -LiteralPath $receipt -PathType Leaf) { Remove-Item -LiteralPath $receipt -Force }
+        Remove-AddonInventory $Target virtual-camera $inventory
     } finally { $lock.Dispose() }
 }

@@ -29,10 +29,15 @@ final class CameraReturn {
         return streamPort == 49989 || streamPort == 49089 || streamPort == 51089 || streamPort == 53089;
     }
 
-    private static int companionPort(int streamPort) {
+    static int companionPort(int streamPort) {
         if (streamPort == 49089 || streamPort == 51089 || streamPort == 53089) return streamPort - 93;
         if (streamPort == 48989 || streamPort == 50989 || streamPort == 52989) return streamPort + 7;
         return 47996;
+    }
+
+    interface MicControlListener {
+        void onMicRequest(byte[] certFingerprint128, byte[] token128);
+        void onMicStop();
     }
     private final HandlerThread thread = new HandlerThread("camera-return");
     private volatile Socket socket;
@@ -45,6 +50,7 @@ final class CameraReturn {
     private final java.util.function.IntConsumer onDisplaySelection;
     private final java.util.function.Consumer<Boolean> onTrackpadMode;
     private final java.util.function.Consumer<Boolean> onError;
+    private final MicControlListener micListener;
     private boolean attached;
     private Handler worker;
     private volatile boolean stopped;
@@ -57,7 +63,8 @@ final class CameraReturn {
     CameraReturn(Context context, String host, int streamPort, int slot, PreferenceConfiguration activeMode,
                  java.util.function.IntConsumer onCommand, java.util.function.IntConsumer onDisplaySelection,
                  java.util.function.Consumer<Boolean> onTrackpadMode,
-                 java.util.function.Consumer<Boolean> onError) {
+                 java.util.function.Consumer<Boolean> onError,
+                 MicControlListener micListener) {
         this.host = host;
         this.port = companionPort(streamPort);
         this.slot = slot;
@@ -68,6 +75,7 @@ final class CameraReturn {
         this.onDisplaySelection = onDisplaySelection;
         this.onTrackpadMode = onTrackpadMode;
         this.onError = onError;
+        this.micListener = micListener;
     }
 
     static boolean canSwitch() {
@@ -106,6 +114,17 @@ final class CameraReturn {
         worker.post(() -> {
             try {
                 output.writeInt(-1);
+            } catch (IOException e) {
+                fail();
+            }
+        });
+    }
+
+    void micPermissionDenied() {
+        worker.post(() -> {
+            if (stopped || output == null) return;
+            try {
+                output.writeInt(-7);
             } catch (IOException e) {
                 fail();
             }
@@ -176,7 +195,7 @@ final class CameraReturn {
     private void open() {
         try {
             int oldestVersion = slot == 1 ? 5 : 6;
-            for (int version = 8; version >= oldestVersion; version--) {
+            for (int version = 9; version >= oldestVersion; version--) {
                 try {
                     openSocket(version);
                     break;
@@ -264,6 +283,14 @@ final class CameraReturn {
                     });
                 } else if (command == 8) {
                     onDisplaySelection.accept(input.readUnsignedByte());
+                } else if (command == 9) {
+                    byte[] certFingerprint = new byte[16];
+                    byte[] token = new byte[16];
+                    input.readFully(certFingerprint);
+                    input.readFully(token);
+                    if (micListener != null) micListener.onMicRequest(certFingerprint, token);
+                } else if (command == 10) {
+                    if (micListener != null) micListener.onMicStop();
                 } else if (command <= 3 || command == 7) {
                     onCommand.accept(command);
                 }

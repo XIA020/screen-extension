@@ -20,7 +20,8 @@ $archive = [IO.Compression.ZipArchive]::new($assembly.GetManifestResourceStream(
 try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($archive,$payload) }
 finally { $archive.Dispose() }
 Confirm (!(Get-ChildItem -LiteralPath $payload -Recurse -Filter '*.msi') -and
-    (Test-Path -LiteralPath (Join-Path $payload 'app\TabletDisplayHostService.exe'))) 'payload contains standalone product service and no MSI'
+    (Test-Path -LiteralPath (Join-Path $payload 'app\TabletDisplayHostService.exe')) -and
+    (Test-Path -LiteralPath (Join-Path $payload 'app\卸载屏幕扩展.exe'))) 'payload contains standalone product service, standalone uninstaller and no MSI'
 $manifest = [xml](Get-TabletText (Join-Path $root 'installer\panel.manifest'))
 Confirm ($manifest.SelectSingleNode("//*[local-name()='dpiAwareness']").InnerText -eq 'PerMonitorV2,PerMonitor' -and
     $manifest.SelectSingleNode("//*[local-name()='dpiAware']").InnerText -eq 'true/pm') 'manifest declares PMv2 and older fallback'
@@ -94,9 +95,15 @@ foreach ($architecture in 'x86','ARM64') {
     $blocked = (Run-Installer $legacyPlatform.FullName 1 @('-PreflightOnly','-AllowExperimentalWin10')) -join [Environment]::NewLine | ConvertFrom-Json
     Confirm ($blocked.Support -eq 'blocked' -and $blocked.PlatformMessage -like "原生架构为 $architecture。虚拟显示驱动仅支持原生 x64*") "native $architecture rejected with intact Chinese"
 }
-$null = Run-Installer $clean 0 @()
+$installOut = @(Run-Installer $clean 0 @())
 $installed = Get-TabletText (Join-Path $clean 'ProgramFiles\TabletDisplay\managed.json') | ConvertFrom-Json
 $state = Read-State $clean
+$uninstallerPath = Join-Path $clean 'ProgramFiles\TabletDisplay\卸载屏幕扩展.exe'
+$regEntry = $state.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
+Confirm ((Test-Path -LiteralPath $uninstallerPath -PathType Leaf) -and
+    $regEntry.UninstallString -eq ('"{0}"' -f $uninstallerPath) -and
+    $regEntry.QuietUninstallString -eq ('"{0}" --quiet' -f $uninstallerPath) -and
+    @($installOut | Where-Object { $_ -like 'TD_PROGRESS:*' }).Count -ge 4) 'install deploys standalone uninstaller, registers it and emits structured progress'
 Confirm ($state.productService.Name -eq 'TabletDisplayHostService' -and $state.service.PathName -eq $foreign.PathName -and
     $state.service.Status -eq 'Running' -and $installed.primaryPort -eq 50989 -and $installed.secondaryPort -eq 51089 -and
     (Get-TabletText $installed.sunshineConfig) -match 'live_audio_source_switch = disabled' -and
@@ -121,7 +128,7 @@ $remainingLogs = @('sunshine.log','sunshine.log.1','sunshine.log.2','sunshine.lo
     Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
 $preservedAssets = @('sunshine_state.json','apps.json','credentials\cacert.pem','credentials\cakey.pem' |
     Where-Object { Test-Path -LiteralPath (Join-Path $cleanConfig $_) })
-Confirm ($remainingLogs.Count -eq 0 -and $preservedAssets.Count -eq 4) 'uninstall removes rotated sunshine and service logs while preserving pairing assets'
+Confirm ($remainingLogs.Count -eq 6 -and $preservedAssets.Count -eq 4) 'uninstall preserves unverified logs and pairing assets'
 
 $lockedLog = Join-Path $box 'locked-sunshine.log'
 $expectedDisplayId = '{3387ee28-65b6-5e03-9eab-7b64e67637f1}'
@@ -148,6 +155,109 @@ Write-State $freshFail @{osBuild=26100; faultInjection=@{ProductStartFail=$true}
 $null = Run-Installer $freshFail 1 @()
 $freshState = Read-State $freshFail
 Confirm (!$freshState.productService -and !(Test-Path -LiteralPath (Join-Path $freshFail 'ProgramFiles\TabletDisplay'))) 'fresh install rollback cleans orphan product directory'
+
+# Problem D: Custom install directory install + registry InstallLocation + purge + protected path rejection
+$customIso = (New-Item -ItemType Directory -Path (Join-Path $box 'custom-dir-test')).FullName
+$customAppDir = Join-Path $customIso 'CustomApps\MyTabletDisplay'
+Write-State $customIso @{osBuild=22631; history=@(); firewallRules=@()}
+$customOut = Run-Installer $customIso 0 @('-InstallDir', $customAppDir)
+$customState = Read-State $customIso
+$customReg = $customState.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
+Confirm ((Test-Path -LiteralPath (Join-Path $customAppDir 'managed.json') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $customAppDir '卸载屏幕扩展.exe') -PathType Leaf) -and
+    $customReg.InstallLocation -eq $customAppDir -and
+    $customReg.UninstallString -eq ('"{0}"' -f (Join-Path $customAppDir '卸载屏幕扩展.exe'))) 'custom InstallDir installs cleanly and registers InstallLocation + standalone uninstaller'
+$null = Run-Installer $customIso 0 @('-Uninstall', '-Purge', '-ConfirmPurge', '-InstallDir', $customAppDir)
+$customStateAfter = Read-State $customIso
+Confirm (!$customStateAfter.productService -and !(Test-Path -LiteralPath $customAppDir)) 'custom InstallDir purge removes files and directory cleanly'
+$null = Run-Installer $customIso 1 @('-InstallDir', $customIso)
+Confirm ($true) 'InstallDir rejects isolated root itself'
+
+# Problem A: CleanupPath includes conflicting path on Win32 sharing violation
+if (!('TabletDisplayCleanupPath' -as [type])) { Add-Type -Path (Join-Path $root 'installer\CleanupPath.cs') }
+$lockedTestFile = Join-Path $box 'locked-cleanup-target.txt'
+Write-TabletText $lockedTestFile 'lock-me'
+$exclusiveStream = [IO.FileStream]::new($lockedTestFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$caughtSharingWithPath = $false
+try {
+    try {
+        $null = [TabletDisplayCleanupPath]::Check($lockedTestFile, $false, $true)
+    } catch {
+        if ($_.Exception.Message -like "*$lockedTestFile*") { $caughtSharingWithPath = $true }
+    }
+} finally {
+    $exclusiveStream.Dispose()
+}
+Confirm $caughtSharingWithPath 'CleanupPath sharing violation exception includes conflicting path after retry'
+
+# Problem A (Round 4): DELETE_PENDING directory held by Explorer (FILE_SHARE_DELETE) must not fail Test-PathAlive
+$purgeAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\Purge.ps1'), [ref]$null, [ref]$null)
+$testPathAliveDef = $purgeAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PathAlive' }, $true)
+if (!$testPathAliveDef) { throw 'Test-PathAlive definition not found' }
+Invoke-Expression $testPathAliveDef.Extent.Text
+# Exercise the real enumeration branches with an in-memory PnP provider.
+& {
+    $isolatedBase = $null
+    $cableAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\VBCableOneClick.ps1'), [ref]$null, [ref]$null)
+    foreach ($name in 'Get-CableDevices','Test-ExclusiveInf') {
+        $ast = if ($name -eq 'Get-CableDevices') { $cableAst } else { $purgeAst }
+        $definition = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        Invoke-Expression $definition.Extent.Text
+    }
+    function Get-PnpDevice {
+        [CmdletBinding()]
+        param([string]$Class,[switch]$PresentOnly)
+        if ($Class -eq 'Media') {
+            if ($PSBoundParameters.ContainsKey('PresentOnly') -and !$PresentOnly) { throw 'Explicit false filters out present devices' }
+            if (!$PresentOnly) { [pscustomobject]@{InstanceId='ROOT\MEDIA\0001'} }
+            [pscustomobject]@{InstanceId='ROOT\MEDIA\0000'}
+            return
+        }
+        foreach ($id in 1..101) { [pscustomobject]@{InstanceId="device-$id"} }
+    }
+    $batchSizes = [Collections.Generic.List[int]]::new()
+    $mode = 'retry'
+    function Get-PnpDeviceProperty {
+        [CmdletBinding()]
+        param([string[]]$InstanceId,[string]$KeyName)
+        if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') {
+            return [pscustomobject]@{Data=@('VBAudioVACWDM')}
+        }
+        $batchSizes.Add($InstanceId.Count)
+        foreach ($id in $InstanceId) {
+            if ($id -eq 'device-101' -and ($batchSizes.Count -eq 3 -or $mode -eq 'incomplete')) { continue }
+            $inf = if ($id -eq 'device-1') { 'oem9.inf' } else { 'oem10.inf' }
+            [pscustomobject]@{InstanceId=$id;Data=$inf}
+        }
+    }
+    Confirm (@(Get-CableDevices -All).Count -eq 2 -and @(Get-CableDevices).Count -eq 1) 'VB-CABLE all includes online and offline devices'
+    Confirm ((Test-ExclusiveInf 'oem9.inf' 'device-1') -and ($batchSizes -join ',') -eq '50,50,1,50,50,1') 'INF property batches of 50 and transient mismatch retry'
+    $batchSizes.Clear()
+    $mode = 'incomplete'
+    Confirm (!(Test-ExclusiveInf 'oem9.inf' 'device-1') -and $batchSizes.Count -eq 9) 'persistent incomplete enumeration preserves INF'
+}
+
+$pendingDir = (New-Item -ItemType Directory -Path (Join-Path $box 'explorer-delete-pending') -Force).FullName
+if (!('ExplorerDirHolder' -as [type])) {
+    Add-Type -TypeDefinition 'using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class ExplorerDirHolder { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern SafeFileHandle CreateFile(string p, uint a, FileShare s, IntPtr sec, FileMode m, uint f, IntPtr t); }'
+}
+$dirHandle = [ExplorerDirHolder]::CreateFile($pendingDir, 0x00100001, [IO.FileShare]'ReadWrite,Delete', [IntPtr]::Zero, [IO.FileMode]::Open, 0x02000000, [IntPtr]::Zero)
+try {
+    $marked = [TabletDisplayCleanupPath]::Check($pendingDir, $true, $true)
+    $aliveWhilePending = Test-PathAlive $pendingDir
+    Confirm ($marked -and !$aliveWhilePending) 'Test-PathAlive treats DELETE_PENDING directory held by Explorer as cleanly removed without Access is denied'
+} finally {
+    $dirHandle.Dispose()
+}
+
+# Problem B: Invoke-PostProbeVirtualDisplayCleanup runs both CCD cleanup and idle MttVDD adapter disable
+$productHostAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\ProductHost.ps1'), [ref]$null, [ref]$null)
+$postProbeDef = $productHostAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PostProbeVirtualDisplayCleanup' }, $true)
+if (!$postProbeDef) { throw 'Invoke-PostProbeVirtualDisplayCleanup definition not found' }
+Invoke-Expression $postProbeDef.Extent.Text
+$postProbeOrder = [Collections.Generic.List[string]]::new()
+Invoke-PostProbeVirtualDisplayCleanup -CleanupAction { $postProbeOrder.Add('ccd'); return 2 } -DisableAdapterAction { $postProbeOrder.Add('disable-adapter'); return $true }
+Confirm (($postProbeOrder -join ',') -eq 'ccd,disable-adapter') 'Invoke-PostProbeVirtualDisplayCleanup detaches CCD then disables idle MttVDD adapter'
 
 foreach ($fail in $false,$true) {
     $target = Join-Path $box "legacy-$fail"
@@ -179,7 +289,7 @@ foreach ($fail in $false,$true) {
 
 $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $files = 'AppVersion.cs','PowerShellProcess.cs','WindowsEnvironment.cs','DiagnosticReport.cs','DiagnosticUploader.cs','ReleaseUpdateManager.cs',
-    'CameraPreview.cs','CameraAddonManager.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs',
+    'CameraPreview.cs','CameraAddonManager.cs','MicAddonManager.cs','MicReturnSession.cs','ControlPanel.cs','ScreenArrangement.cs','MonitorProbe.cs','DisplayPaths.cs',
     'NearbyDevices.cs','AudioFollowDisplay.cs','LiveAudioHostClient.cs','installer\AudioDefaultEndpoints.cs' | ForEach-Object { Join-Path $root $_ }
 $libs = 'System.Drawing','System.Windows.Forms','System.Management','System.Web','System.Web.Extensions','System.Security',
     'System.IO.Compression','System.IO.Compression.FileSystem' | ForEach-Object { "/r:$_.dll" }

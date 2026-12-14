@@ -38,6 +38,80 @@ public static class ScreenArrangement
         return DisplayForPhysicalRect(Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom), layout);
     }
 
+    private delegate bool WindowEnumerator(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowEnumerator callback, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after,
+        int x, int y, int width, int height, uint flags);
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int GetWindowCloaked(IntPtr window, int attribute, out int cloaked, int size);
+
+    private static Rectangle VisibleFrame(IntPtr window)
+    {
+        if (!IsWindowVisible(window) || IsIconic(window)) return Rectangle.Empty;
+        int cloaked;
+        if (GetWindowCloaked(window, 14, out cloaked, 4) == 0 && cloaked != 0) return Rectangle.Empty;
+        PixelRect frame;
+        return DwmGetWindowAttribute(window, 9, out frame, 16) == 0
+            ? Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom) : Rectangle.Empty;
+    }
+
+    internal static bool ShouldRecoverWindow(Rectangle physicalFrame,
+        IEnumerable<KeyValuePair<string, Rectangle>> desktop, ISet<string> removedSources)
+    {
+        if (physicalFrame.IsEmpty || removedSources == null || removedSources.Count == 0) return false;
+        string display = DisplayForPhysicalRect(physicalFrame, desktop);
+        return !string.IsNullOrEmpty(display) && removedSources.Contains(display);
+    }
+
+    internal static Action PrepareWindowRecovery(DisplayPaths.DesktopLayout layout, DisplayPaths.DesktopTarget[] targets)
+    {
+        var removed = new HashSet<string>(targets.Select(target => target.SourceName), StringComparer.OrdinalIgnoreCase);
+        var desktop = layout.Sources.Select(source => new KeyValuePair<string, Rectangle>(source.Name,
+            new Rectangle(source.X, source.Y, source.Width, source.Height))).ToArray();
+        var windows = new List<IntPtr>();
+        EnumWindows((window, ignored) =>
+        {
+            var physical = VisibleFrame(window);
+            if (ShouldRecoverWindow(physical, desktop, removed)) windows.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return () =>
+        {
+            // Let Windows move windows first. Rescue only the ones still outside every live monitor.
+            if (windows.Count == 0) return;
+            System.Threading.Thread.Sleep(350);
+            RecoverWindows(windows);
+        };
+    }
+
+    private static void RecoverWindows(IEnumerable<IntPtr> windows)
+    {
+        var primary = Screen.PrimaryScreen;
+        if (primary == null) return;
+        var work = primary.WorkingArea;
+        Rectangle[] visible;
+        try
+        {
+            visible = DisplayPaths.ReadDesktopLayout(true).Sources.Select(source =>
+                new Rectangle(source.X, source.Y, source.Width, source.Height)).ToArray();
+        }
+        catch (System.ComponentModel.Win32Exception) { return; }
+        if (!visible.Any(bounds => bounds.Contains(0, 0))) return;
+        foreach (var window in windows)
+        {
+            var frame = VisibleFrame(window);
+            if (frame.IsEmpty || visible.Any(bounds => bounds.IntersectsWith(frame))) continue;
+            // Moving a maximized window may be ignored. Prefer the OS placement for those windows.
+            if (IsZoomed(window)) continue;
+            const uint noSize = 1, noZOrder = 4, noActivate = 0x10, asyncWindowPos = 0x4000;
+            SetWindowPos(window, IntPtr.Zero, work.Left + 16, work.Top + 16, 0, 0,
+                noSize | noZOrder | noActivate | asyncWindowPos);
+        }
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 220, CharSet = CharSet.Unicode)]
     private struct DisplayMode
     {

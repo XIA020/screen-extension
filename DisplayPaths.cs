@@ -9,14 +9,14 @@ namespace TabletDisplay
     public static class DisplayPaths
     {
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        private struct Source
+        internal struct Source
         {
             public long Adapter;
             public uint Id, Mode, Status;
         }
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        private struct Target
+        internal struct Target
         {
             public long Adapter;
             public uint Id, Mode, Technology, Rotation, Scaling;
@@ -24,7 +24,7 @@ namespace TabletDisplay
         }
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        private struct DisplayPath
+        internal struct DisplayPath
         {
             public Source Source;
             public Target Target;
@@ -32,7 +32,7 @@ namespace TabletDisplay
         }
 
         [StructLayout(LayoutKind.Explicit, Pack = 4, Size = 64)]
-        private struct Mode
+        internal struct Mode
         {
             [FieldOffset(0)] public uint Type;
             [FieldOffset(4)] public uint Id;
@@ -49,7 +49,7 @@ namespace TabletDisplay
         }
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        private struct Header
+        internal struct Header
         {
             public uint Type, Size;
             public long Adapter;
@@ -57,7 +57,7 @@ namespace TabletDisplay
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
-        private struct TargetName
+        internal struct TargetName
         {
             public Header Header;
             public uint Flags, Technology;
@@ -181,14 +181,31 @@ namespace TabletDisplay
             }
         }
 
-        private static uint SourceIndex(DisplayPath path)
+        internal static uint SourceIndex(DisplayPath path, Mode[] modes)
         {
-            return (path.Flags & VirtualPath) == 0 ? path.Source.Mode : path.Source.Mode >> 16;
+            return ResolveModeIndex(path.Flags, path.Source.Mode, modes, SourceMode);
         }
 
-        private static uint TargetIndex(DisplayPath path)
+        internal static uint TargetIndex(DisplayPath path, Mode[] modes)
         {
-            return (path.Flags & VirtualPath) == 0 ? path.Target.Mode : path.Target.Mode >> 16;
+            return ResolveModeIndex(path.Flags, path.Target.Mode, modes, TargetMode);
+        }
+
+        private static uint ResolveModeIndex(uint flags, uint rawMode, Mode[] modes, uint expectedType)
+        {
+            if ((flags & VirtualPath) == 0)
+            {
+                if (rawMode < modes.Length && modes[rawMode].Type == expectedType) return rawMode;
+                // Some drivers pack virtual indexes without setting VirtualPath.
+                if (rawMode == InvalidMode || !(rawMode >= 0x10000 ||
+                    (rawMode & 0xffff) == InvalidVirtualIndex ||
+                    (rawMode < modes.Length && modes[rawMode].Type == DesktopImageMode)))
+                    return InvalidMode;
+            }
+
+            uint index = rawMode >> 16;
+            return index != InvalidVirtualIndex && index < modes.Length && modes[index].Type == expectedType
+                ? index : InvalidMode;
         }
 
         private static string TargetKey(Target target)
@@ -212,6 +229,7 @@ namespace TabletDisplay
         private const uint Active = 1, AllPaths = 1, ActivePaths = 2, InvalidMode = uint.MaxValue;
         private const uint Supplied = 0x20, Validate = 0x40, Apply = 0x80, AllowChanges = 0x400;
         private const uint SaveToDatabase = 0x200, SourceMode = 1;
+        private const uint TargetMode = 2, DesktopImageMode = 3, InvalidVirtualIndex = 0xffff;
 
         public sealed class DesktopSource
         {
@@ -251,15 +269,29 @@ namespace TabletDisplay
             internal DesktopLayout()
             {
                 paths = Read(ActivePaths, out modes);
+                BuildLayout(DisplayName, ReadTargetName, ReadHdr);
+            }
+
+            internal DesktopLayout(DisplayPath[] paths, Mode[] modes, Func<Source, string> displayName,
+                Func<Target, TargetName> readTargetName, Func<Target, bool?> readHdr)
+            {
+                this.paths = paths;
+                this.modes = modes;
+                BuildLayout(displayName, readTargetName, readHdr);
+            }
+
+            private void BuildLayout(Func<Source, string> displayName, Func<Target, TargetName> readTargetName,
+                Func<Target, bool?> readHdr)
+            {
                 var sources = new List<DesktopSource>();
                 var targets = new List<DesktopTarget>();
-                foreach (var group in paths.GroupBy(path => new { path.Source.Adapter, path.Source.Id }))
+                foreach (var group in paths.GroupBy(path => Tuple.Create(path.Source.Adapter, path.Source.Id)))
                 {
                     var first = group.First();
-                    uint index = SourceIndex(first);
-                    bool hasSourceMode = index < modes.Length && modes[index].Type == SourceMode;
+                    uint index = SourceIndex(first, modes);
+                    bool hasSourceMode = index != InvalidMode;
                     var mode = hasSourceMode ? modes[index] : new Mode();
-                    string name = DisplayName(first.Source);
+                    string name = displayName(first.Source);
                     if (hasSourceMode && !string.IsNullOrEmpty(name) && mode.Width > 0 && mode.Height > 0)
                     {
                         List<uint> indexes;
@@ -275,9 +307,9 @@ namespace TabletDisplay
                     }
                     foreach (var path in group)
                     {
-                        var info = ReadTargetName(path.Target);
-                        uint targetIndex = TargetIndex(path);
-                        bool hasMode = targetIndex < modes.Length && modes[targetIndex].Type == 2;
+                        var info = readTargetName(path.Target);
+                        uint targetIndex = TargetIndex(path, modes);
+                        bool hasMode = targetIndex != InvalidMode;
                         var targetMode = hasMode ? modes[targetIndex] : new Mode();
                         uint numerator = targetMode.VSyncDenominator == 0 ? path.Target.RefreshNumerator : targetMode.VSyncNumerator;
                         uint denominator = targetMode.VSyncDenominator == 0 ? path.Target.RefreshDenominator : targetMode.VSyncDenominator;
@@ -287,7 +319,7 @@ namespace TabletDisplay
                         {
                             uint cloneId = path.Source.Mode & 0xffff;
                             // Full source modes represent virtual clones by a shared desktop position.
-                            clone = cloneId != 0xffff && SourceIndex(path) == 0xffff
+                            clone = cloneId != InvalidVirtualIndex && (path.Source.Mode >> 16) == InvalidVirtualIndex
                                 ? "group:" + cloneId : clone;
                         }
                         targets.Add(new DesktopTarget {
@@ -298,13 +330,13 @@ namespace TabletDisplay
                             Width = hasMode ? targetMode.TargetWidth : mode.Width,
                             Height = hasMode ? targetMode.TargetHeight : mode.Height,
                             RefreshHz = denominator == 0 ? (double?)null : (double)numerator / denominator,
-                            HdrEnabled = ReadHdr(path.Target)
+                            HdrEnabled = readHdr(path.Target)
                         });
                     }
                 }
                 NormalizeCloneGroups(targets);
                 Targets = targets.OrderBy(target => target.Key, StringComparer.Ordinal).ToArray();
-                Sources = sources.GroupBy(source => new { source.X, source.Y }).Select(group => {
+                Sources = sources.GroupBy(source => Tuple.Create(source.X, source.Y)).Select(group => {
                     var source = group.First();
                     if (group.Count() > 1)
                     {
@@ -320,6 +352,218 @@ namespace TabletDisplay
                 })).Concat(Targets.Select(target => string.Join("/", new object[] {
                     target.Key, target.SourceName, target.CloneGroup, target.Width, target.Height, target.RefreshHz, target.HdrEnabled
                 }))));
+            }
+
+            internal bool RemoveTargets(HashSet<string> keys, Func<bool> canApply)
+            {
+                return RemoveTargetsCore(keys, canApply, SetDisplayConfig, () => new DesktopLayout(), Invalidate);
+            }
+
+            internal bool RemoveTargetsCore(
+                HashSet<string> keys,
+                Func<bool> canApply,
+                Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
+                Func<DesktopLayout> readAfter,
+                Action invalidate)
+            {
+                if (keys == null || keys.Count == 0) return false;
+                var physicalTargets = Targets.Where(target => !target.Mtt && !target.OtherVirtual).ToArray();
+                if (physicalTargets.Length == 0 || !physicalTargets.Any(target => target.PrimarySource))
+                    throw new InvalidOperationException("未检测到受保护的实体主屏，已中止清理残留虚拟副屏。");
+                var physicalKeys = new HashSet<string>(physicalTargets.Select(target => target.Key), StringComparer.Ordinal);
+                if (keys.Any(key => physicalKeys.Contains(key)))
+                    throw new InvalidOperationException("待清理目标包含实体显示器，已拒绝操作。");
+
+                var retained = paths.Where(path => !keys.Contains(TargetKey(path.Target))).ToArray();
+                if (!ContainsAllActiveTargets(retained, physicalKeys))
+                    throw new InvalidOperationException("保留的显示路径缺少实体显示器，已中止清理残留虚拟副屏。");
+
+                var candidates = BuildRemovalCandidates(retained, modes);
+                int lastError = 87;
+                foreach (var candidate in candidates)
+                {
+                    if (!ContainsAllActiveTargets(candidate.Paths, physicalKeys)) continue;
+                    var validatePaths = (DisplayPath[])candidate.Paths.Clone();
+                    var validateModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                    int validateResult = setConfig((uint)validatePaths.Length, validatePaths,
+                        (uint)candidate.Modes.Length, validateModes, candidate.BaseFlags | Validate);
+                    if (validateResult != 0)
+                    {
+                        lastError = validateResult;
+                        continue;
+                    }
+                    if (canApply != null && !canApply()) return false;
+                    if (!ContainsAllActiveTargets(candidate.Paths, physicalKeys))
+                        throw new InvalidOperationException("应用前检测到实体显示器缺失，已中止清理残留虚拟副屏。");
+
+                    var applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                    var applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                    int applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                        (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply | SaveToDatabase);
+                    if (applyResult != 0 && candidate.IsFallback)
+                    {
+                        applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                        applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
+                        applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                            (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply);
+                    }
+                    if (applyResult != 0)
+                    {
+                        lastError = applyResult;
+                        continue;
+                    }
+                    if (invalidate != null) invalidate();
+                    if (candidate.IsFallback && readAfter != null)
+                    {
+                        var after = readAfter();
+                        if (after == null || !physicalKeys.All(key => after.Targets.Any(target =>
+                            string.Equals(target.Key, key, StringComparison.Ordinal))))
+                        {
+                            var restorePaths = (DisplayPath[])paths.Clone();
+                            var restoreModes = (Mode[])modes.Clone();
+                            setConfig((uint)restorePaths.Length, restorePaths,
+                                (uint)restoreModes.Length, restoreModes, Supplied | SetVirtual | AllowChanges | Apply);
+                            if (invalidate != null) invalidate();
+                            throw new InvalidOperationException("清理残留虚拟副屏后检测到实体显示器缺失，已中止并尝试恢复原显示拓扑。");
+                        }
+                    }
+                    return true;
+                }
+                throw new Win32Exception(lastError);
+            }
+
+            private sealed class RemovalCandidate
+            {
+                public DisplayPath[] Paths;
+                public Mode[] Modes;
+                public uint BaseFlags;
+                public bool IsFallback;
+            }
+
+            private static bool ContainsAllActiveTargets(DisplayPath[] candidatePaths, HashSet<string> requiredKeys)
+            {
+                if (candidatePaths == null || requiredKeys == null || requiredKeys.Count == 0) return false;
+                foreach (string key in requiredKeys)
+                {
+                    if (!candidatePaths.Any(path => (path.Flags & Active) != 0 &&
+                        string.Equals(TargetKey(path.Target), key, StringComparison.Ordinal)))
+                        return false;
+                }
+                return true;
+            }
+
+            private static bool IsPackedModeValue(uint rawMode, Mode[] modes, uint expectedType)
+            {
+                if (rawMode == InvalidMode) return false;
+                if (rawMode < modes.Length && modes[rawMode].Type == expectedType) return false;
+                if (!(rawMode >= 0x10000 || (rawMode & 0xffff) == InvalidVirtualIndex ||
+                    (rawMode < modes.Length && modes[rawMode].Type == DesktopImageMode)))
+                    return false;
+                uint index = rawMode >> 16;
+                return index != InvalidVirtualIndex && index < modes.Length && modes[index].Type == expectedType;
+            }
+
+            private static bool IsPackedWithoutVirtualFlag(DisplayPath path, Mode[] modes)
+            {
+                if ((path.Flags & VirtualPath) != 0) return false;
+                return IsPackedModeValue(path.Source.Mode, modes, SourceMode) ||
+                       IsPackedModeValue(path.Target.Mode, modes, TargetMode);
+            }
+
+            private static List<RemovalCandidate> BuildRemovalCandidates(DisplayPath[] retained, Mode[] modes)
+            {
+                var list = new List<RemovalCandidate>
+                {
+                    // 1. 优先精确保留模式（不启用 AllowChanges），完全保留所有实体屏模式与坐标。
+                    new RemovalCandidate {
+                        Paths = (DisplayPath[])retained.Clone(),
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = false
+                    }
+                };
+
+                bool anyPackedNormalized = false;
+                var virtualNormalized = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < virtualNormalized.Length; i++)
+                {
+                    if (IsPackedWithoutVirtualFlag(virtualNormalized[i], modes))
+                    {
+                        virtualNormalized[i].Flags |= VirtualPath;
+                        anyPackedNormalized = true;
+                    }
+                }
+                if (anyPackedNormalized)
+                {
+                    // 2. 补齐非标准驱动缺失的 VirtualPath 标志，仍不启用 AllowChanges。
+                    list.Add(new RemovalCandidate {
+                        Paths = virtualNormalized,
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = true
+                    });
+                }
+
+                bool canUnpackAll = retained.Length > 0;
+                var unpacked = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < unpacked.Length; i++)
+                {
+                    uint sIdx = SourceIndex(unpacked[i], modes);
+                    uint tIdx = TargetIndex(unpacked[i], modes);
+                    if (sIdx == InvalidMode || tIdx == InvalidMode)
+                    {
+                        canUnpackAll = false;
+                        break;
+                    }
+                    unpacked[i].Flags &= ~VirtualPath;
+                    unpacked[i].Source.Mode = sIdx;
+                    unpacked[i].Target.Mode = tIdx;
+                }
+                if (canUnpackAll)
+                {
+                    // 3. 解包为标准非虚拟索引且仍不启用 AllowChanges。
+                    list.Add(new RemovalCandidate {
+                        Paths = unpacked,
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied,
+                        IsFallback = true
+                    });
+                }
+
+                // 4. 受保护回退：保留完整 modes 表但允许 CCD 微调标志/模式（带实体屏零破坏校验）。
+                list.Add(new RemovalCandidate {
+                    Paths = anyPackedNormalized ? (DisplayPath[])virtualNormalized.Clone() : (DisplayPath[])retained.Clone(),
+                    Modes = (Mode[])modes.Clone(),
+                    BaseFlags = Supplied | SetVirtual | AllowChanges,
+                    IsFallback = true
+                });
+
+                if (canUnpackAll)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = (DisplayPath[])unpacked.Clone(),
+                        Modes = (Mode[])modes.Clone(),
+                        BaseFlags = Supplied | AllowChanges,
+                        IsFallback = true
+                    });
+                }
+
+                // 5. 最终受保护兜底：仅保留全部实体与未移除路径并由 CCD 重新解析模式（仍保持全部实体屏 Active）。
+                var resetModes = (DisplayPath[])retained.Clone();
+                for (int i = 0; i < resetModes.Length; i++)
+                {
+                    resetModes[i].Flags |= Active;
+                    resetModes[i].Source.Mode = InvalidMode;
+                    resetModes[i].Target.Mode = InvalidMode;
+                }
+                list.Add(new RemovalCandidate {
+                    Paths = resetModes,
+                    Modes = new Mode[0],
+                    BaseFlags = Supplied | SetVirtual | AllowChanges,
+                    IsFallback = true
+                });
+
+                return list;
             }
 
             public int ApplyPositions(IDictionary<string, Tuple<int, int>> positions)
@@ -457,13 +701,17 @@ namespace TabletDisplay
                 string.Equals(ReadTargetName(target).DevicePath, key, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void Change(IList<DisplayPath> paths, Mode[] modes)
+        private static bool Change(IList<DisplayPath> paths, Mode[] modes, Func<bool> canApply = null, bool persistExact = false)
         {
             var copy = paths.ToArray();
             uint count = (uint)copy.Length, modeCount = (uint)modes.Length;
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Validate | AllowChanges | SetVirtual));
-            Check(SetDisplayConfig(count, copy, modeCount, modes, Supplied | Apply | AllowChanges | SetVirtual));
+            // Orphan cleanup preserves the supplied modes and saves only the validated topology.
+            uint flags = Supplied | SetVirtual | (persistExact ? 0 : AllowChanges);
+            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Validate));
+            if (canApply != null && !canApply()) return false;
+            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Apply | (persistExact ? SaveToDatabase : 0)));
             Invalidate();
+            return true;
         }
 
         public static string EnableUnusedMtt()
@@ -531,6 +779,17 @@ namespace TabletDisplay
                 options.Count(path => MatchesTarget(path.Target, target)) == 1), StringComparer.OrdinalIgnoreCase);
         }
 
+        public static void InvalidateAvailableCache()
+        {
+            lock (snapshotGate)
+            {
+                availableTimes[0] = 0;
+                availableTimes[1] = 0;
+                availableGenerations[0] = -1;
+                availableGenerations[1] = -1;
+            }
+        }
+
         public static int AvailableMttCount()
         {
             return AvailableVirtualCount(true);
@@ -554,6 +813,46 @@ namespace TabletDisplay
             }
         }
 
+        internal static DesktopTarget[] FindOrphanedTargets(DesktopLayout layout, bool occupied, string retainedTarget)
+        {
+            if (occupied) return new DesktopTarget[0];
+            var retained = layout.FindTarget(retainedTarget);
+            return layout.Targets.Where(target => (target.Mtt || target.OtherVirtual) &&
+                target != retained && !target.PrimarySource).ToArray();
+        }
+
+        internal static DesktopTarget[] RemovableOrphanedTargets(DesktopLayout layout, bool occupied, string retainedTarget)
+        {
+            // Require a known independent primary desktop and a distinct source for every removal.
+            if (!layout.Sources.Any(source => source.Primary &&
+                layout.Targets.Any(target => target.PrimarySource && !target.Mtt && !target.OtherVirtual &&
+                    !string.IsNullOrEmpty(target.DevicePath) && target.SourceName == source.Name)))
+                return new DesktopTarget[0];
+            return FindOrphanedTargets(layout, occupied, retainedTarget)
+                .Where(target => target.CloneGroup == null && !string.IsNullOrEmpty(target.Key) &&
+                    layout.Sources.Any(source => !source.Primary && source.Name == target.SourceName) &&
+                    layout.Targets.Count(other => other.SourceName == target.SourceName) == 1 &&
+                    layout.Targets.Count(other => other.Key == target.Key) == 1).ToArray();
+        }
+
+        public static int RemoveOrphanedTargets(string retainedTarget, Func<bool> isProtected,
+            Func<DesktopLayout, DesktopTarget[], Action> prepareWindowRecovery, string expectedRevision)
+        {
+            Func<bool> protectedCheck = isProtected ?? (() => false);
+            var layout = new DesktopLayout();
+            if (expectedRevision != null && expectedRevision != layout.Revision) return 0;
+            var targets = RemovableOrphanedTargets(layout, protectedCheck(), retainedTarget);
+            if (targets.Length == 0) return 0;
+            var recover = prepareWindowRecovery == null ? null : prepareWindowRecovery(layout, targets);
+            var current = new DesktopLayout();
+            if (protectedCheck() || current.Revision != layout.Revision) return 0;
+            var keys = new HashSet<string>(targets.Select(target => target.Key), StringComparer.Ordinal);
+            if (!current.RemoveTargets(keys, () => !protectedCheck() && new DesktopLayout().Revision == current.Revision))
+                return 0;
+            if (recover != null) recover();
+            return targets.Length;
+        }
+
         public static bool DisableMtt(string display)
         {
             return DisableVirtual(VirtualTarget(display, true), true);
@@ -572,14 +871,20 @@ namespace TabletDisplay
         private static bool DisableTarget(DisplayPath[] active, Mode[] modes, DisplayPath removed)
         {
             var retained = WithoutTarget(active, path => TargetKey(path.Target), TargetKey(removed.Target));
-            uint index = SourceIndex(removed);
-            if (index >= modes.Length || modes[index].Type != SourceMode) return false;
-            if (modes[index].X == 0 && modes[index].Y == 0 &&
-                !retained.Any(path => SourceIndex(path) < modes.Length && modes[SourceIndex(path)].Type == SourceMode &&
-                    modes[SourceIndex(path)].X == 0 && modes[SourceIndex(path)].Y == 0))
-                return false;
+            if (!CanDisableTarget(retained, modes, removed)) return false;
             Change(retained, modes);
             return true;
+        }
+
+        internal static bool CanDisableTarget(DisplayPath[] retained, Mode[] modes, DisplayPath removed)
+        {
+            uint index = SourceIndex(removed, modes);
+            if (index == InvalidMode) return false;
+            if (modes[index].X != 0 || modes[index].Y != 0) return true;
+            return retained.Any(path => {
+                uint retainedIndex = SourceIndex(path, modes);
+                return retainedIndex != InvalidMode && modes[retainedIndex].X == 0 && modes[retainedIndex].Y == 0;
+            });
         }
 
         private static bool SameTarget(Target first, Target second)

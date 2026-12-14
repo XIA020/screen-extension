@@ -2,15 +2,23 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(process.argv[2], 'utf8');
+const source = fs.readFileSync(process.argv[2] || require('node:path').join(__dirname,'../ControlPanel.html'), 'utf8');
 const start = source.indexOf("const releaseDetails = byId('release-details');");
 const stop = source.indexOf('readAudioMode();', start);
 assert.ok(start > 0 && stop > start);
+const responseReader = source.slice(source.indexOf('const responsePaths'), source.indexOf('const endpoint ='));
+const json = (data, status = 200) => new Response(JSON.stringify(data), {
+    status, headers: {'Content-Type': 'application/json; charset=utf-8'}
+});
 const elements = new Map();
 const element = id => {
     if (!elements.has(id)) {
         elements.set(id, {
             textContent: '', value: '', open: false, hidden: false, disabled: false,
+            children: [],
+            replaceChildren(...children) { this.children = children; },
+            append(...children) { this.children.push(...children); },
+            setAttribute() {},
             showModal() { this.open = true; },
             close() { this.open = false; },
             addEventListener(event, action) { this[event] = action; }
@@ -35,9 +43,10 @@ const offered = {
         async fetch(url, options) {
             requests.push({url, options});
             const status = pending;
-            return {ok: true, async json() { return status; }};
+            return json(status);
         }
     });
+    vm.runInContext(responseReader, context);
     vm.runInContext(source.slice(start, stop), context);
     await new Promise(setImmediate);
     assert.equal(element('release-details').open, false);
@@ -101,7 +110,194 @@ const offered = {
     assert.match(element('diagnostic-message').textContent, /SE-7K4M9Q.*30 天/);
     assert.equal(element('diagnostic-copy').hidden, false);
     console.log('PASS diagnostic UI shows the exact preview and requires fresh explicit confirmation');
+    assert.match(source, /renderOrphanedDisplays\(next\.orphanedDisplays\)/);
+    const orphanStart = source.indexOf("const orphanCleanup =");
+    const orphanEnd = source.indexOf('async function refresh()', orphanStart);
+    vm.runInContext('async function refresh() {}\n' + source.slice(orphanStart, orphanEnd), context);
+    vm.runInContext('renderOrphanedDisplays({count:1, displays:["DISPLAY31"], canClean:false})', context);
+    assert.equal(element('orphan-displays').hidden, false);
+    assert.match(element('orphan-displays-summary').textContent, /DISPLAY31.*受保护/);
+    assert.equal(element('orphan-displays-clean').disabled, true);
+    vm.runInContext('renderOrphanedDisplays({count:1, displays:["DISPLAY31"], canClean:true})', context);
+    pending = {removed: 1, deferred: false};
+    await element('orphan-displays-clean').click();
+    assert.equal(requests.at(-1).url, 'displays/orphans/cleanup?');
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(element('orphan-displays-result').textContent, /已清理 1 个/);
+    console.log('PASS orphan UI shows unbound display, protection and cleanup result');
     console.log('PASS UI offline is quiet, offer renders as text, later collapses, manual check reopens, apply shows continuation');
+
+    // Verify Microphone toolbar UI: icon toggle, dropdown arrow, highlight state, remembered default device
+    const micStart = source.indexOf("const micInstallWrap = byId('mic-install-wrap');");
+    const micStop = source.indexOf("const trackpad = byId('trackpad')", micStart);
+    assert.ok(micStart > 0 && micStop > micStart, 'mic UI block present in ControlPanel.html');
+    const micElements = new Map();
+    const makeMicEl = id => {
+        if (!micElements.has(id)) {
+            const classes = new Set();
+            const attrs = {};
+            const el = {
+                id, textContent: '', value: '', hidden: false, disabled: false,
+                dataset: {}, options: [],
+                classList: {
+                    toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+                    contains(name) { return classes.has(name); }
+                },
+                setAttribute(name, val) { attrs[name] = String(val); },
+                getAttribute(name) { return attrs[name]; },
+                replaceChildren(...items) { this.options = items; },
+                addEventListener(event, fn) { this[event] = fn; }
+            };
+            micElements.set(id, el);
+        }
+        return micElements.get(id);
+    };
+    const micRequests = [];
+    let micReply = {accepted: true, message: '等待设备确认', mic: {active: false, waiting: true, hasUsableEndpoint: true, endpoints: [{id: 'steam-mic:1', label: 'Steam Streaming Microphone', usable: true}], selectedEndpointId: 'steam-mic:1', gainDb: 0}};
+    const micContext = vm.createContext({
+        byId: makeMicEl,
+        Option: function(text, value) { return {text, value}; },
+        readableDeviceName: n => n,
+        state: null,
+        endpoint: (route, data) => route + '?' + new URLSearchParams(data || {}),
+        showStatus: (node, text) => { node.textContent = text || ''; node.hidden = !text; },
+        async fetch(url, options) {
+            micRequests.push({url, options});
+            return json(micReply);
+        }
+    });
+    vm.runInContext(responseReader, micContext);
+    vm.runInContext(source.slice(micStart, micStop), micContext);
+
+    // 1. Not installed -> shows install button, hides mic split toolbar
+    micContext.state = {micAddon: {state: 'not-installed', busy: false}, mic: {installed: false}};
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-install-wrap').hidden, false);
+    assert.equal(makeMicEl('mic-toolbar').hidden, true);
+
+    // 2. Installed & OFF -> shows mic button + dropdown arrow, NOT highlighted, remembers preferred default device
+    const installedIdle = {
+        available: true, device: 'MatePad', deviceId: 'dev-1', canMic: true,
+        secondary: {available: true, device: 'GT6', deviceId: 'dev-2', canMic: true},
+        micAddon: {state: 'installed', busy: false},
+        mic: {
+            installed: true, active: false, waiting: false, hasUsableEndpoint: true,
+            preferredSourceDeviceId: 'dev-2', preferredSlot: 2,
+            selectedEndpointId: 'vb-cable-a:2', gainDb: 3,
+            endpoints: [
+                {id: 'steam-mic:1', label: 'Steam Streaming Microphone', usable: true},
+                {id: 'vb-cable-a:2', label: 'VB-Audio Cable A', usable: true}
+            ]
+        }
+    };
+    micContext.state = installedIdle;
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-install-wrap').hidden, true);
+    assert.equal(makeMicEl('mic-toolbar').hidden, false);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
+    assert.equal(makeMicEl('mic-toggle-btn').getAttribute('aria-pressed'), 'false');
+    assert.equal(makeMicEl('mic-source-select').value, '2:dev-2');
+    assert.equal(makeMicEl('mic-endpoint-select').value, 'vb-cable-a:2');
+
+    // 3. Dropdown arrow toggles menu visibility
+    makeMicEl('mic-menu').hidden = true;
+    makeMicEl('mic-menu-toggle').click();
+    assert.equal(makeMicEl('mic-menu').hidden, false);
+    assert.equal(makeMicEl('mic-menu-toggle').getAttribute('aria-expanded'), 'true');
+
+    // 4. Click mic icon -> starts session with remembered device & highlights button
+    await makeMicEl('mic-toggle-btn').click();
+    assert.equal(micRequests.at(-1).options.method, 'POST');
+    assert.match(micRequests.at(-1).url, /mic\/session\?.*action=start/);
+    assert.match(micRequests.at(-1).url, /screen=2/);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-waiting'), true);
+
+    // 5. Active state highlights button green (.mic-active) and clicking again stops immediately
+    micContext.state = {...installedIdle, mic: {...installedIdle.mic, active: true, waiting: false}};
+    vm.runInContext('updateMicControls(state)', micContext);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), true);
+    assert.equal(makeMicEl('mic-toggle-label').textContent, '采集中');
+    micReply = {ok: true, mic: {...installedIdle.mic, active: false, waiting: false}};
+    await makeMicEl('mic-toggle-btn').click();
+    assert.match(micRequests.at(-1).url, /mic\/session\?.*action=stop/);
+    assert.equal(makeMicEl('mic-toggle-btn').classList.contains('mic-active'), false);
+    console.log('PASS mic UI supports icon toggle, dropdown device memory, highlight state, and stop');
+
+    const device = {id:'00000000-0000-0000-0000-000000000001', name:'REDMI K Pad'};
+    const warnings = [];
+    const secret = 'fixture-secret';
+    let reply;
+    const devices = vm.createContext({
+        byId: element, state: {}, linkRequests: new Map(), pairControls: [{retry() {}}],
+        setTimeout, clearTimeout, updateCards() {}, readableDeviceName: name => name,
+        document: {createElement: () => ({
+            setAttribute() {}, append(...children) { this.children = children; }
+        })},
+        console: {warn: (...args) => warnings.push(args)},
+        endpoint: route => '/' + route + '?key=' + secret,
+        showStatus: (node, text) => { node.textContent = text; },
+        async fetch() { if (reply instanceof Error) throw reply; return reply; }
+    });
+    vm.runInContext(responseReader + source.slice(source.indexOf("const scanButton ="),
+        source.indexOf('function updateCards()')), devices);
+    const fresh = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
+    const incomplete = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
+    reply = new Response(null, {status:200});
+    await element('scan-devices').onclick();
+    assert.match(element('scan-status').textContent, /TD_PANEL_EMPTY/);
+    let copied = '';
+    devices.navigator = {clipboard:{writeText:async text => { copied = text; }}};
+    vm.runInContext(source.slice(source.indexOf("byId('feedback-preview').addEventListener"),
+        source.indexOf("byId('diagnostics-download').addEventListener")), devices);
+    element('feedback-preview').click();
+    assert.equal(copied, '');
+    await element('feedback-copy').click();
+    assert.equal(copied, element('feedback-summary').textContent);
+    assert.equal(JSON.parse(copied).error.operation, '扫描');
+    assert.doesNotMatch(copied, /fixture-secret|REDMI|devices\/scan/);
+    console.log('PASS scan empty response and local redacted copy after preview');
+    const failureCases = [
+        ...[403, 500, 400, 204, 200].map(status =>
+            ['empty ' + status, new Response(null, {status}), status === 403 ? fresh : incomplete, 'empty']),
+        ['structured 403', json({code:'session_expired', error:fresh}, 403), fresh, 'http'],
+        ['structured 500', json({error:'控制台处理请求时出错，请重试。'}, 500), '控制台处理请求时出错，请重试。', 'http'],
+        ['structured 409', json({message:'设备没有确认连接邀请。'}, 409), '设备没有确认连接邀请。', 'http'],
+        ['structured 503', json({error:'暂时无法访问设备所在网络。'}, 503), '暂时无法访问设备所在网络。', 'http'],
+        ['truncated JSON', new Response('{"slot":', {headers:{'Content-Type':'application/json'}}), incomplete, 'parse'],
+        ['HTML', new Response('<html>Oops</html>', {headers:{'Content-Type':'text/html'}}), incomplete, 'content-type'],
+        ['whitespace', new Response('  '), incomplete, 'empty'],
+        ['wrong content type', new Response('{"slot":1}'), incomplete, 'content-type'],
+        ['non-object JSON', json([1]), incomplete, 'shape'],
+        ['missing connection slot', json({}), incomplete, 'shape'],
+        ['network rejection', new TypeError('Failed to fetch ' + secret),
+            '无法连接控制台，请检查「屏幕扩展」控制台是否仍在运行。', 'network']
+    ];
+    for (const [name, response, message, stage] of failureCases) {
+        reply = json({devices:[device]});
+        await element('scan-devices').onclick();
+        const [label, connect] = element('discovered-list').children[0].children;
+        assert.equal(label.textContent, device.name);
+        reply = response;
+        await connect.onclick();
+        assert.equal(element('scan-status').textContent, message + ' [v__BUILD_VERSION__ TD_PANEL_' + stage.toUpperCase().replaceAll('-', '_') + ']', name);
+        assert.doesNotMatch(message, /Unexpected end of JSON input|Failed to execute/);
+        assert.equal(element('discovered-list').children[0].children[0].textContent, device.name);
+        const entry = warnings.at(-1)[1];
+        assert.equal(entry.path, '/devices/connect');
+        assert.equal(entry.stage, stage);
+        assert.equal(entry.status, response.status || 0);
+        assert.equal(typeof entry.length, 'number');
+        console.log('PASS connection response ' + name);
+    }
+    assert.ok(!JSON.stringify(warnings).includes(secret));
+    reply = json({slot:1});
+    await element('discovered-list').children[0].children[1].onclick();
+    assert.match(element('scan-status').textContent, /正在连接「REDMI K Pad」/);
+    assert.equal(devices.linkRequests.get(1).id, device.id);
+    console.log('PASS valid 200 connection reaches the pending state');
+    reply = new Response(null, {status:204});
+    assert.equal(await vm.runInContext("fetchPanel('/touch').then(r => readPanelJson(r, '失败', {emptyStatus:204}))", devices), null);
+    console.log('PASS control endpoint accepts an empty 204');
 })().catch(error => {
     console.error(error);
     process.exitCode = 1;

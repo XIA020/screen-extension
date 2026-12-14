@@ -3,7 +3,7 @@ param([switch]$Stop, [switch]$IfIdle, [string]$FirstTargetBase64, [string]$Audio
       [switch]$PreparePrimaryIdentity, [switch]$DiscardPrimaryIdentity, [string]$IdentityToken,
       [int]$IdentityOwnerPid, [long]$IdentityOwnerStarted, [string]$IdentityCancelEvent,
       [switch]$RecoverPrimaryIdentity, [switch]$StopCaptureOnExit, [switch]$StopCapture, [switch]$ValidateSecondaryTransition, [switch]$KeepDisplay,
-      [string]$BorrowedPrimaryTargetBase64, [switch]$ValidateBorrowedPrimaryTarget)
+      [string]$BorrowedPrimaryTargetBase64, [switch]$ValidateBorrowedPrimaryTarget, [switch]$RetainDisplay)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TextFiles.ps1')
 $identityOwner = $null
@@ -818,12 +818,14 @@ function Set-SecondAdapter([bool]$Enable) {
     $verb = if ($Enable) { 'Enable' } else { 'Disable' }
     $task = Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -ErrorAction SilentlyContinue
     if (!$task) { return $false }
+    if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
     if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
     $baseline = (Get-ScheduledTaskInfo -InputObject $task).LastRunTime
     Start-ScheduledTask -InputObject $task
     $sawRunning = $false
     $failedResult = $null
     for ($attempt=0; $attempt -lt 28; $attempt++) {
+        if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
         if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
         $current = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath
         $info = Get-ScheduledTaskInfo -InputObject $current
@@ -837,6 +839,7 @@ function Set-SecondAdapter([bool]$Enable) {
         }
         Start-Sleep -Milliseconds 250
     }
+    if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
     if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
     $result = (Get-ScheduledTaskInfo -InputObject $task).LastTaskResult
     if ($Enable -and $result -eq 1167) {
@@ -970,8 +973,10 @@ try {
             if ($listeners | Where-Object { $_.Port -in (($basePort + 9)..($basePort + 11)) }) { exit 0 }
         }
         if (!$saved) {
-            if (!$managed) { $null = Set-SecondAdapter $false }
-            $null = [ScreenArrangement]::PreservePositions($previousLayout, $null)
+            if (!$KeepDisplay) {
+                if (!$managed) { $null = Set-SecondAdapter $false }
+                $null = [ScreenArrangement]::PreservePositions($previousLayout, $null)
+            }
             exit 0
         }
         if ($saved.borrowedPrimaryTarget -ne $true) { Save-CaptureTarget $saved.target $saved.displayId }
@@ -1032,7 +1037,8 @@ try {
             throw 'Borrowed capture is still registered（借用主路目标的捕获记录尚未清理）'
         }
         $second = $displays | Where-Object { $_ -ne $first } | Select-Object -First 1
-        if (!$managed -and [TabletDisplay.DisplayPaths]::AvailableMttCount() -eq 0) {
+        if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
+        if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -eq 0) {
             $enabledAdapter = Set-SecondAdapter $true
             if ($enabledAdapter) { $second = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD') }
         }
@@ -1064,6 +1070,10 @@ try {
         }
         if (!(Test-SecondStreamProfile $saved $ours $second $AudioEndpoint ([bool]$ReusePrimaryIdentity))) {
             throw 'Second stream conflicts with another display（第二副屏正在使用其他配置，请先退出）'
+        }
+        if ($RetainDisplay -and $saved.target) {
+            $saved | Add-Member retainDisplay $true -Force
+            $saved | ConvertTo-Json -Compress | Write-TabletText $runtime
         }
         exit 0
     }
@@ -1158,7 +1168,8 @@ try {
                     @{ processId = $process.Id; display = $second; displayId = $displayId; target = $targetId
                         started = $process.StartTime.ToUniversalTime().Ticks; audioEndpoint = $AudioEndpoint
                         primaryIdentity = [bool]$ReusePrimaryIdentity; identityToken = $IdentityToken
-                        borrowedPrimaryTarget = [bool]$borrowedTarget } |
+                        borrowedPrimaryTarget = [bool]$borrowedTarget
+                        retainDisplay = [bool]($RetainDisplay -or ($saved.retainDisplay -and $saved.target -eq $targetId)) } |
                         ConvertTo-Json -Compress | Write-TabletText $runtime
                     if (!$borrowedTarget) { Save-CaptureTarget $targetId $displayId }
                     Write-Output ("TabletDisplay-Second-Child {0} {1}" -f $process.Id,$process.StartTime.ToUniversalTime().Ticks)

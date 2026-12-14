@@ -1,8 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -58,7 +59,7 @@ internal static class ReleaseUpdateChecks
         }
     }
 
-    private static Dictionary<string, object> Api(string action = null, string version = "0.4.2")
+    private static Dictionary<string, object> Api(string action = null, string version = "0.4.3")
     {
         return Request(api + "/update" + (action == null ? "" : "/" + action) + "?key=" + Token + "&version=" + version,
             action == null ? "GET" : "POST");
@@ -121,7 +122,7 @@ internal static class ReleaseUpdateChecks
             Pass((string)pending["state"] == "checking" && watch.ElapsedMilliseconds < 1000,
                 "startup dispatch and status responsive during intentionally slow catalog");
             var offer = Wait("available");
-            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.2" &&
+            Pass((string)offer["currentVersion"] == AppVersion.Number && (string)offer["newVersion"] == "0.4.3" &&
                 (string)offer["windowsAsset"] == "TabletDisplay-Setup-win-x64.exe" &&
                 (string)offer["androidVersion"] == "12.11" && ((string)offer["androidHint"]).Contains("同签名") &&
                 ((string)offer["publishedAt"]).StartsWith("2026-11-28") &&
@@ -163,9 +164,9 @@ internal static class ReleaseUpdateChecks
     {
         Version parsed;
         int revision;
-        Pass(ReleaseUpdateManager.TryBetaVersion("v0.4.1-beta.1", out parsed, out revision) &&
-             parsed == new Version(0, 4, 1) && revision == 1 &&
-             !ReleaseUpdateManager.TryStableVersion("v0.4.1-beta.1", out parsed),
+        Pass(ReleaseUpdateManager.TryBetaVersion("v0.4.2-beta.1", out parsed, out revision) &&
+             parsed == new Version(0, 4, 2) && revision == 1 &&
+             !ReleaseUpdateManager.TryStableVersion("v0.4.2-beta.1", out parsed),
              "beta.1 parses only through the explicit beta parser");
         using (var updater = Manager("beta-current"))
         {
@@ -180,10 +181,10 @@ internal static class ReleaseUpdateChecks
         {
             Api("check-beta");
             var beta = Wait("available");
-            Pass((string)beta["newVersion"] == "0.4.2-beta.1" && (string)beta["currentChannel"] == "stable" &&
+            Pass((string)beta["newVersion"] == "0.4.3-beta.1" && (string)beta["currentChannel"] == "stable" &&
                 (string)beta["windowsAsset"] == "TabletDisplay-Setup.exe", "manual beta route offers a newer beta");
             Api("check");
-            Pass((string)Wait("available")["newVersion"] == "0.4.2", "manual stable check returns to the stable catalog");
+            Pass((string)Wait("available")["newVersion"] == "0.4.3", "manual stable check returns to the stable catalog");
         }
     }
 
@@ -286,7 +287,7 @@ internal static class ReleaseUpdateChecks
             var payload = (Dictionary<string, object>)envelope["payload"];
             Pass((bool)body["IsValid"] && (int)body["Utf8ByteCount"] == length && length < 32768 &&
                 (int)envelope["schemaVersion"] == 1 && (string)envelope["app"] == "screen-extension" &&
-                (string)envelope["version"] == "0.4.1" && (string)envelope["channel"] == "stable" &&
+                (string)envelope["version"] == "0.4.2" && (string)envelope["channel"] == "stable" &&
                 (string)envelope["note"] == note && (string)envelope["contact"] == "测试 QQ" &&
                 payload.ContainsKey("virtualDriver") && payload.ContainsKey("windows") && payload.ContainsKey("audio") &&
                 !exact.Contains(Token), "complete stable diagnostic preview and UTF-8 size: " + note);
@@ -308,10 +309,96 @@ internal static class ReleaseUpdateChecks
         }
     }
 
+    internal static bool IsOrphanFixture { get { return true; } }
+    private static int cleanupRequests;
+    internal static int RemoveFixtureOrphans()
+    {
+        return Interlocked.Increment(ref cleanupRequests) == 1 ? 1 : -1;
+    }
+
+    private static void CheckOrphanedTargets()
+    {
+        var main = new TabletDisplay.DisplayPaths.DesktopSource { Name = "DISPLAY1", Width = 1920, Height = 1080 };
+        var external = new TabletDisplay.DisplayPaths.DesktopSource { Name = "DISPLAY2", X = -1920, Width = 1920, Height = 1080 };
+        var orphan = new TabletDisplay.DisplayPaths.DesktopSource { Name = "DISPLAY31", X = 1920, Width = 1920, Height = 1080 };
+        var parsec = new TabletDisplay.DisplayPaths.DesktopSource { Name = "DISPLAY32", X = 3840, Width = 1920, Height = 1080 };
+        var primary = new TabletDisplay.DisplayPaths.DesktopTarget { Key = "a:1", SourceName = main.Name, PrimarySource = true, DevicePath = "physical" };
+        var physical = new TabletDisplay.DisplayPaths.DesktopTarget { Key = "a:31", SourceName = external.Name };
+        var mtt = new TabletDisplay.DisplayPaths.DesktopTarget { Key = "b:31", SourceName = orphan.Name, Mtt = true };
+        var other = new TabletDisplay.DisplayPaths.DesktopTarget { Key = "c:31", SourceName = parsec.Name, OtherVirtual = true };
+        var clone = new TabletDisplay.DisplayPaths.DesktopTarget { Key = "b:32", SourceName = main.Name,
+            Mtt = true, PrimarySource = true, CloneGroup = "primary" };
+        primary.CloneGroup = clone.CloneGroup;
+        var layout = new TabletDisplay.DisplayPaths.DesktopLayout(new[] { main, external, orphan, parsec },
+            new[] { primary, physical, mtt, other, clone }, "fixture");
+        Pass(TabletDisplay.DisplayPaths.FindOrphanedTargets(layout, false, null).SequenceEqual(new[] { mtt, other }),
+            "unbound desktop discovers active MttVDD DISPLAY31 and Parsec without any cached target");
+        var selected = TabletDisplay.DisplayPaths.RemovableOrphanedTargets(layout, false, null);
+        var remaining = TabletDisplay.DisplayPaths.WithoutTarget(layout.Targets, candidate => candidate.Key, selected[0].Key);
+        Pass(selected.SequenceEqual(new[] { mtt, other }) && remaining.Contains(physical) &&
+            remaining.Contains(primary) && remaining.Contains(clone), "exact target detachment preserves physical and same-source primary clone paths");
+        Pass(TabletDisplay.DisplayPaths.RemovableOrphanedTargets(layout, false, mtt.Key).SequenceEqual(new[] { other }),
+            "explicitly retained target is excluded from orphan cleanup");
+        Pass(TabletDisplay.DisplayPaths.RemovableOrphanedTargets(layout, true, null).Length == 0,
+            "active streaming protects both slots and unbound targets");
+        var cloneOnly = new TabletDisplay.DisplayPaths.DesktopLayout(new[] { main, orphan }, new[] { clone, mtt }, "unsafe");
+        Pass(TabletDisplay.DisplayPaths.RemovableOrphanedTargets(cloneOnly, false, null).Length == 0,
+            "virtual primary without confirmed retained physical origin prevents all orphan removal");
+        mtt.CloneGroup = "external";
+        physical.CloneGroup = "external";
+        Pass(TabletDisplay.DisplayPaths.RemovableOrphanedTargets(layout, false, null).SequenceEqual(new[] { other }),
+            "non-primary clone paths are visible but protected from orphan cleanup");
+        string report = Json.Serialize(DiagnosticReport.DescribeOrphanedDisplays(layout, false, null, false));
+        Pass(report == "{\"count\":2,\"cleanupEligible\":1,\"state\":\"idle\"}" &&
+            !report.Contains("DISPLAY31") && !report.Contains(mtt.Key), "orphan diagnostics expose aggregate counts without source names or keys");
+        report = Json.Serialize(DiagnosticReport.DescribeOrphanedDisplays(layout, true, null, false));
+        Pass(report.Contains("stream-protected") && report.Contains("\"cleanupEligible\":0"),
+            "diagnostics record stream protection");
+    }
+
+    private static void CheckActiveSlotProtection(Array sessions)
+    {
+        var protectedMethod = typeof(ControlPanel).GetMethod("OrphanCleanupProtected", Private);
+        var sessionType = sessions.GetType().GetElementType();
+        var main = Activator.CreateInstance(sessionType, true);
+        var second = Activator.CreateInstance(sessionType, true);
+        sessionType.GetField("Remote").SetValue(main, true);
+        sessionType.GetField("Remote").SetValue(second, true);
+        try
+        {
+            sessions.SetValue(main, 0);
+            Pass((bool)protectedMethod.Invoke(panel, new object[] { false }), "primary control session blocks orphan cleanup");
+            sessions.SetValue(second, 1);
+            Pass((bool)protectedMethod.Invoke(panel, new object[] { false }), "dual control sessions block orphan cleanup");
+            sessions.SetValue(null, 0);
+            Pass((bool)protectedMethod.Invoke(panel, new object[] { false }), "secondary control session alone blocks orphan cleanup");
+        }
+        finally
+        {
+            sessions.SetValue(null, 0);
+            sessions.SetValue(null, 1);
+        }
+    }
+
+    private static void CheckOrphanCleanupRoute()
+    {
+        string route = api + "/displays/orphans/cleanup";
+        Request(route, "POST", 403, api);
+        Request(route + "?key=" + Token, "POST", 403);
+        Request(route + "?key=" + Token, "POST", 403, "http://invalid.example");
+        Request(route + "?key=" + Token, "GET", 404, api);
+        Pass(cleanupRequests == 0, "orphan cleanup rejects missing key, missing Origin, foreign Origin and GET");
+        var result = Request(route + "?key=" + Token, "POST", 200, api);
+        Pass((int)result["removed"] == 1 && !(bool)result["deferred"], "authenticated cleanup POST reports removed targets");
+        result = Request(route + "?key=" + Token, "POST", 200, api);
+        Pass((int)result["removed"] == 0 && (bool)result["deferred"], "authenticated cleanup POST reports protected topology");
+    }
+
     private static int Main(string[] args)
     {
         try
         {
+            CheckOrphanedTargets();
             lab = args[0];
             catalog = "http://127.0.0.1:" + args[1];
             api = "http://127.0.0.1:" + args[2];
@@ -337,10 +424,13 @@ internal static class ReleaseUpdateChecks
                 var owner = (CameraPreview)FormatterServices.GetUninitializedObject(typeof(CameraPreview));
                 typeof(CameraPreview).GetField("controlLock", Private).SetValue(owner, new object());
                 var sessionField = typeof(CameraPreview).GetField("sessions", Private);
-                sessionField.SetValue(owner, Array.CreateInstance(sessionField.FieldType.GetElementType(), 2));
+                var sessions = Array.CreateInstance(sessionField.FieldType.GetElementType(), 2);
+                sessionField.SetValue(owner, sessions);
                 typeof(CameraPreview).GetField("primaryAddress", Private).SetValue(owner, IPAddress.Loopback);
                 typeof(CameraPreview).GetProperty("CameraAddon", Private).SetValue(owner, new CameraAddonManager(lab), null);
                 typeof(ControlPanel).GetField("owner", Private).SetValue(panel, owner);
+                typeof(ControlPanel).GetField("nearby", Private).SetValue(panel, new NearbyDevices());
+                CheckActiveSlotProtection(sessions);
                 var thread = new Thread(() => typeof(ControlPanel).GetMethod("Listen", Private).Invoke(panel, null)) { IsBackground = true };
                 thread.Start();
                 try
@@ -352,6 +442,7 @@ internal static class ReleaseUpdateChecks
                     var diagnostic = Request(api + "/diagnostics?key=" + Token, "GET");
                     Pass(diagnostic.ContainsKey("logs") && diagnostic.ContainsKey("ports") &&
                         !Json.Serialize(diagnostic).Contains(Token), "diagnostic route is authenticated and does not export the access key");
+                    CheckOrphanCleanupRoute();
                     CheckDiagnosticRoutes();
                     CheckRelease(); CheckUnavailable(); CheckFailures(); CheckWaiting(); CheckBeta();
                 }
