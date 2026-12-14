@@ -195,6 +195,48 @@ $purgeAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path
 $testPathAliveDef = $purgeAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PathAlive' }, $true)
 if (!$testPathAliveDef) { throw 'Test-PathAlive definition not found' }
 Invoke-Expression $testPathAliveDef.Extent.Text
+# Exercise the real enumeration branches with an in-memory PnP provider.
+& {
+    $isolatedBase = $null
+    $cableAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\VBCableOneClick.ps1'), [ref]$null, [ref]$null)
+    foreach ($name in 'Get-CableDevices','Test-ExclusiveInf') {
+        $ast = if ($name -eq 'Get-CableDevices') { $cableAst } else { $purgeAst }
+        $definition = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        Invoke-Expression $definition.Extent.Text
+    }
+    function Get-PnpDevice {
+        [CmdletBinding()]
+        param([string]$Class,[switch]$PresentOnly)
+        if ($Class -eq 'Media') {
+            if ($PSBoundParameters.ContainsKey('PresentOnly') -and !$PresentOnly) { throw 'Explicit false filters out present devices' }
+            if (!$PresentOnly) { [pscustomobject]@{InstanceId='ROOT\MEDIA\0001'} }
+            [pscustomobject]@{InstanceId='ROOT\MEDIA\0000'}
+            return
+        }
+        foreach ($id in 1..101) { [pscustomobject]@{InstanceId="device-$id"} }
+    }
+    $batchSizes = [Collections.Generic.List[int]]::new()
+    $mode = 'retry'
+    function Get-PnpDeviceProperty {
+        [CmdletBinding()]
+        param([string[]]$InstanceId,[string]$KeyName)
+        if ($KeyName -eq 'DEVPKEY_Device_HardwareIds') {
+            return [pscustomobject]@{Data=@('VBAudioVACWDM')}
+        }
+        $batchSizes.Add($InstanceId.Count)
+        foreach ($id in $InstanceId) {
+            if ($id -eq 'device-101' -and ($batchSizes.Count -eq 3 -or $mode -eq 'incomplete')) { continue }
+            $inf = if ($id -eq 'device-1') { 'oem9.inf' } else { 'oem10.inf' }
+            [pscustomobject]@{InstanceId=$id;Data=$inf}
+        }
+    }
+    Confirm (@(Get-CableDevices -All).Count -eq 2 -and @(Get-CableDevices).Count -eq 1) 'VB-CABLE all includes online and offline devices'
+    Confirm ((Test-ExclusiveInf 'oem9.inf' 'device-1') -and ($batchSizes -join ',') -eq '50,50,1,50,50,1') 'INF property batches of 50 and transient mismatch retry'
+    $batchSizes.Clear()
+    $mode = 'incomplete'
+    Confirm (!(Test-ExclusiveInf 'oem9.inf' 'device-1') -and $batchSizes.Count -eq 9) 'persistent incomplete enumeration preserves INF'
+}
+
 $pendingDir = (New-Item -ItemType Directory -Path (Join-Path $box 'explorer-delete-pending') -Force).FullName
 if (!('ExplorerDirHolder' -as [type])) {
     Add-Type -TypeDefinition 'using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class ExplorerDirHolder { [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern SafeFileHandle CreateFile(string p, uint a, FileShare s, IntPtr sec, FileMode m, uint f, IntPtr t); }'

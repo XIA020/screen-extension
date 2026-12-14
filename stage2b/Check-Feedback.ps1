@@ -29,7 +29,7 @@ catch { Confirm ($script:attempts -eq 3 -and $_ -match 'TD_MTT_PIPE_UNAVAILABLE'
 try { Initialize-MttTargets {1} {} {}; throw 'missing failure' }
 catch { Confirm ($_ -match 'TD_MTT_TARGETS_MISSING') 'missing target' }
 $purge = @('-Uninstall','-Purge','-ConfirmPurge')
-foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink','ghostDisplay','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','foreignClass','hardlink','orphan','abnormal') {
+foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink','ghostDisplay','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','vddRewrite','vddLegacyRecord','vddUnknownFile','vddUserEdit','vddOptionsEdit','foreignClass','hardlink','orphan','abnormal') {
     $box = (New-Item -ItemType Directory -Path (Join-Path $lab $case)).FullName
     $statePath = Join-Path $box 'standin-state.json'
     $app = Join-Path $box 'ProgramFiles\TabletDisplay'
@@ -244,6 +244,39 @@ foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink'
     }
     Confirm ($state.cleanupRecord.display.package -eq 'oem17.inf' -and @($state.history -match '^InstallDisplay:').Count -eq 1) 'install enrolled exact new device once'
     switch ($case) {
+        {$_ -in 'vddRewrite','vddLegacyRecord','vddUnknownFile','vddUserEdit','vddOptionsEdit'} {
+            $config = "$box\SystemDrive\VirtualDisplayDriver\vdd_settings.xml"
+            Confirm ($state.cleanupRecord.settingsCanonicalHash -match '^[A-F0-9]{64}$') 'install records canonical VDD hash'
+            if ($case -eq 'vddLegacyRecord') {
+                $state.cleanupRecord.PSObject.Properties.Remove('settingsCanonicalHash')
+                Save $state
+            }
+            $xml = [IO.File]::ReadAllText($config).Replace("<?xml version='1.0' encoding='utf-8'?>", '<?xml version="1.0" encoding="UTF-8"?>').Replace('<count>1</count>', '<count>2</count>')
+            if ($case -eq 'vddUserEdit') { $xml = $xml.Replace('<width>800</width>', '<width>801</width>') }
+            if ($case -eq 'vddOptionsEdit') { $xml = $xml.Replace('<options>', '<options><!-- user setting -->') }
+            [IO.File]::WriteAllText($config, $xml, [Text.UTF8Encoding]::new($false))
+            $rewrittenHash = (Get-FileHash -LiteralPath $config).Hash
+            if ($case -notin 'vddUserEdit','vddOptionsEdit') {
+                Confirm ($rewrittenHash -eq '2E148E80DA9C8CE4B3CBE46B110C3CDE8D426E90E202BE7362A2F32AC13DB14A') 'driver rewrite matches VM file bytes'
+            }
+            $local = "$box\LocalAppData\TabletDisplay"
+            $null = New-Item -ItemType Directory -Path $local,"$box\ProgramData\TabletDisplay" -Force
+            'runtime' | Set-Content "$local\panel-key-1","$local\panel-heartbeat-1","$box\ProgramData\TabletDisplay\service.log.previous"
+            if ($case -eq 'vddUnknownFile') { 'backup' | Set-Content "$local\backup.txt" }
+            if ($case -in 'vddRewrite','vddLegacyRecord') { Run-Case 0 $purge } else { Run-Case 13 $purge }
+            Confirm (!(Test-Path "$local\panel-key-1") -and !(Test-Path "$local\panel-heartbeat-1") -and
+                !(Test-Path "$box\ProgramData\TabletDisplay\service.log.previous")) 'panel files and previous log removed'
+            if ($case -in 'vddUserEdit','vddOptionsEdit') {
+                Confirm ((Get-FileHash -LiteralPath $config).Hash -eq $rewrittenHash -and
+                    (Read-State).cleanupRecord.settingsHash) 'user-edited VDD settings and ownership retained'
+            } else {
+                Confirm (!(Test-Path (Split-Path $config)) -and !(Read-State).cleanupRecord) 'VDD directory and ownership record removed'
+                Confirm (!(Select-String -Quiet -LiteralPath "$box\trace.log" -SimpleMatch -Pattern '管理员归属记录（供重试使用）')) 'no stale ownership report'
+            }
+            if ($case -eq 'vddUnknownFile') {
+                Confirm ((Get-Content "$local\backup.txt") -eq 'backup') 'unknown local file preserved'
+            }
+        }
         orphan { 'orphan' | Set-Content "$app\vb-cable-device.json"; Run-Case 21 $install }
         audio {
             Confirm ($state.cleanupRecord.cable.package -eq 'oem45.inf') 'cable installed and enrolled'

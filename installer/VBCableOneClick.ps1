@@ -6,7 +6,9 @@ function Get-CableDevices([switch]$All) {
         return
     }
     try {
-        $media = @(Get-PnpDevice -Class Media -PresentOnly:(!$All) -ErrorAction Stop)
+        $pnpArgs = @{ Class = 'Media'; ErrorAction = 'Stop' }
+        if (!$All) { $pnpArgs.PresentOnly = $true }
+        $media = @(Get-PnpDevice @pnpArgs)
     } catch {
         if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return }
         throw

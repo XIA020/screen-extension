@@ -37,7 +37,7 @@ function Start-CleanupRecord([bool]$FreshApp, [bool]$FreshLogs) {
     if (Read-CleanupRecord) { return }
     $user = if ($isolatedBase) { 'standin' } else { Get-InteractiveAudioUser }
     Write-CleanupRecord ([pscustomobject]@{
-        schema = 1; settingsHash = $null; freshApp = $FreshApp; freshLogs = $FreshLogs; localUser = $user
+        schema = 1; settingsHash = $null; settingsCanonicalHash = $null; freshApp = $FreshApp; freshLogs = $FreshLogs; localUser = $user
         display = $null; cable = $null; restartBoot = $null
     })
 }
@@ -83,9 +83,19 @@ function Test-ExclusiveInf([string]$Package,[string]$Instance) {
         $users = @($all | Where-Object { $_ -and $_.DriverInf -eq $Package } | ForEach-Object InstanceId)
     } else {
         # Include absent devices and other classes. A failed enumeration must abort removal.
-        $all = @(Get-PnpDevice -ErrorAction Stop | ForEach-Object InstanceId)
-        if (!$all.Count) { return $false }
-        $bindings = @(Get-PnpDeviceProperty -InstanceId $all -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop)
+        for ($attempt = 0; $attempt -lt 3; $attempt++) {
+            $all = @(Get-PnpDevice -ErrorAction Stop | ForEach-Object InstanceId)
+            if (!$all.Count) { return $false }
+            $bindings = @(
+                for ($offset = 0; $offset -lt $all.Count; $offset += 50) {
+                    $end = [Math]::Min($offset + 49, $all.Count - 1)
+                    $chunk = $all[$offset..$end]
+                    Get-PnpDeviceProperty -InstanceId $chunk -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop
+                }
+            )
+            if ($bindings.Count -eq $all.Count) { break }
+            if ($attempt -lt 2) { Start-Sleep -Milliseconds 250 }
+        }
         if ($bindings.Count -ne $all.Count) { return $false }
         $users = @($bindings | Where-Object Data -eq $Package | ForEach-Object InstanceId)
     }
@@ -303,7 +313,7 @@ function Remove-PurgeRuntimeFiles([string]$Root, [string[]]$Names) {
 function Remove-PurgeLogs([string]$Root) {
     if (![TabletDisplayCleanupPath]::Check($Root, $true, $false)) { return }
     foreach ($entry in Get-ChildItem -LiteralPath $Root -Force) {
-        if ($entry.Name -match '^(?:sunshine(?:-install)?|service|reconnect|installer-status)\.log(?:\.\d+)?$') {
+        if ($entry.Name -match '^(?:sunshine(?:-install)?|service|reconnect|installer-status)\.log(?:\.\d+|\.previous)?$') {
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'TD_CLEANUP_PATH（检测到目录联接或链接，已停止）。'
             }
@@ -347,8 +357,35 @@ function Remove-PurgeLocalData([string]$LocalDir) {
         'primary-target','existing-pairing-access','device-names.json',
         'device-slots.json','mic-return.log','reconnect.log'
     )
+    foreach ($entry in Get-ChildItem -LiteralPath $LocalDir -File -Force) {
+        if ($entry.Name -match '^panel-(?:key|heartbeat)-\d+$' -and
+            !($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-PurgeRuntimeFile $entry.FullName
+        }
+    }
     Remove-SecondaryData (Join-Path $LocalDir 'second-display')
     Remove-PurgePath $LocalDir -EmptyDirectory
+}
+
+function Get-VddSettingsHash([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Get-VddSettingsCanonicalHash([byte[]]$Bytes) {
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    try { $xml = $utf8.GetString($Bytes) }
+    catch [Text.DecoderFallbackException] { return }
+
+    # Preserve every byte outside the generated declaration and monitor count.
+    $declaration = '\A(\uFEFF?)<\?xml version=([''"])1\.0\2 encoding=([''"])(?i:utf-8)\3\?>(?=\r?\n)'
+    if ($xml -cnotmatch $declaration) { return }
+    $xml = [regex]::Replace($xml, $declaration, '$1<?xml version="1.0" encoding="UTF-8"?>')
+    $count = '\A(\uFEFF?<\?xml version="1\.0" encoding="UTF-8"\?>\r?\n<vdd_settings>\s*<monitors>\s*<count>)[0-9]+(</count>\s*</monitors>)'
+    if ($xml -cnotmatch $count) { return }
+    $xml = [regex]::Replace($xml, $count, '$1*$2')
+    return Get-VddSettingsHash ($utf8.GetBytes($xml))
 }
 
 function Invoke-AppPurge {
@@ -463,10 +500,34 @@ function Invoke-AppPurge {
     if ($known -and (Test-Path -LiteralPath (Split-Path -Parent (Get-CableJournal)))) {
         Remove-PurgePath (Split-Path -Parent (Get-CableJournal)) -EmptyDirectory
     }
-    if ($record.settingsHash -and !$legacy -and !@(Get-MttDevices).Count -and !@(Get-MttPackages).Count -and
-        [TabletDisplayCleanupPath]::Check($driverConfig,$false,$false) -and (Get-FileHash -LiteralPath $driverConfig).Hash -eq $record.settingsHash) {
-        Remove-VerifiedFile $driverConfig $record.settingsHash
-        Remove-PurgePath (Split-Path $driverConfig) -EmptyDirectory
+    if ($record.settingsHash -and !$legacy -and !@(Get-MttDevices).Count -and !@(Get-MttPackages).Count) {
+        if ([TabletDisplayCleanupPath]::Check($driverConfig,$false,$false)) {
+            $bytes = [IO.File]::ReadAllBytes($driverConfig)
+            $currentHash = Get-VddSettingsHash $bytes
+            if ($currentHash -eq $record.settingsHash) {
+                Remove-VerifiedFile $driverConfig $record.settingsHash
+            } else {
+                $canonical = $record.settingsCanonicalHash
+                if (!$canonical) {
+                    $reference = Join-Path $driver 'vdd_settings.xml'
+                    if ([TabletDisplayCleanupPath]::Check($reference,$false,$false)) {
+                        $referenceBytes = [IO.File]::ReadAllBytes($reference)
+                        if ((Get-VddSettingsHash $referenceBytes) -eq $record.settingsHash) {
+                            $canonical = Get-VddSettingsCanonicalHash $referenceBytes
+                        }
+                    }
+                }
+                if ($canonical -and (Get-VddSettingsCanonicalHash $bytes) -eq $canonical) {
+                    Remove-VerifiedFile $driverConfig $currentHash
+                }
+            }
+        }
+        if (!(Test-Path -LiteralPath $driverConfig)) {
+            $record.settingsHash = $null
+            $record | Add-Member -NotePropertyName settingsCanonicalHash -NotePropertyValue $null -Force
+            Write-CleanupRecord $record
+            Remove-PurgePath (Split-Path $driverConfig) -EmptyDirectory
+        }
     }
     if (Test-Path -LiteralPath $driverConfig) { $script:cleanupRemainders.Add('系统卷 VirtualDisplayDriver 设置；该目录可能由其他程序使用') }
     if ($script:cleanupRemainders.Count) {

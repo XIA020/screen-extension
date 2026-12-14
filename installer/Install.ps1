@@ -2045,7 +2045,9 @@ function Initialize-ProductDisplay {
             Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
             $rec = Read-CleanupRecord
             if ($rec) {
-                $rec.settingsHash = (Get-FileHash -LiteralPath $driverConfig).Hash
+                $settingsBytes = [IO.File]::ReadAllBytes($driverConfig)
+                $rec.settingsHash = Get-VddSettingsHash $settingsBytes
+                $rec | Add-Member -NotePropertyName settingsCanonicalHash -NotePropertyValue (Get-VddSettingsCanonicalHash $settingsBytes) -Force
                 Write-CleanupRecord $rec
             }
         }
