@@ -189,3 +189,14 @@
 
 - 以上结论均基于隔离夹具与离线回归，**不得替代真实系统环境结论**。
 - 仍须真机/授权隔离机验证：真实 UAC 提权、`%ProgramFiles%` / `HKLM` 真实管理员 ACL（含 `Assert-CleanupWriterAcl` 在真机上的实测）、真实 MttVDD 非在线残留 PnP 实况与 `pnputil` 重启恢复、VB-CABLE 与 6 角色音频默认设备恢复、虚拟摄像头 COM 注册、宿主机旧原型 `D:\Projects\TabletDisplayLauncher` 实操 `Update-Prototype.ps1`、两端正式签名与安卓覆盖安装、以及 REDMI K Pad / MatePad / GT6 横竖屏与错误码对话框真机实测。
+
+## 2026-12-14 屏幕扩展 v0.4.2 正式版发布
+
+- 虚拟机五轮实测及宿主机 + MatePad / 真我 GT6 真机实测全部通过，详细修复与实测档案见 [v0.4.2-vm-remediation.md](v0.4.2-vm-remediation.md)。
+- 代码已将 `XIA020/feedback-v042`（HEAD `d72adb8d1e61`）无冲突合入 `main`，并打正式标签 `v0.4.2` 发布至 `https://github.com/XIA020/screen-extension/releases/tag/v0.4.2`（正式版 Latest，供控制台内置「检查更新」与虚拟摄像头按需安装直接拉取）。
+- 发布附件与 SHA-256（已逐项校验）：
+  - `TabletDisplay-Setup.exe`（51,956,736 字节，载荷 `build-info.txt`=`d72adb8d1e61`）：`FA26665530C5AB4F40F28A635DBFC5927960922AA84FB1878AD3D0546F40E719`
+  - `TabletDisplay-Android-12.12.apk`（6,799,189 字节，12.12 / 325 正式签名）：`6A3E3B392ACC022D6EBC066F2CB7040C3E4856F77E5450CB15D835AC97C7C3E4`
+  - `TabletDisplay-VirtualCamera-win-x64.zip`（3,302,038 字节，沿用 0.4.0 兼容包）：`CA9E931DCF34DA297EA770224382D91173590717D330A87574A483D34EDC4AF0`
+  - `Update-Prototype.ps1`（5,059 字节，旧原型非提权升级脚本）：`B6476888453D5B2E1E72DDB59BBF5BD0FC673C55231079E4DFE427389E4F24DA`
+  - `SHA256SUMS.txt`（覆盖以上 4 项正式附件）。
