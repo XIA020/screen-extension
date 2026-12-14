@@ -72,7 +72,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
     $built = Join-Path $workspace 'TabletDisplay-Setup.exe'
     $setupArgs = '/nologo','/codepage:65001','/utf8output','/warnaserror','/target:winexe','/platform:x64',$manifest,$iconArgument,"/out:$built","/resource:$zip,payload.zip",
-        '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
+        '/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:System.Web.Extensions.dll'
     & $compiler @setupArgs (Join-Path $root 'AppVersion.cs') (Join-Path $PSScriptRoot 'Setup.cs') (Join-Path $root 'PowerShellProcess.cs')
     if ($LASTEXITCODE) { throw 'Installer build failed（安装包编译失败）。' }
     [IO.File]::Copy($built,$destinationPath,$false)

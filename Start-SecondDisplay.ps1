@@ -818,12 +818,14 @@ function Set-SecondAdapter([bool]$Enable) {
     $verb = if ($Enable) { 'Enable' } else { 'Disable' }
     $task = Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -ErrorAction SilentlyContinue
     if (!$task) { return $false }
+    if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
     if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
     $baseline = (Get-ScheduledTaskInfo -InputObject $task).LastRunTime
     Start-ScheduledTask -InputObject $task
     $sawRunning = $false
     $failedResult = $null
     for ($attempt=0; $attempt -lt 28; $attempt++) {
+        if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
         if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
         $current = Get-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath
         $info = Get-ScheduledTaskInfo -InputObject $current
@@ -837,6 +839,7 @@ function Set-SecondAdapter([bool]$Enable) {
         }
         Start-Sleep -Milliseconds 250
     }
+    if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
     if (([TabletDisplay.DisplayPaths]::AvailableMttCount() -gt 0) -eq $Enable) { return $true }
     $result = (Get-ScheduledTaskInfo -InputObject $task).LastTaskResult
     if ($Enable -and $result -eq 1167) {
@@ -1034,7 +1037,8 @@ try {
             throw 'Borrowed capture is still registered（借用主路目标的捕获记录尚未清理）'
         }
         $second = $displays | Where-Object { $_ -ne $first } | Select-Object -First 1
-        if (!$managed -and [TabletDisplay.DisplayPaths]::AvailableMttCount() -eq 0) {
+        if ([TabletDisplay.DisplayPaths].GetMethod('InvalidateAvailableCache')) { [TabletDisplay.DisplayPaths]::InvalidateAvailableCache() }
+        if ([TabletDisplay.DisplayPaths]::AvailableMttCount() -eq 0) {
             $enabledAdapter = Set-SecondAdapter $true
             if ($enabledAdapter) { $second = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD') }
         }

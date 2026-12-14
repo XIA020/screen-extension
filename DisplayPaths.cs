@@ -779,6 +779,17 @@ namespace TabletDisplay
                 options.Count(path => MatchesTarget(path.Target, target)) == 1), StringComparer.OrdinalIgnoreCase);
         }
 
+        public static void InvalidateAvailableCache()
+        {
+            lock (snapshotGate)
+            {
+                availableTimes[0] = 0;
+                availableTimes[1] = 0;
+                availableGenerations[0] = -1;
+                availableGenerations[1] = -1;
+            }
+        }
+
         public static int AvailableMttCount()
         {
             return AvailableVirtualCount(true);

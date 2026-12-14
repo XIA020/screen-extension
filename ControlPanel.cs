@@ -37,6 +37,7 @@ internal sealed class ControlPanel : IDisposable
     internal Func<bool> HasSecondaryRuntimeFixture { private get; set; }
     internal Func<string> SecondaryAudioEndpointFixture { private get; set; }
     internal Func<bool> HasPrimaryIdentityFixture { private get; set; }
+    internal Func<bool, bool> MttAdapterTaskFixture { private get; set; }
 #endif
     private readonly NearbyDevices nearby = new NearbyDevices();
     private readonly string token = LoadPanelKey();
@@ -723,6 +724,8 @@ internal sealed class ControlPanel : IDisposable
                     }
                     ReplyDeviceAction(response, () => {
                         int removed = CleanOrphanedDisplays(false);
+                        if (removed >= 0 && !OrphanCleanupProtected(false))
+                            DisableMttAdapterIfIdle();
                         return new { removed = Math.Max(0, removed), deferred = removed < 0 };
                     });
                     return;
@@ -1921,11 +1924,84 @@ internal sealed class ControlPanel : IDisposable
         catch (Exception) { NearbyDevices.LogReconnect("topology recovery: failed"); }
     }
 
+    private bool RunMttAdapterTask(bool enable)
+    {
+#if PANEL_HTTP_CHECKS
+        if (MttAdapterTaskFixture != null)
+            return MttAdapterTaskFixture(enable);
+#endif
+        try
+        {
+            string taskName = enable ? "TabletDisplay-SecondDisplay-Enable" : "TabletDisplay-SecondDisplay-Disable";
+            var start = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
+                Arguments = "/Run /TN \"" + taskName + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            using (var process = Process.Start(start))
+            {
+                if (process == null) return false;
+                if (!process.WaitForExit(5000)) return false;
+                if (process.ExitCode != 0) return false;
+            }
+            int attempts = enable ? 28 : 16;
+            for (int i = 0; i < attempts; i++)
+            {
+                DisplayPaths.InvalidateAvailableCache();
+                int count = DisplayPaths.AvailableMttCount();
+                if (enable ? count > 0 : count == 0) return true;
+                Thread.Sleep(250);
+            }
+            DisplayPaths.InvalidateAvailableCache();
+            return enable ? DisplayPaths.AvailableMttCount() > 0 : DisplayPaths.AvailableMttCount() == 0;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("MttVDD adapter task (" + (enable ? "enable" : "disable") + ") failed: " + ex.Message);
+            return false;
+        }
+    }
+
+    private void EnsureMttAdapterEnabled()
+    {
+        if (!IsManagedDisplay()) return;
+        DisplayPaths.InvalidateAvailableCache();
+        if (DisplayPaths.AvailableMttCount() > 0) return;
+        RunMttAdapterTask(true);
+    }
+
+    private void DisableMttAdapterIfIdle()
+    {
+#if PANEL_HTTP_CHECKS
+        if (MttAdapterTaskFixture != null)
+        {
+            RunMttAdapterTask(false);
+            return;
+        }
+#endif
+        if (!IsManagedDisplay()) return;
+        try
+        {
+            var layout = DisplayPaths.ReadDesktopLayout();
+            if (layout.Targets.Any(target => target.Mtt)) return;
+            DisplayPaths.InvalidateAvailableCache();
+            if (DisplayPaths.AvailableMttCount() == 0) return;
+            RunMttAdapterTask(false);
+        }
+        catch (Exception ex) { Trace.TraceWarning(ex.Message); }
+    }
+
     private void RestoreMissingTarget(int slot, bool resumed, string target, string excluded)
     {
         if (target == null || string.Equals(target, excluded, StringComparison.OrdinalIgnoreCase)) return;
         if (ShouldRestoreTarget(resumed, IsSlotOccupied(slot), true, DisplayPaths.ActiveVirtualDisplay(target) == null))
+        {
+            EnsureMttAdapterEnabled();
             DisplayPaths.EnableVirtual(true, target, excluded);
+        }
     }
 
     internal static bool CanSkipTopologyRecovery(bool resumed, string revision, string previous,
@@ -1984,7 +2060,10 @@ internal sealed class ControlPanel : IDisposable
             string target = candidates[slot - 1];
             if (target != null && driverRecovery[slot - 1].ObserveAvailability(available.Contains(target)) &&
                 !DisplayPaths.HasClonedVirtualOutput(true, null, null))
+            {
+                EnsureMttAdapterEnabled();
                 DisplayPaths.EnableVirtual(true, target, ReadSlotTarget(3 - slot));
+            }
         }
     }
 
@@ -2882,7 +2961,10 @@ internal sealed class ControlPanel : IDisposable
     {
         string current = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(snapshot.Target);
         if (string.IsNullOrEmpty(current))
+        {
+            EnsureMttAdapterEnabled();
             current = TabletDisplay.DisplayPaths.EnableVirtual(true, snapshot.Target, null);
+        }
         if (string.IsNullOrEmpty(current) ||
             !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(current, true), snapshot.Target, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("原扩展屏目标不可用，已取消切换。");
@@ -3348,7 +3430,10 @@ internal sealed class ControlPanel : IDisposable
                         throw new InvalidOperationException("主串流配对身份尚未准备。");
                     string activeBorrowed = TabletDisplay.DisplayPaths.ActiveVirtualDisplay(borrowedPrimaryTarget);
                     if (string.IsNullOrEmpty(activeBorrowed))
+                    {
+                        EnsureMttAdapterEnabled();
                         activeBorrowed = TabletDisplay.DisplayPaths.EnableVirtual(true, borrowedPrimaryTarget, null);
+                    }
                     if (string.IsNullOrEmpty(activeBorrowed) ||
                         !string.Equals(TabletDisplay.DisplayPaths.VirtualTarget(activeBorrowed, true),
                             borrowedPrimaryTarget, StringComparison.OrdinalIgnoreCase))
@@ -3383,6 +3468,7 @@ internal sealed class ControlPanel : IDisposable
                 primaryTarget != null && DisplayPaths.HasClonedVirtualOutput(IsManagedDisplay(), primaryTarget, null)))
             {
                 bool managed = IsManagedDisplay();
+                if (managed) EnsureMttAdapterEnabled();
                 string excluded = ReadSlotTarget(2) ?? DisplayPaths.VirtualTarget(currentSecond, true);
                 string display = TabletDisplay.DisplayPaths.EnableVirtual(managed, FindPrimaryTarget(), excluded);
                 if (display == null && !managed)
@@ -4049,6 +4135,7 @@ internal sealed class ControlPanel : IDisposable
                     : -1;
                 if (removed < 0 && !enteredConnect)
                     InvokeRemoveOrphanedTargets(null, () => false, ScreenArrangement.PrepareWindowRecovery, null);
+                DisableMttAdapterIfIdle();
             }
             catch (Exception ex) { Trace.TraceWarning(ex.Message); }
         }

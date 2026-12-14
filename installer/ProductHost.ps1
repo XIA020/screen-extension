@@ -183,7 +183,24 @@ function Wait-ProductHost([int]$Port, [string]$Certificate) {
     throw '独立串流服务健康检查失败。'
 }
 
-function Invoke-PostProbeVirtualDisplayCleanup([scriptblock]$CleanupAction = { [TabletDisplay.DisplayPaths]::RemoveOrphanedTargets($null, { $false }, $null, $null) }) {
+function Disable-IdleMttAdapter {
+    if ($isolatedBase) { return $false }
+    try {
+        $adapters = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+        if ($adapters.Count -ne 1) { return $false }
+        if ($adapters[0].Status -ne 'OK') { return $true }
+        $exit = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/disable-device "{0}"' -f $adapters[0].InstanceId) @(0, 3010)
+        return ($exit -eq 0 -or $exit -eq 3010)
+    } catch {
+        Write-Warning "安装探测完成后未能将空闲虚拟显卡切换为待机状态：$($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Invoke-PostProbeVirtualDisplayCleanup(
+    [scriptblock]$CleanupAction = { [TabletDisplay.DisplayPaths]::RemoveOrphanedTargets($null, { $false }, $null, $null) },
+    [scriptblock]$DisableAdapterAction = { Disable-IdleMttAdapter }) {
     try {
         $removed = & $CleanupAction
         if ($removed -gt 0) {
@@ -191,6 +208,13 @@ function Invoke-PostProbeVirtualDisplayCleanup([scriptblock]$CleanupAction = { [
         }
     } catch {
         Write-Warning "安装探测完成后未能自动关闭临时虚拟扩展屏：$($_.Exception.Message)"
+    }
+    if ($DisableAdapterAction) {
+        try {
+            $null = & $DisableAdapterAction
+        } catch {
+            Write-Warning "安装探测完成后未能停用空闲虚拟显卡：$($_.Exception.Message)"
+        }
     }
 }
 

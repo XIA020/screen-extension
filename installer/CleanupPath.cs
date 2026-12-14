@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 public static class TabletDisplayCleanupPath
@@ -53,18 +54,34 @@ public static class TabletDisplayCleanupPath
                     throw new IOException("TD_CLEANUP_PATH: invalid path component");
                 current = Path.Combine(current, part);
                 bool deleting = leaf && remove;
-                var handle = CreateFile(current, ReadAttributes | (deleting ? Delete : 0) | (leaf && expected != null ? 0x80000000u : 0u),
-                    leaf && expected != null ? FileShare.Read : FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, OpenReparse | DirectoryAccess, IntPtr.Zero);
-                if (handle.IsInvalid)
+                uint desiredAccess = ReadAttributes | (deleting ? Delete : 0) | (leaf && expected != null ? 0x80000000u : 0u);
+                FileShare share = leaf && expected != null ? FileShare.Read : FileShare.ReadWrite;
+                SafeFileHandle handle = null;
+                int code = 0;
+                for (int attempt = 0; attempt < 5; attempt++)
                 {
-                    int code = Marshal.GetLastWin32Error();
+                    handle = CreateFile(current, desiredAccess, share, IntPtr.Zero, FileMode.Open, OpenReparse | DirectoryAccess, IntPtr.Zero);
+                    if (!handle.IsInvalid) break;
+                    code = Marshal.GetLastWin32Error();
                     handle.Dispose();
+                    handle = null;
                     if (code == 2 || code == 3) return false;
-                    throw new Win32Exception(code);
+                    if ((code == 32 || code == 33) && attempt < 4)
+                    {
+                        Thread.Sleep(300);
+                        continue;
+                    }
+                    throw new Win32Exception(code, new Win32Exception(code).Message + " [" + current + "]");
                 }
+                if (handle == null || handle.IsInvalid)
+                    throw new Win32Exception(code, new Win32Exception(code).Message + " [" + current + "]");
                 handles.Add(handle);
                 FileInfo info;
-                if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetFileInformationByHandle(handle, out info))
+                {
+                    int infoCode = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(infoCode, new Win32Exception(infoCode).Message + " [" + current + "]");
+                }
                 if ((leaf && !directory && info.Links != 1) || (info.Attributes & Reparse) != 0 || ((info.Attributes & Directory) != 0) != (!leaf || directory))
                     throw new IOException("TD_CLEANUP_PATH: link or unexpected file type");
             }
@@ -83,7 +100,10 @@ public static class TabletDisplayCleanupPath
             {
                 int disposition = 1;
                 if (!SetFileInformationByHandle(handles[handles.Count - 1], 4, ref disposition, 4))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                {
+                    int delCode = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(delCode, new Win32Exception(delCode).Message + " [" + full + "]");
+                }
             }
             if (stream != null) stream.Dispose();
             return true;

@@ -226,11 +226,16 @@ function Invoke-PurgeDriverCommand([string]$Verb, [string]$Id, $Record, [string]
     if ($code) { throw "TD_CLEANUP_DRIVER（Windows 拒绝处理设备或驱动包，退出码 $code。请核对设备占用后重试）。" }
 }
 
-function Remove-PurgePath([string]$Path, [switch]$EmptyDirectory) {
+function Remove-PurgePath([string]$Path, [switch]$EmptyDirectory, [switch]$TolerateInUse) {
     if ($EmptyDirectory) {
         if (![TabletDisplayCleanupPath]::Check($Path, $true, $false)) { return }
         if (Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1) { return }
-        $null = [TabletDisplayCleanupPath]::Check($Path, $true, $true)
+        try {
+            $null = [TabletDisplayCleanupPath]::Check($Path, $true, $true)
+        } catch [ComponentModel.Win32Exception] {
+            if ($TolerateInUse -and $_.Exception.NativeErrorCode -in 5, 32, 33) { return }
+            throw
+        }
         return
     }
     $null = [TabletDisplayCleanupPath]::Check($Path, $false, $true)
@@ -389,6 +394,7 @@ function Invoke-AppPurge {
         Stop-ProcessesAtPaths -ProcessName 'sunshine.exe' -ExactPaths @(
             (Join-Path $productRoot 'sunshine.exe'),(Join-Path $app 'audio-capture-host\sunshine.exe')
         )
+        if (!$isolatedBase) { Start-Sleep -Milliseconds 300 }
         & $emitProgress 30 '正在移除可选插件、防火墙规则与计划任务…'
         Set-ProductFirewallRules (Get-ProductPortNumbers 48989) -Remove
         Remove-PurgeIntegrations
@@ -424,8 +430,14 @@ function Invoke-AppPurge {
             if ((Get-AppUninstallRegistration).InstallLocation -eq $app) { throw 'TD_CLEANUP_REGISTRY（卸载注册表仍存在）。' }
         } elseif ($registration) { $script:cleanupRemainders.Add('卸载注册表中的未知或旧版条目') }
         Remove-VerifiedFile $setup $record.setupHash
-        Remove-PurgePath $app -EmptyDirectory
-        if (Test-Path -LiteralPath $app) { $script:cleanupRemainders.Add('Program Files\TabletDisplay 中的未知文件或迁移备份') }
+        Remove-PurgePath $app -EmptyDirectory -TolerateInUse
+        if (Test-Path -LiteralPath $app) {
+            if (!(Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+                $script:cleanupRemainders.Add("安装目录 $app 已清空但正被资源管理器等窗口占用，关闭该目录窗口后即可删除")
+            } else {
+                $script:cleanupRemainders.Add("$app 中的未知文件或迁移备份")
+            }
+        }
     } elseif ($legacyUsesApp -or $appExists) {
         $script:cleanupRemainders.Add('旧版或未知安装仍引用产品目录；请先从旧版安装程序卸载并核对共用依赖')
     } else {

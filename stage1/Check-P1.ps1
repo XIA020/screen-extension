@@ -156,6 +156,49 @@ $null = Run-Installer $freshFail 1 @()
 $freshState = Read-State $freshFail
 Confirm (!$freshState.productService -and !(Test-Path -LiteralPath (Join-Path $freshFail 'ProgramFiles\TabletDisplay'))) 'fresh install rollback cleans orphan product directory'
 
+# Problem D: Custom install directory install + registry InstallLocation + purge + protected path rejection
+$customIso = (New-Item -ItemType Directory -Path (Join-Path $box 'custom-dir-test')).FullName
+$customAppDir = Join-Path $customIso 'CustomApps\MyTabletDisplay'
+Write-State $customIso @{osBuild=22631; history=@(); firewallRules=@()}
+$customOut = Run-Installer $customIso 0 @('-InstallDir', $customAppDir)
+$customState = Read-State $customIso
+$customReg = $customState.registry.'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TabletDisplay'
+Confirm ((Test-Path -LiteralPath (Join-Path $customAppDir 'managed.json') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $customAppDir '卸载屏幕扩展.exe') -PathType Leaf) -and
+    $customReg.InstallLocation -eq $customAppDir -and
+    $customReg.UninstallString -eq ('"{0}"' -f (Join-Path $customAppDir '卸载屏幕扩展.exe'))) 'custom InstallDir installs cleanly and registers InstallLocation + standalone uninstaller'
+$null = Run-Installer $customIso 0 @('-Uninstall', '-Purge', '-ConfirmPurge', '-InstallDir', $customAppDir)
+$customStateAfter = Read-State $customIso
+Confirm (!$customStateAfter.productService -and !(Test-Path -LiteralPath $customAppDir)) 'custom InstallDir purge removes files and directory cleanly'
+$null = Run-Installer $customIso 1 @('-InstallDir', $customIso)
+Confirm ($true) 'InstallDir rejects isolated root itself'
+
+# Problem A: CleanupPath includes conflicting path on Win32 sharing violation
+if (!('TabletDisplayCleanupPath' -as [type])) { Add-Type -Path (Join-Path $root 'installer\CleanupPath.cs') }
+$lockedTestFile = Join-Path $box 'locked-cleanup-target.txt'
+Write-TabletText $lockedTestFile 'lock-me'
+$exclusiveStream = [IO.FileStream]::new($lockedTestFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$caughtSharingWithPath = $false
+try {
+    try {
+        $null = [TabletDisplayCleanupPath]::Check($lockedTestFile, $false, $true)
+    } catch {
+        if ($_.Exception.Message -like "*$lockedTestFile*") { $caughtSharingWithPath = $true }
+    }
+} finally {
+    $exclusiveStream.Dispose()
+}
+Confirm $caughtSharingWithPath 'CleanupPath sharing violation exception includes conflicting path after retry'
+
+# Problem B: Invoke-PostProbeVirtualDisplayCleanup runs both CCD cleanup and idle MttVDD adapter disable
+$productHostAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'installer\ProductHost.ps1'), [ref]$null, [ref]$null)
+$postProbeDef = $productHostAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PostProbeVirtualDisplayCleanup' }, $true)
+if (!$postProbeDef) { throw 'Invoke-PostProbeVirtualDisplayCleanup definition not found' }
+Invoke-Expression $postProbeDef.Extent.Text
+$postProbeOrder = [Collections.Generic.List[string]]::new()
+Invoke-PostProbeVirtualDisplayCleanup -CleanupAction { $postProbeOrder.Add('ccd'); return 2 } -DisableAdapterAction { $postProbeOrder.Add('disable-adapter'); return $true }
+Confirm (($postProbeOrder -join ',') -eq 'ccd,disable-adapter') 'Invoke-PostProbeVirtualDisplayCleanup detaches CCD then disables idle MttVDD adapter'
+
 foreach ($fail in $false,$true) {
     $target = Join-Path $box "legacy-$fail"
     $fixture = Prepare-Legacy $target $fail

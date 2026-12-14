@@ -52,7 +52,7 @@ internal static class UninstallLauncher
             {
                 FileName = setupExe,
                 Arguments = "--purge" + (silent ? " --quiet" : ""),
-                WorkingDirectory = baseDir,
+                WorkingDirectory = Path.GetTempPath(),
                 UseShellExecute = false
             };
             Process.Start(start);

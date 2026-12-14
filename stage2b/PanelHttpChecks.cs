@@ -228,22 +228,25 @@ internal static class PanelHttpChecks
             scriptArgs == "-Stop -KeepDisplay" && scriptTimeout > 0 && scriptTimeout <= 15000 && slot1Polls >= 2,
             "Dispose disconnects slots 1 & 2, stops ordinary secondary host without -IfIdle, and cleans all virtual displays");
 
-        // 3. Full Dispose() with capture host audioEndpoint
+        // 3. Full Dispose() with capture host audioEndpoint + idle MttVDD adapter standby disable
         var captureScripts = new List<string>();
         int captureRemoveCalls = 0;
+        var adapterCalls = new List<bool>();
         var capturePanel = CreateExitFixturePanel(out sessions);
         capturePanel.HasSecondaryRuntimeFixture = () => true;
         capturePanel.SecondaryAudioEndpointFixture = () => "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
         capturePanel.HasPrimaryIdentityFixture = () => true;
         capturePanel.ExitScriptFixture = (args, timeout) => captureScripts.Add(args);
         capturePanel.RemoveOrphanedTargetsFixture = (retained, isProtected, recovery, expected) => { captureRemoveCalls++; return 1; };
+        capturePanel.MttAdapterTaskFixture = enable => { adapterCalls.Add(enable); return true; };
         capturePanel.Dispose();
         Assert(captureScripts.Count == 1 &&
             captureScripts[0].StartsWith("-StopCaptureOnExit -KeepDisplay -IdentityOwnerPid ", StringComparison.Ordinal) &&
             captureScripts[0].Contains(" -IdentityOwnerStarted ") &&
             !captureScripts[0].Contains("-IfIdle") &&
-            captureRemoveCalls == 1,
-            "Dispose stops capture host with -StopCaptureOnExit -KeepDisplay and owner args without -IfIdle");
+            captureRemoveCalls == 1 &&
+            adapterCalls.Count == 1 && !adapterCalls[0],
+            "Dispose stops capture host, cleans orphaned targets, and disables idle MttVDD adapter");
 
         // 4. Dispose() skips secondary script when absent and swallows cleanup exceptions
         int absentScripts = 0;
