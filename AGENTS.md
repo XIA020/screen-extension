@@ -9,5 +9,6 @@
 ## 文档约定
 
 - 开工前先读 `docs/SPEC.md` 与 `docs/PROGRESS.md`。
+- 实机验收严格遵循 `docs/ACCEPTANCE_SPEC.md`，以根目录 `verify_release.ps1` 为唯一增量验收脚本（只增不改）。
 - 完成一个可验收的小块后更新 `docs/PROGRESS.md`，并 `git commit`。
 - 对话尽量短，任务完成后可以关掉会话，靠这三份文档接续。
