@@ -1,6 +1,6 @@
 # 屏幕扩展 · 进度（PROGRESS）
 
-最后更新：2026-12-15（`XIA020/fix-v043-ccd87` 完成 v0.4.3 分辨率回弹/排列错误 87 修复、安装器 `TD_MTT_PIPE_UNAVAILABLE` 修复、控制台界面极简重构，以及 Windows + Android v12.13 双端应用内自动更新与异构复核整改；11 套 Windows 离线回归 + 75 项 Android 单测全绿）
+最后更新：2026-12-15（`XIA020/fix-v043-ccd87` 完成 v0.4.3 虚拟副屏 CCD 唤醒后分辨率无法应用修复（`47d0a3d`）、分辨率回弹/排列错误 87 修复、安装器 `TD_MTT_PIPE_UNAVAILABLE` 修复、控制台界面极简重构，以及 Windows + Android v12.13 双端应用内自动更新与异构复核整改；11 套 Windows 离线回归含 7 项新增分辨率单测 + 75 项 Android 单测全绿）
 
 ## 本周唯一主线
 
