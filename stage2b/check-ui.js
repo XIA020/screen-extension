@@ -19,9 +19,10 @@ const element = id => {
             replaceChildren(...children) { this.children = children; },
             append(...children) { this.children.push(...children); },
             setAttribute() {},
+            removeAttribute(name) { delete this[name]; },
             showModal() { this.open = true; },
-            close() { this.open = false; },
-            addEventListener(event, action) { this[event] = action; }
+            close() { this.open = false; this.onClose?.(); },
+            addEventListener(event, action) { this[event === 'close' ? 'onClose' : event] = action; }
         });
     }
     return elements.get(id);
@@ -47,13 +48,23 @@ const offered = {
         }
     });
     vm.runInContext(responseReader, context);
+    const previewStart = source.indexOf("const diagnosticDialog =");
+    vm.runInContext(source.slice(previewStart, start), context);
     vm.runInContext(source.slice(start, stop), context);
     await new Promise(setImmediate);
     assert.equal(element('release-details').open, false);
     assert.equal(element('release-status').textContent, '当前离线');
 
+    assert.match(source, /<dialog id="release-dialog" aria-labelledby="release-dialog-title">/);
+    element('diagnostic-dialog').open = true;
     pending = offered;
     await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog').open, false);
+    element('diagnostic-dialog').close();
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog').open, true);
+    assert.equal(element('release-dialog-version').textContent, '0.4.0 → 0.4.1');
+    assert.equal(element('release-dialog-notes').textContent, offered.notes);
     assert.equal(element('release-details').open, true);
     assert.equal(element('release-offer').hidden, false);
     assert.equal(element('release-notes').textContent, offered.notes);
@@ -63,30 +74,72 @@ const offered = {
     pending = {...offered, remind: false};
     await element('release-defer').click();
     assert.equal(element('release-details').open, false);
+    assert.equal(element('release-dialog').open, false);
     assert.equal(element('release-offer').hidden, true);
     assert.equal(requests.at(-1).options.method, 'POST');
     assert.match(requests.at(-1).url, /update\/defer\?version=0\.4\.1/);
 
-    pending = offered;
+    pending = {...offered, state: 'checking', busy: true, canApply: false};
     await element('release-check').click();
+    assert.equal(element('release-dialog').open, false);
+    pending = offered;
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog').open, true);
     assert.equal(element('release-details').open, true);
     assert.equal(element('release-offer').hidden, false);
 
-    pending = {...offered, state: 'waiting-stream', message: '已校验，等待串流结束后覆盖安装'};
+    pending = {...offered, remind: false};
+    await element('release-dialog-defer').click();
+    assert.equal(element('release-dialog').open, false);
+    assert.equal(element('release-details').open, false);
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(requests.at(-1).url, /update\/defer\?version=0\.4\.1/);
+    pending = offered;
+    await element('release-check').click();
+    pending = {...offered, remind: false, ignored: true};
+    await element('release-dialog-ignore').click();
+    assert.equal(element('release-dialog').open, false);
+    assert.equal(element('release-details').open, false);
+    assert.equal(requests.at(-1).options.method, 'POST');
+    assert.match(requests.at(-1).url, /update\/ignore\?version=0\.4\.1/);
+    pending = offered;
+    await element('release-check').click();
+    assert.equal(element('release-dialog').open, true);
+    element('release-dialog-close').click();
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog').open, false);
+    pending = {...offered, state: 'downloading', busy: true, canApply: false,
+        message: '正在下载', received: 1048576, total: 4194304};
     await element('release-apply').click();
+    assert.equal(element('release-dialog').open, true);
+    assert.equal(element('release-dialog-progress').hidden, false);
+    assert.equal(element('release-dialog-progress').value, 25);
+    assert.match(element('release-dialog-status').textContent, /25%.*1\.0 MB \/ 4\.0 MB/);
+    assert.equal(element('release-dialog-apply').disabled, true);
+    pending.received *= 2;
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog-progress').value, 50);
+    pending = {...pending, state: 'verifying', message: '正在校验'};
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog-progress').hidden, false);
+    assert.equal(element('release-dialog-progress').value, undefined);
+    pending = {...offered, state: 'waiting-stream', message: '已校验，等待串流结束后覆盖安装'};
+    await vm.runInContext('readRelease()', context);
+    assert.equal(element('release-dialog-apply').textContent, '继续安装');
+    await element('release-dialog-apply').click();
     assert.match(requests.at(-1).url, /update\/apply\?version=0\.4\.1/);
     assert.equal(element('release-apply').textContent, '继续安装');
     assert.match(element('release-status').textContent, /等待串流结束/);
-    pending = {...offered, newVersion: '0.4.1-beta.2', currentVersion: '0.4.1-beta.1', currentChannel: 'beta'};
+    console.log('PASS release dialog opens and renders text, tracks download progress, and supports defer, ignore and manual checks');
+    pending = {...offered, newVersion: '0.4.1-beta.2', currentVersion: '0.4.1-beta.1', currentChannel: 'beta', offerChannel: 'beta'};
     await element('release-check-beta').click();
     assert.equal(requests.at(-1).options.method, 'POST');
     assert.match(requests.at(-1).url, /update\/check-beta\?/);
     assert.match(element('release-version').textContent, /0\.4\.1-beta\.1.*内测/);
     assert.match(element('release-target').textContent, /0\.4\.1-beta\.2/);
+    assert.equal(element('release-dialog-title').textContent, '发现内测新版本');
     console.log('PASS beta check requires a separate button and displays beta channel and version');
-    const previewStart = source.indexOf("const diagnosticDialog =");
     requests.length = 0;
-    vm.runInContext(source.slice(previewStart, start), context);
     assert.equal(requests.length, 0);
     const raw = '{"note":"<b>反馈</b>","payload":{}}';
     pending = {preview: {IsValid: true, Json: raw, Utf8ByteCount: Buffer.byteLength(raw)}, ticket: 'once'};
@@ -242,20 +295,19 @@ const offered = {
         source.indexOf('function updateCards()')), devices);
     const fresh = '控制台会话已失效，请关闭旧页面并从系统托盘重新打开控制面板';
     const incomplete = '控制台未返回完整的连接结果，请先查看设备连接状态，再重试';
+    // Verify simplified layout: single upload feedback button, merged scan button, dedicated plugins tab
+    assert.ok(!source.includes('id="diagnostics-download"'), 'local diagnostic download button removed');
+    assert.ok(!source.includes('id="feedback-preview"'), 'separate feedback preview button removed');
+    assert.ok(source.includes('id="diagnostics-upload"'), 'single diagnostic upload button kept');
+    assert.ok(!source.includes('id="scan-usb"'), 'separate USB scan button merged');
+    assert.ok(source.includes('data-tab="plugins"') && source.includes('id="plugins"'), 'plugins tab present');
+    assert.ok(source.includes('id="plugin-mic"') && source.includes('id="plugin-camera"'), 'mic and camera plugins grouped under plugins tab');
+    console.log('PASS simplified UI keeps single feedback upload, merged scan button, and dedicated plugins tab');
+
     reply = new Response(null, {status:200});
     await element('scan-devices').onclick();
     assert.match(element('scan-status').textContent, /TD_PANEL_EMPTY/);
-    let copied = '';
-    devices.navigator = {clipboard:{writeText:async text => { copied = text; }}};
-    vm.runInContext(source.slice(source.indexOf("byId('feedback-preview').addEventListener"),
-        source.indexOf("byId('diagnostics-download').addEventListener")), devices);
-    element('feedback-preview').click();
-    assert.equal(copied, '');
-    await element('feedback-copy').click();
-    assert.equal(copied, element('feedback-summary').textContent);
-    assert.equal(JSON.parse(copied).error.operation, '扫描');
-    assert.doesNotMatch(copied, /fixture-secret|REDMI|devices\/scan/);
-    console.log('PASS scan empty response and local redacted copy after preview');
+    console.log('PASS merged scan empty response reports TD_PANEL_EMPTY');
     const failureCases = [
         ...[403, 500, 400, 204, 200].map(status =>
             ['empty ' + status, new Response(null, {status}), status === 403 ? fresh : incomplete, 'empty']),

@@ -354,9 +354,9 @@ namespace TabletDisplay
                 }))));
             }
 
-            internal bool RemoveTargets(HashSet<string> keys, Func<bool> canApply)
+            internal bool RemoveTargets(HashSet<string> keys, Func<bool> canApply, bool persist = true)
             {
-                return RemoveTargetsCore(keys, canApply, SetDisplayConfig, () => new DesktopLayout(), Invalidate);
+                return RemoveTargetsCore(keys, canApply, SetDisplayConfig, () => new DesktopLayout(), Invalidate, persist);
             }
 
             internal bool RemoveTargetsCore(
@@ -364,7 +364,7 @@ namespace TabletDisplay
                 Func<bool> canApply,
                 Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
                 Func<DesktopLayout> readAfter,
-                Action invalidate)
+                Action invalidate, bool persist = true)
             {
                 if (keys == null || keys.Count == 0) return false;
                 var physicalTargets = Targets.Where(target => !target.Mtt && !target.OtherVirtual).ToArray();
@@ -399,8 +399,8 @@ namespace TabletDisplay
                     var applyPaths = (DisplayPath[])candidate.Paths.Clone();
                     var applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
                     int applyResult = setConfig((uint)applyPaths.Length, applyPaths,
-                        (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply | SaveToDatabase);
-                    if (applyResult != 0 && candidate.IsFallback)
+                        (uint)candidate.Modes.Length, applyModes, candidate.BaseFlags | Apply | (persist ? SaveToDatabase : 0));
+                    if (applyResult != 0 && candidate.IsFallback && persist)
                     {
                         applyPaths = (DisplayPath[])candidate.Paths.Clone();
                         applyModes = candidate.Modes.Length == 0 ? null : (Mode[])candidate.Modes.Clone();
@@ -506,6 +506,14 @@ namespace TabletDisplay
 
                 bool canUnpackAll = retained.Length > 0;
                 var unpacked = (DisplayPath[])retained.Clone();
+                var standardModes = new List<Mode>();
+                var standardIndexes = new uint[modes.Length];
+                for (int i = 0; i < modes.Length; i++)
+                {
+                    if (modes[i].Type == DesktopImageMode) continue;
+                    standardIndexes[i] = (uint)standardModes.Count;
+                    standardModes.Add(modes[i]);
+                }
                 for (int i = 0; i < unpacked.Length; i++)
                 {
                     uint sIdx = SourceIndex(unpacked[i], modes);
@@ -516,15 +524,15 @@ namespace TabletDisplay
                         break;
                     }
                     unpacked[i].Flags &= ~VirtualPath;
-                    unpacked[i].Source.Mode = sIdx;
-                    unpacked[i].Target.Mode = tIdx;
+                    unpacked[i].Source.Mode = standardIndexes[sIdx];
+                    unpacked[i].Target.Mode = standardIndexes[tIdx];
                 }
                 if (canUnpackAll)
                 {
                     // 3. 解包为标准非虚拟索引且仍不启用 AllowChanges。
                     list.Add(new RemovalCandidate {
                         Paths = unpacked,
-                        Modes = (Mode[])modes.Clone(),
+                        Modes = standardModes.ToArray(),
                         BaseFlags = Supplied,
                         IsFallback = true
                     });
@@ -542,7 +550,7 @@ namespace TabletDisplay
                 {
                     list.Add(new RemovalCandidate {
                         Paths = (DisplayPath[])unpacked.Clone(),
-                        Modes = (Mode[])modes.Clone(),
+                        Modes = standardModes.ToArray(),
                         BaseFlags = Supplied | AllowChanges,
                         IsFallback = true
                     });
@@ -570,6 +578,15 @@ namespace TabletDisplay
             {
                 if (positions.Count == 0) return 0;
                 if (ReadDesktopLayout(true).Generation != Generation) return InsufficientBuffer;
+                return ApplyPositionsCore(positions, SetDisplayConfig, Invalidate);
+            }
+
+            internal int ApplyPositionsCore(
+                IDictionary<string, Tuple<int, int>> positions,
+                Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
+                Action invalidate)
+            {
+                if (positions == null || positions.Count == 0) return 0;
                 var updated = (Mode[])modes.Clone();
                 foreach (var position in positions)
                 {
@@ -579,12 +596,100 @@ namespace TabletDisplay
                         updated[index].Y = position.Value.Item2;
                     }
                 }
-                uint pathCount = (uint)paths.Length, modeCount = (uint)updated.Length;
-                int result = SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Validate | SetVirtual);
-                result = result != 0 ? result :
-                    SetDisplayConfig(pathCount, paths, modeCount, updated, Supplied | Apply | SaveToDatabase | SetVirtual);
-                Invalidate();
-                return result;
+                var candidates = BuildPositionCandidates(paths, updated);
+                int lastError = 87;
+                foreach (var candidate in candidates)
+                {
+                    var validatePaths = (DisplayPath[])candidate.Paths.Clone();
+                    var validateModes = (Mode[])candidate.Modes.Clone();
+                    int validateResult = setConfig((uint)validatePaths.Length, validatePaths,
+                        (uint)validateModes.Length, validateModes, candidate.BaseFlags | Validate);
+                    if (validateResult != 0)
+                    {
+                        lastError = validateResult;
+                        continue;
+                    }
+                    var applyPaths = (DisplayPath[])candidate.Paths.Clone();
+                    var applyModes = (Mode[])candidate.Modes.Clone();
+                    int applyResult = setConfig((uint)applyPaths.Length, applyPaths,
+                        (uint)applyModes.Length, applyModes, candidate.BaseFlags | Apply | SaveToDatabase);
+                    if (applyResult != 0)
+                    {
+                        lastError = applyResult;
+                        continue;
+                    }
+                    if (invalidate != null) invalidate();
+                    return 0;
+                }
+                if (invalidate != null) invalidate();
+                return lastError;
+            }
+
+            private static List<RemovalCandidate> BuildPositionCandidates(DisplayPath[] currentPaths, Mode[] updatedModes)
+            {
+                var list = new List<RemovalCandidate>
+                {
+                    new RemovalCandidate {
+                        Paths = (DisplayPath[])currentPaths.Clone(),
+                        Modes = (Mode[])updatedModes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = false
+                    }
+                };
+
+                bool anyPackedNormalized = false;
+                var virtualNormalized = (DisplayPath[])currentPaths.Clone();
+                for (int i = 0; i < virtualNormalized.Length; i++)
+                {
+                    if (IsPackedWithoutVirtualFlag(virtualNormalized[i], updatedModes))
+                    {
+                        virtualNormalized[i].Flags |= VirtualPath;
+                        anyPackedNormalized = true;
+                    }
+                }
+                if (anyPackedNormalized)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = virtualNormalized,
+                        Modes = (Mode[])updatedModes.Clone(),
+                        BaseFlags = Supplied | SetVirtual,
+                        IsFallback = true
+                    });
+                }
+
+                bool canUnpackAll = currentPaths.Length > 0;
+                var unpacked = (DisplayPath[])currentPaths.Clone();
+                var standardModes = new List<Mode>();
+                var standardIndexes = new uint[updatedModes.Length];
+                for (int i = 0; i < updatedModes.Length; i++)
+                {
+                    if (updatedModes[i].Type == DesktopImageMode) continue;
+                    standardIndexes[i] = (uint)standardModes.Count;
+                    standardModes.Add(updatedModes[i]);
+                }
+                for (int i = 0; i < unpacked.Length; i++)
+                {
+                    uint sIdx = SourceIndex(unpacked[i], updatedModes);
+                    uint tIdx = TargetIndex(unpacked[i], updatedModes);
+                    if (sIdx == InvalidMode || tIdx == InvalidMode)
+                    {
+                        canUnpackAll = false;
+                        break;
+                    }
+                    unpacked[i].Flags &= ~VirtualPath;
+                    unpacked[i].Source.Mode = standardIndexes[sIdx];
+                    unpacked[i].Target.Mode = standardIndexes[tIdx];
+                }
+                if (canUnpackAll)
+                {
+                    list.Add(new RemovalCandidate {
+                        Paths = unpacked,
+                        Modes = standardModes.ToArray(),
+                        BaseFlags = Supplied,
+                        IsFallback = true
+                    });
+                }
+                return list;
             }
         }
 
@@ -605,9 +710,15 @@ namespace TabletDisplay
             if (result != 0) throw new Win32Exception(result);
         }
 
+        internal delegate DisplayPath[] ReadConfig(uint flags, out Mode[] modes);
+
         private static DisplayPath[] Read(uint flags, out Mode[] modes)
         {
-            flags |= QueryVirtual;
+            return Query(flags | QueryVirtual, out modes);
+        }
+
+        private static DisplayPath[] Query(uint flags, out Mode[] modes)
+        {
             for (int retry = 0; retry < 4; retry++)
             {
                 uint pathCount, modeCount;
@@ -677,6 +788,15 @@ namespace TabletDisplay
             return resolved == null ? null : resolved.SourceName;
         }
 
+        public static string MttTargetDevicePath(string target)
+        {
+            if (string.IsNullOrEmpty(target)) return null;
+            Mode[] unused;
+            var options = Read(AllPaths, out unused).Where(path => MatchesTarget(path.Target, target) &&
+                MatchesVirtualTarget(path.Target, true)).GroupBy(path => TargetKey(path.Target)).Take(2).ToArray();
+            return options.Length == 1 ? ReadTargetName(options[0].First().Target).DevicePath : null;
+        }
+
         public static string CanonicalTarget(string target)
         {
             var resolved = ReadDesktopLayout().FindTarget(target);
@@ -699,19 +819,6 @@ namespace TabletDisplay
         {
             return string.Equals(TargetKey(target), key, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(ReadTargetName(target).DevicePath, key, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool Change(IList<DisplayPath> paths, Mode[] modes, Func<bool> canApply = null, bool persistExact = false)
-        {
-            var copy = paths.ToArray();
-            uint count = (uint)copy.Length, modeCount = (uint)modes.Length;
-            // Orphan cleanup preserves the supplied modes and saves only the validated topology.
-            uint flags = Supplied | SetVirtual | (persistExact ? 0 : AllowChanges);
-            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Validate));
-            if (canApply != null && !canApply()) return false;
-            Check(SetDisplayConfig(count, copy, modeCount, modes, flags | Apply | (persistExact ? SaveToDatabase : 0)));
-            Invalidate();
-            return true;
         }
 
         public static string EnableUnusedMtt()
@@ -746,17 +853,95 @@ namespace TabletDisplay
                 if (retained.Any(path => path.Source.Adapter == option.Source.Adapter && path.Source.Id == option.Source.Id))
                     continue;
 
-                var candidate = option;
-                candidate.Flags |= Active;
-                candidate.Source.Mode = candidate.Target.Mode = InvalidMode;
-                Change(retained.Concat(new[] { candidate }).ToArray(), modes);
-                var current = Read(ActivePaths, out unused);
-                foreach (var path in current)
-                {
-                    if (SameTarget(path.Target, candidate.Target)) return DisplayName(path.Source);
-                }
-                return null;
+                return EnableVirtualCore(retained, modes, option, Query, SetDisplayConfig, DisplayName, Invalidate);
             }
+            return null;
+        }
+
+        internal static string EnableVirtualCore(DisplayPath[] retained, Mode[] modes, DisplayPath option,
+            ReadConfig query, Func<uint, DisplayPath[], uint, Mode[], uint, int> setConfig,
+            Func<Source, string> displayName, Action invalidate)
+        {
+            var paths = WithEnabledTarget(retained, option);
+            const uint virtualFlags = Supplied | SetVirtual | AllowChanges;
+            int error = setConfig((uint)paths.Length, paths, (uint)modes.Length, modes, virtualFlags | Validate);
+            Mode[] unused;
+            if (error == 0)
+            {
+                Check(setConfig((uint)paths.Length, paths, (uint)modes.Length, modes, virtualFlags | Apply));
+                invalidate();
+                return FindEnabledDisplay(query(ActivePaths | QueryVirtual, out unused), option.Target, displayName);
+            }
+
+            Mode[] originalModes;
+            var original = query(ActivePaths, out originalModes);
+            var standardRetained = original.Where(path => !SameTarget(path.Target, option.Target)).ToArray();
+            // Every previously active target other than the one being enabled must survive.
+            // Preserve any additional paths observed by the fresh, standard query as well.
+            if (!ContainsActiveTargets(standardRetained, retained))
+                throw new InvalidOperationException("显示拓扑已变化，已中止启用虚拟副屏。");
+
+            var standardOptions = query(AllPaths, out unused).Where(path =>
+                path.Target.Available != 0 && SameTarget(path.Target, option.Target) &&
+                !standardRetained.Any(keep => keep.Source.Adapter == path.Source.Adapter && keep.Source.Id == path.Source.Id))
+                .ToArray();
+            if (standardOptions.Length == 0) throw new Win32Exception(error);
+            paths = WithEnabledTarget(standardRetained, standardOptions[0]);
+            const uint standardFlags = Supplied | AllowChanges;
+            Check(setConfig((uint)paths.Length, paths, (uint)originalModes.Length, originalModes, standardFlags | Validate));
+
+            Mode[] latestModes;
+            var latest = query(ActivePaths, out latestModes);
+            if (!latest.SequenceEqual(original) || !latestModes.SequenceEqual(originalModes))
+                throw new InvalidOperationException("校验后显示拓扑已变化，已中止启用虚拟副屏。");
+
+            try
+            {
+                Check(setConfig((uint)paths.Length, paths, (uint)originalModes.Length, originalModes, standardFlags | Apply));
+                invalidate();
+                var current = query(ActivePaths, out unused);
+                string display = FindEnabledDisplay(current, option.Target, displayName);
+                if (!ContainsActiveTargets(current, standardRetained) || string.IsNullOrEmpty(display))
+                    throw new InvalidOperationException("应用后未检测到全部保留的显示器或目标虚拟副屏。");
+                return display;
+            }
+            catch (Exception errorAfterApply)
+            {
+                try
+                {
+                    int restore = setConfig((uint)original.Length, original, (uint)originalModes.Length, originalModes, Supplied | Apply);
+                    if (restore != 0)
+                        Check(setConfig((uint)original.Length, original, (uint)originalModes.Length, originalModes, standardFlags | Apply));
+                    if (!ContainsActiveTargets(query(ActivePaths, out unused), original))
+                        throw new InvalidOperationException("恢复后仍有显示器缺失。");
+                }
+                catch (Exception restoreError)
+                {
+                    throw new InvalidOperationException("启用虚拟副屏失败，且未能恢复原显示拓扑。",
+                        new AggregateException(errorAfterApply, restoreError));
+                }
+                finally { invalidate(); }
+                throw;
+            }
+        }
+
+        private static DisplayPath[] WithEnabledTarget(DisplayPath[] retained, DisplayPath option)
+        {
+            option.Flags |= Active;
+            option.Source.Mode = option.Target.Mode = InvalidMode;
+            return retained.Concat(new[] { option }).ToArray();
+        }
+
+        private static bool ContainsActiveTargets(DisplayPath[] current, DisplayPath[] required)
+        {
+            return required.All(keep => current.Any(path =>
+                (path.Flags & Active) != 0 && SameTarget(path.Target, keep.Target)));
+        }
+
+        private static string FindEnabledDisplay(DisplayPath[] paths, Target target, Func<Source, string> displayName)
+        {
+            foreach (var path in paths)
+                if ((path.Flags & Active) != 0 && SameTarget(path.Target, target)) return displayName(path.Source);
             return null;
         }
 
@@ -872,8 +1057,9 @@ namespace TabletDisplay
         {
             var retained = WithoutTarget(active, path => TargetKey(path.Target), TargetKey(removed.Target));
             if (!CanDisableTarget(retained, modes, removed)) return false;
-            Change(retained, modes);
-            return true;
+            var layout = new DesktopLayout(active, modes, DisplayName, ReadTargetName, ReadHdr);
+            var keys = new HashSet<string>(StringComparer.Ordinal) { TargetKey(removed.Target) };
+            return layout.RemoveTargets(keys, () => new DesktopLayout().Revision == layout.Revision, persist: false);
         }
 
         internal static bool CanDisableTarget(DisplayPath[] retained, Mode[] modes, DisplayPath removed)

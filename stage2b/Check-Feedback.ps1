@@ -28,6 +28,12 @@ try { Initialize-MttTargets {0} { $script:attempts++; throw [TimeoutException]::
 catch { Confirm ($script:attempts -eq 3 -and $_ -match 'TD_MTT_PIPE_UNAVAILABLE') 'bounded pipe retry' }
 try { Initialize-MttTargets {1} {} {}; throw 'missing failure' }
 catch { Confirm ($_ -match 'TD_MTT_TARGETS_MISSING') 'missing target' }
+$script:fallbackCount = 1
+$script:fallbackRan = $false
+Initialize-MttTargets { $script:fallbackCount } { throw [TimeoutException]::new() } {} -MaxAttempts 2 -Fallback { $script:fallbackRan = $true; $script:fallbackCount = 2 }
+Confirm ($script:fallbackRan -and $script:fallbackCount -eq 2) 'pipe timeout recovers via config/adapter fallback'
+try { Initialize-MttTargets {1} { throw [TimeoutException]::new() } {} -MaxAttempts 2 -Fallback {} -Detail { 'targets=1,dev=1,state=Error:52' }; throw 'missing detail failure' }
+catch { Confirm ($_ -match 'TD_MTT_PIPE_UNAVAILABLE' -and $_ -match 'state=Error:52') 'pipe unavailable includes sanitized device detail' }
 $purge = @('-Uninstall','-Purge','-ConfirmPurge')
 foreach ($case in 'clean','upgradePurge','upgradePurgeRetain','upgradePurgeLink','ghostDisplay','retain','restart','failure','forged','junction','occupied','shared','legacy','prototype','ordinary','replaced','mismatch','late','audio','vddRewrite','vddLegacyRecord','vddUnknownFile','vddUserEdit','vddOptionsEdit','foreignClass','hardlink','orphan','abnormal') {
     $box = (New-Item -ItemType Directory -Path (Join-Path $lab $case)).FullName

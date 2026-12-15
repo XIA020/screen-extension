@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Sha256,[string]$Version='0.4.2')
+param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Sha256,[Alias('ExpectedVersion')][string]$Version='0.4.3')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $lab = (New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot ('artifacts\updater-' + [guid]::NewGuid().ToString('N')))).FullName

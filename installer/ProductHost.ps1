@@ -183,24 +183,43 @@ function Wait-ProductHost([int]$Port, [string]$Certificate) {
     throw '独立串流服务健康检查失败。'
 }
 
-function Disable-IdleMttAdapter {
-    if ($isolatedBase) { return $false }
-    try {
-        $adapters = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
-            Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
-        if ($adapters.Count -ne 1) { return $false }
-        if ($adapters[0].Status -ne 'OK') { return $true }
-        $exit = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/disable-device "{0}"' -f $adapters[0].InstanceId) @(0, 3010)
-        return ($exit -eq 0 -or $exit -eq 3010)
-    } catch {
-        Write-Warning "安装探测完成后未能将空闲虚拟显卡切换为待机状态：$($_.Exception.Message)"
-        return $false
+function Resolve-MttAdapterInstance([string]$PrimaryTarget) {
+    $adapters = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction Stop |
+        Where-Object { $_.InstanceId -match '^ROOT\\MTTVDD\\[0-9A-F]{4}$' })
+    if ($PrimaryTarget -match '^[0-9A-F]{16}:\d+$') {
+        try {
+            if (!('TabletDisplay.DisplayPaths' -as [type])) {
+                Add-Type -Path (Join-Path $app 'DisplayPaths.cs')
+            }
+            $PrimaryTarget = [TabletDisplay.DisplayPaths]::MttTargetDevicePath($PrimaryTarget)
+        }
+        catch { $PrimaryTarget = $null }
     }
+    if ($PrimaryTarget -match '^\\\\\?\\(DISPLAY#[^#]+#[^#]+)#\{[0-9a-f-]+\}$') {
+        $monitor = $Matches[1].Replace('#','\')
+        $seen = @{}
+        while ($monitor -and !$seen.ContainsKey($monitor)) {
+            $seen[$monitor] = $true
+            if ($monitor -in $adapters.InstanceId) { return $monitor }
+            $parent = @(Get-PnpDeviceProperty -InstanceId $monitor -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue)
+            if ($parent.Count -ne 1) { break }
+            $monitor = [string]$parent[0].Data
+        }
+    }
+    if ($adapters.Count -eq 1 -and $adapters[0].Status -eq 'OK') { return $adapters[0].InstanceId }
+    Write-Warning '无法唯一确定绑定的 MttVDD 适配器，跳过更新唤醒计划任务和停用适配器。'
+}
+
+function Disable-IdleMttAdapter([string]$AdapterInstanceId) {
+    if ($isolatedBase -or $AdapterInstanceId -notmatch '^ROOT\\MTTVDD\\[0-9A-F]{4}$') { return $false }
+    $exit = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/disable-device "{0}"' -f $AdapterInstanceId) @(0, 3010)
+    return ($exit -eq 0 -or $exit -eq 3010)
 }
 
 function Invoke-PostProbeVirtualDisplayCleanup(
     [scriptblock]$CleanupAction = { [TabletDisplay.DisplayPaths]::RemoveOrphanedTargets($null, { $false }, $null, $null) },
-    [scriptblock]$DisableAdapterAction = { Disable-IdleMttAdapter }) {
+    [scriptblock]$DisableAdapterAction = { param($instanceId) Disable-IdleMttAdapter $instanceId },
+    [string]$AdapterInstanceId = $postProbeMttAdapter) {
     try {
         $removed = & $CleanupAction
         if ($removed -gt 0) {
@@ -209,16 +228,16 @@ function Invoke-PostProbeVirtualDisplayCleanup(
     } catch {
         Write-Warning "安装探测完成后未能自动关闭临时虚拟扩展屏：$($_.Exception.Message)"
     }
-    if ($DisableAdapterAction) {
+    if ($AdapterInstanceId -and $DisableAdapterAction) {
         try {
-            $null = & $DisableAdapterAction
+            $null = & $DisableAdapterAction $AdapterInstanceId
         } catch {
             Write-Warning "安装探测完成后未能停用空闲虚拟显卡：$($_.Exception.Message)"
         }
     }
 }
 
-function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) {
+function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile, [scriptblock]$RegisterDisplayTasks) {
     if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
         Write-SetupProgress 50 '正在配置独立串流服务与安全凭据…'
     }
@@ -330,10 +349,6 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
             }
             Wait-ProductHost $Plan.Primary $certificate
         }
-        if ($probedVirtualDisplay -and !$isolatedBase -and (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue)) {
-            Write-SetupProgress 76 '正在自动关闭安装探测临时虚拟屏…'
-        }
-        if ($probedVirtualDisplay -and !$isolatedBase) { Invoke-PostProbeVirtualDisplayCleanup }
         if (Get-Command Write-SetupProgress -ErrorAction SilentlyContinue) {
             Write-SetupProgress 80 '正在配置防火墙规则并写入运行配置…'
         }
@@ -342,6 +357,9 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
         $profile = @{sunshineConfig=$configFile; sunshineCertificate=$certificate; primaryDisplayId=$displayId; primaryTarget=$primaryTarget
             primaryPort=[string]$Plan.Primary; secondaryPort=[string]$Plan.Secondary; serviceName=$script:ProductServiceName
             supportLevel=$Platform; isolationMode=$Plan.Isolation }
+        # Only an adapter with both tasks registered can be put on standby.
+        $postProbeMttAdapter = if ($RegisterDisplayTasks) { & $RegisterDisplayTasks $primaryTarget }
+        if ($RegisterDisplayTasks) { $profile.mttTasksReady = if ($postProbeMttAdapter) { '1' } else { '0' } }
         $profileChanged = $true
         Write-TabletText $profileFile ($profile | ConvertTo-Json -Compress)
         if ($Legacy) {
@@ -349,6 +367,7 @@ function Invoke-ProductHostInstall($Plan, $Platform, $Legacy, $PreviousProfile) 
             $record.Phase = 'committed'
             Write-TabletText $journal ($record | ConvertTo-Json -Compress)
         }
+        if ($probedVirtualDisplay -and !$isolatedBase) { Invoke-PostProbeVirtualDisplayCleanup }
     } catch {
         $failure = $_
         if ($touched) {

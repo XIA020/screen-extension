@@ -29,13 +29,29 @@
 | Windows 10 1903/1909（Build 18362–19040），原生 x64 | 默认拦截，可用 `--allow-experimental-win10` 试用基础模式 |
 | Build 低于 18362，或原生 x86、ARM64 | 不支持 |
 
-虚拟摄像头仅支持 Windows 11 x64。Windows v0.4.2 对应安卓 12.12（325），支持隔离主路端口组 `48989/50989/52989`。
+虚拟摄像头仅支持 Windows 11 x64。Windows v0.4.3 对应安卓 12.13（326），支持隔离主路端口组 `48989/50989/52989`。
 
 ## 更新
 
-控制台启动后会在后台检查正式版，也可点「检查更新」查看当前版本和检查状态。发现兼容新版时，可查看更新说明并选择「更新」或「稍后」。确认后才下载并校验。串流期间可完成下载和校验，待两路串流都结束后点「继续安装」。原地更新保留配对、配置和已安装的摄像头组件。Android 端须覆盖安装同签名 APK，以保留配对和数据。
+Windows 控制台与 Android 扩展端（12.13 起）均支持应用内自动检查更新，默认优先读取个人项目站主源 `https://dl.xcbkyd.top/files/screen-extension/latest.json`，主源不可达时自动静默回退 GitHub Releases：
 
-Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.2`，附带 `TabletDisplay-Setup.exe` 或 `TabletDisplay-Setup-win-x64.exe` 以及同一发行的 `SHA256SUMS.txt`。发版前将 `AppVersion.cs` 调整为对应版本，再构建 Windows 安装包。
+- **Windows 控制台**：启动后后台检查正式版，发现兼容新版时弹出托盘气泡与居中更新弹窗（显示版本、发布日期、更新说明，支持「立即更新 / 稍后提醒 / 忽略此版本」与实时下载进度条）；手动点击「检查正式版 / 手动检查内测版」可随时复查。下载并核验 `SHA-256` 与安装包签名后原地覆盖升级，串流期间自动延后至串流结束后点击「继续安装」，保留配对、配置和已安装的摄像头组件。
+- **Android 扩展端（12.13+）**：在应用首页低频静默检查（每 12 小时一次，串流期间绝不弹窗），也支持点击首页右下角版本号或设置页「检查更新」手动触发。发现新版后弹出更新对话框（支持「立即更新 / 稍后再说 / 忽略此版本」），确认后应用内下载并强制核验 `SHA-256`，随后调起系统安装界面完成同签名覆盖升级（首次需按引导授权「允许来自此来源的应用」），保留配对记录与设置。12.12 及更早版本需先手动覆盖安装一次 12.13 后方可享受后续自动弹窗更新。
+
+正式版清单与文件布局（先上传 `/files/screen-extension/<version>/` 目录内的 `TabletDisplay-Setup.exe`、`TabletDisplay-Android-<ver>.apk`、`SHA256SUMS.txt`，再更新 `latest.json`）：
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "v0.4.3",
+  "publishedAt": "2026-12-15T00:00:00Z",
+  "notes": "更新说明",
+  "windows": { "asset": "TabletDisplay-Setup.exe", "sha256": "<64位十六进制>" },
+  "android": { "versionName": "12.13", "versionCode": 326, "asset": "TabletDisplay-Android-12.13.apk", "sha256": "<64位十六进制>" }
+}
+```
+
+Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.3`，附带 `TabletDisplay-Setup.exe` 或 `TabletDisplay-Setup-win-x64.exe`、`TabletDisplay-Android-12.13.apk` 以及同一发行的 `SHA256SUMS.txt`。发版前将 `AppVersion.cs` 与 `tablet-client/app/build.gradle` 调整为对应版本，再分别构建双端安装包。
 
 ## 卸载和反馈
 

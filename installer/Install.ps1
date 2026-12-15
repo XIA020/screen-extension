@@ -970,7 +970,18 @@ function Enable-SecondDisplayPorts([string]$Executable, [switch]$ForceUpdate) {
     }
 }
 
-function Install-SecondDisplayTasks {
+function Assert-SecondDisplayTaskOwnership([string]$TaskName, [object[]]$Registered, [string]$Tool) {
+    if (!$Registered.Count) { return }
+    $actions = @($Registered[0].Actions)
+    $execute = if ($actions.Count -eq 1) { ([string]$actions[0].Execute).Trim('"') }
+    if ($Registered.Count -ne 1 -or !$execute -or
+        [IO.Path]::GetFileName($execute) -ine 'VirtualAdapterTask.exe' -or
+        ($existingManagedDir -and $existingManagedDir -ine (Split-Path -Parent $Tool))) {
+        throw "同名计划任务由其他程序使用：$TaskName"
+    }
+}
+
+function Install-SecondDisplayTasks([string]$PrimaryTarget) {
     if ($isolatedBase) {
         $state = Read-StandinState
         if (!$state) { $state = [pscustomobject]@{} }
@@ -989,24 +1000,45 @@ function Install-SecondDisplayTasks {
         Add-StandinHistory 'Install-SecondDisplayTasks'
         return
     }
-    $adapter = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
-    if ($adapter.Count -ne 1) { return }
+    $adapter = Resolve-MttAdapterInstance $PrimaryTarget
+    if (!$adapter) { return }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Highest
+    $tool = Join-Path $app 'VirtualAdapterTask.exe'
+    $previous = @{}
+    foreach ($verb in 'Enable','Disable') {
+        $taskName = "TabletDisplay-SecondDisplay-$verb"
+        $registered = @(Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue)
+        Assert-SecondDisplayTaskOwnership $taskName $registered $tool
+        if ($registered.Count) { $previous[$taskName] = $registered[0] }
+    }
     Assert-RegularPath $app
     $null = New-Item -Path $app -ItemType Directory -Force
-    $tool = Join-Path $app 'VirtualAdapterTask.exe'
     Assert-RegularPath $tool
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VirtualAdapterTask.exe') -Destination $tool -Force
-    foreach ($verb in 'Enable','Disable') {
-        $registered = @(Get-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -TaskPath '\' -ErrorAction SilentlyContinue)
-        if ($registered.Count -and (@($registered[0].Actions).Count -ne 1 -or
-            ([string]$registered[0].Actions[0].Execute).Trim('"') -ne $tool)) {
-            throw "同名计划任务由其他程序使用：TabletDisplay-SecondDisplay-$verb"
+    $updated = @()
+    try {
+        foreach ($verb in 'Enable','Disable') {
+            $taskName = "TabletDisplay-SecondDisplay-$verb"
+            $action = New-ScheduledTaskAction -Execute $tool -Argument ('{0} "{1}"' -f $verb.ToLowerInvariant(), $adapter)
+            $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Principal $principal -Force -ErrorAction Stop
+            $updated += $taskName
         }
-        $action = New-ScheduledTaskAction -Execute $tool -Argument ('{0} "{1}"' -f $verb.ToLowerInvariant(), $adapter[0].InstanceId)
-        $null = Register-ScheduledTask -TaskName "TabletDisplay-SecondDisplay-$verb" -Action $action -Principal $principal -Force
+    } catch {
+        foreach ($taskName in $updated) {
+            try {
+                if ($previous.ContainsKey($taskName)) {
+                    $null = Register-ScheduledTask -TaskName $taskName -TaskPath '\' -InputObject $previous[$taskName] -Force -ErrorAction Stop
+                } else {
+                    Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+                }
+            } catch {
+                Write-Warning "未能恢复计划任务 ${taskName}：$($_.Exception.Message)"
+            }
+        }
+        throw
     }
+    return $adapter
 }
 
 function Add-WideDisplayMode([string]$ConfigPath) {
@@ -2032,6 +2064,54 @@ function Clear-CopiedReadOnly([string]$Path) {
 
 # ----------------- 执行入口 -----------------
 
+function Set-VddMonitorCount([string]$ConfigPath, [int]$MinCount = 2) {
+    if (!(Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { return $false }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $rawBytes = [IO.File]::ReadAllBytes($ConfigPath)
+    $hasBom = $rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF
+    $text = try { [Text.Encoding]::UTF8.GetString($rawBytes, $(if ($hasBom) { 3 } else { 0 }), $rawBytes.Length - $(if ($hasBom) { 3 } else { 0 })) } catch { return $false }
+    $pattern = '(<monitors>\s*<count>)([0-9]+)(</count>\s*</monitors>)'
+    $match = [regex]::Match($text, $pattern)
+    if (!$match.Success) { return $false }
+    $current = 0
+    if (![int]::TryParse($match.Groups[2].Value, [ref]$current) -or $current -ge $MinCount) { return $false }
+    $updated = [regex]::Replace($text, $pattern, ('${1}' + $MinCount + '${3}'), 1)
+    $outEncoding = [Text.UTF8Encoding]::new($hasBom)
+    $stage = $ConfigPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($stage, $updated, $outEncoding)
+        [IO.File]::Replace($stage, $ConfigPath, [NullString]::Value)
+        return $true
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-MttDeviceProblemCode([string]$InstanceId) {
+    try {
+        $prop = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue
+        if ($prop -and $null -ne $prop.Data) { return [int]$prop.Data }
+    } catch {}
+    return -1
+}
+
+function Get-MttDiagnosticsSummary {
+    try {
+        [TabletDisplay.DisplayPaths]::InvalidateAvailableCache()
+        $mttCount = [TabletDisplay.DisplayPaths]::AvailableMttCount()
+        $devs = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+        if (!$devs.Count) { return "targets=$mttCount,dev=0" }
+        $parts = foreach ($d in $devs) {
+            $prob = Get-MttDeviceProblemCode $d.InstanceId
+            "$($d.Status):$prob"
+        }
+        return "targets=$mttCount,dev=$($devs.Count),state=$($parts -join ';')"
+    } catch {
+        return ''
+    }
+}
+
 function Initialize-ProductDisplay {
     if (!$isolatedBase) {
         Add-Type -Path (Join-Path $PSScriptRoot 'app\MonitorProbe.cs')
@@ -2043,6 +2123,7 @@ function Initialize-ProductDisplay {
         $null = New-Item -ItemType Directory -Path (Split-Path $driverConfig) -Force
         if (Test-Path -LiteralPath (Join-Path $driver 'vdd_settings.xml')) {
             Copy-Item -LiteralPath (Join-Path $driver 'vdd_settings.xml') -Destination $driverConfig
+            $null = Set-VddMonitorCount $driverConfig 2
             $rec = Read-CleanupRecord
             if ($rec) {
                 $settingsBytes = [IO.File]::ReadAllBytes($driverConfig)
@@ -2086,9 +2167,28 @@ function Initialize-ProductDisplay {
     if (!$isolatedBase) {
         $existingMtt = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
             Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+        foreach ($mttDev in $existingMtt) {
+            $prob = Get-MttDeviceProblemCode $mttDev.InstanceId
+            if ($prob -eq 14) {
+                $rec = Read-CleanupRecord
+                if ($rec) {
+                    $rec.restartBoot = Get-CableBoot
+                    Write-CleanupRecord $rec
+                }
+                Write-Host 'TD_MTT_RESTART'
+                exit 3010
+            }
+        }
         if ($existingMtt.Count -eq 1 -and $existingMtt[0].Status -ne 'OK') {
             $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $existingMtt[0].InstanceId) @(0, 3010)
-            Start-Sleep -Milliseconds 600
+            Start-Sleep -Milliseconds 1000
+        } elseif ($existingMtt.Count -gt 1) {
+            foreach ($mttDev in $existingMtt) {
+                if ($mttDev.Status -ne 'OK' -and (Get-MttDeviceProblemCode $mttDev.InstanceId) -eq 22) {
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $mttDev.InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 600
+                }
+            }
         }
         Write-SetupProgress 28 '正在等待虚拟显示器就绪…'
         Add-Type -Path (Join-Path $PSScriptRoot 'app\DisplayPaths.cs')
@@ -2103,7 +2203,19 @@ function Initialize-ProductDisplay {
                 $command = [Text.Encoding]::Unicode.GetBytes('SETDISPLAYCOUNT 2' + [char]0)
                 $pipe.Write($command,0,$command.Length)
             } finally { $pipe.Dispose() }
-        }
+        } -MaxAttempts 5 -Fallback {
+            $updated = Set-VddMonitorCount $driverConfig 2
+            $singleMtt = @(Get-PnpDevice -PresentOnly -Class Display -ErrorAction SilentlyContinue |
+                Where-Object { $_.InstanceId -like 'ROOT\MTTVDD\*' })
+            if ($singleMtt.Count -eq 1) {
+                if ($updated -or $singleMtt[0].Status -ne 'OK') {
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/disable-device "{0}"' -f $singleMtt[0].InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 600
+                    $null = Invoke-Installer "$env:SystemRoot\System32\pnputil.exe" ('/enable-device "{0}"' -f $singleMtt[0].InstanceId) @(0, 3010)
+                    Start-Sleep -Milliseconds 1000
+                }
+            }
+        } -Detail { Get-MttDiagnosticsSummary }
         $display = $null
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
             $display = [TabletDisplay.MonitorProbe]::FindExtendedVirtualDisplay('MttVDD')
@@ -2269,7 +2381,7 @@ if (!$LegacyFixture) {
         !(Test-Path -LiteralPath $app) -and !(Test-Path -LiteralPath $sunshine)
     $freshLogsCreated = $freshInstall -and !(Test-Path -LiteralPath $logs)
     $freshAppCreated = $false
-    $tasksCreated = $false
+    $taskRegistration = @{ Created = $false }
     $shortcutCreated = $false
     $uninstallRegistered = $false
     # Do not enroll an unrelated pre-existing directory into the ownership record.
@@ -2300,12 +2412,17 @@ if (!$LegacyFixture) {
             }
         }
         $report.Ports | Add-Member Isolation $report.Isolation -Force
-        Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) $(if ($knownProduct -or $ownedLegacy) { $profile })
-        Write-SetupProgress 82 '正在注册计划任务、桌面快捷方式与卸载入口…'
-        if (!$isolatedBase -and !$knownProduct) {
-            Install-SecondDisplayTasks
-            $tasksCreated = $true
+        $registerDisplayTasks = if (!$isolatedBase) {
+            {
+                param($target)
+                $adapter = Install-SecondDisplayTasks -PrimaryTarget $target
+                $taskRegistration.Created = [bool]$adapter
+                return $adapter
+            }
         }
+        Invoke-ProductHostInstall $report.Ports $report.Support $(if ($ownedLegacy) { $legacy }) `
+            $(if ($knownProduct -or $ownedLegacy) { $profile }) -RegisterDisplayTasks $registerDisplayTasks
+        Write-SetupProgress 82 '正在注册计划任务、桌面快捷方式与卸载入口…'
         New-DesktopShortcut $app $desktop
         $shortcutCreated = $true
         Set-AppUninstallRegistration $app
@@ -2324,7 +2441,7 @@ if (!$LegacyFixture) {
                     Set-ProductFirewallRules $report.Ports -Remove
                 }
             } catch {}
-            if ($tasksCreated) {
+            if ($taskRegistration.Created) {
                 $tool = Join-Path $app 'VirtualAdapterTask.exe'
                 foreach ($taskName in 'TabletDisplay-SecondDisplay-Enable','TabletDisplay-SecondDisplay-Disable') {
                     try {
@@ -2428,7 +2545,11 @@ if ($PrepareSecondDisplay) {
         Update-ExistingPanel $localPrototypeDir (Join-Path $PSScriptRoot 'app') -RegisterUninstall:$ReleaseUpdate
         if ($ReleaseUpdate) { exit 11 }
         if (Test-Path -LiteralPath $driverConfig -PathType Leaf) { Add-WideDisplayMode $driverConfig }
-        Install-SecondDisplayTasks
+        $prototypeProfile = Join-Path $localPrototypeDir 'existing-sunshine.json'
+        $prototypeTarget = if (Test-Path -LiteralPath $prototypeProfile -PathType Leaf) {
+            (Get-TabletText $prototypeProfile | ConvertFrom-Json).primaryTarget
+        }
+        $null = Install-SecondDisplayTasks -PrimaryTarget $prototypeTarget
         Enable-SecondDisplayPorts $existingExe
         if ($MigrateIndependentSunshine -or $localMigrated) {
             Invoke-StagedHostMigration -Target $localPrototypeDir -OriginalRoot $existingRoot `

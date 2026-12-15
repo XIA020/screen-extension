@@ -204,7 +204,7 @@ try {
         $refs = '/r:System.Drawing.dll','/r:System.Management.dll','/r:System.Windows.Forms.dll','/r:System.Security.dll',
             '/r:System.Web.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll'
         $checkExe = Join-Path $lab 'MicAddonChecks.exe'
-        & $csc /nologo /codepage:65001 /utf8output /warnaserror /target:exe /platform:x64 /main:MicAddonChecks "/out:$checkExe" @refs @sources
+        & $csc /nologo /codepage:65001 /utf8output /warnaserror /define:PANEL_HTTP_CHECKS /target:exe /platform:x64 /main:MicAddonChecks "/out:$checkExe" @refs @sources
         Check ($LASTEXITCODE -eq 0) 'compile MicAddonChecks.exe (/warnaserror /codepage:65001)'
     } finally { $apiSocket.Stop() }
 

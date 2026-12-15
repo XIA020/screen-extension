@@ -68,6 +68,10 @@
     <TextView android:id="@+id/buildVersion"
         android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:layout_alignParentEnd="true" android:layout_alignParentBottom="true"
-        android:padding="6dp" android:textSize="12sp" android:textColor="#FFFFFF"
-        android:background="#99000000" />
+        android:paddingLeft="10dp" android:paddingRight="10dp"
+        android:paddingTop="6dp" android:paddingBottom="6dp"
+        android:textSize="12sp" android:textColor="#FFFFFF"
+        android:background="#99000000"
+        android:clickable="true" android:focusable="true"
+        android:contentDescription="@string/title_check_for_updates" />
 </RelativeLayout>

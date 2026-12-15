@@ -38,6 +38,7 @@ internal sealed class ControlPanel : IDisposable
     internal Func<string> SecondaryAudioEndpointFixture { private get; set; }
     internal Func<bool> HasPrimaryIdentityFixture { private get; set; }
     internal Func<bool, bool> MttAdapterTaskFixture { private get; set; }
+    internal static Action<string> RequestLogFixture { private get; set; }
 #endif
     private readonly NearbyDevices nearby = new NearbyDevices();
     private readonly string token = LoadPanelKey();
@@ -74,6 +75,7 @@ internal sealed class ControlPanel : IDisposable
     private readonly int secondaryBasePort = 49989;
     private readonly string hostIsolation = "legacy";
     private volatile string primaryTarget;
+    private readonly bool mttTasksUnbound;
     private long lastPage;
     private readonly AudioFollowDisplay audioFollow = new AudioFollowDisplay();
     private readonly ILiveAudioHostClient liveAudioClient = new LiveAudioHostClient();
@@ -164,6 +166,7 @@ internal sealed class ControlPanel : IDisposable
             if (profile.TryGetValue("primaryTarget", out savedPrimaryTarget))
                 primaryTarget = savedPrimaryTarget;
             else if (File.Exists(PrimaryTargetPath)) primaryTarget = File.ReadAllText(PrimaryTargetPath);
+            mttTasksUnbound = profile.TryGetValue("mttTasksReady", out setting) && setting == "0";
             string config;
             if (profile.TryGetValue("sunshineConfig", out config))
             {
@@ -205,7 +208,7 @@ internal sealed class ControlPanel : IDisposable
         }
         primaryBasePort = ReadConfiguredBasePort(primaryConfigPath, 47989);
         nearby.SetStreamingPorts(primaryBasePort, secondaryBasePort);
-        releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate);
+        releaseUpdate = new ReleaseUpdateManager(HasStreamForUpdate, NotifyRelease);
         if (owner.CompanionPort > 0 && owner.CompanionPort != 47996)
             panelAuthority = "127.0.0.1:" + (owner.CompanionPort + 2).ToString(CultureInfo.InvariantCulture);
         server.Prefixes.Add(Origin + "/");
@@ -221,6 +224,7 @@ internal sealed class ControlPanel : IDisposable
             Icon = trayIcon ?? SystemIcons.Application, Text = "屏幕扩展控制台", Visible = true, ContextMenuStrip = menu
         };
         tray.DoubleClick += (sender, args) => Open();
+        tray.BalloonTipClicked += (sender, args) => Open();
         lease = new System.Threading.Timer(_ => {
             if (closing || !owner.CameraEnabled) return;
             if (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastPage) > Stopwatch.Frequency * 6)
@@ -246,6 +250,17 @@ internal sealed class ControlPanel : IDisposable
             @"TabletDisplay\second-display\audio-capture");
         if (HasPrimaryIdentityRecovery(captureData))
             ThreadPool.QueueUserWorkItem(_ => MaintainCaptureIdentity("-RecoverPrimaryIdentity"));
+    }
+
+    private void NotifyRelease(string version)
+    {
+        if (closing || tray == null) return;
+        try
+        {
+            tray.ShowBalloonTip(8000, "屏幕扩展有新版本",
+                "发现新版本 v" + version + "，点击打开控制台更新。", ToolTipIcon.Info);
+        }
+        catch (Exception) { }
     }
 
     private static bool HasPrimaryIdentityRecovery(string directory)
@@ -574,7 +589,7 @@ internal sealed class ControlPanel : IDisposable
             }
             catch (Exception error)
             {
-                NearbyDevices.LogReconnect("control panel request failed: " + error.GetType().Name);
+                LogRequestFailure("control panel request failed: " + error.GetType().Name);
                 ReplyError(response, 500);
             }
             response.Close();
@@ -743,8 +758,14 @@ internal sealed class ControlPanel : IDisposable
                     response.StatusCode = 204;
                     return;
                 case "/devices/scan":
-                    ReplyDeviceAction(response, () => new { devices = nearby.Scan(IPAddress.Parse(owner.LocalAddress),
-                        request.QueryString["transport"] == "usb") });
+                    ReplyDeviceAction(response, () => {
+                        string transport = request.QueryString["transport"];
+                        IPAddress localAddress = IPAddress.Parse(owner.LocalAddress);
+                        NearbyDevices.Device[] found = string.IsNullOrEmpty(transport) || transport == "all"
+                            ? nearby.ScanAll(localAddress)
+                            : nearby.Scan(localAddress, transport == "usb");
+                        return new { devices = found };
+                    });
                     return;
                 case "/devices/connect":
                     Guid discoveredId;
@@ -879,10 +900,17 @@ internal sealed class ControlPanel : IDisposable
                 case "/update/check":
                 case "/update/check-beta":
                 case "/update/defer":
+                case "/update/ignore":
                 case "/update/apply":
+                    if (route == "/update/ignore" && request.Headers["Origin"] != Origin)
+                    {
+                        ReplyError(response, 403);
+                        return;
+                    }
                     if (route == "/update/check" || route == "/update/check-beta")
                         releaseUpdate.BeginCheck(true, route == "/update/check-beta");
                     else if (route == "/update/defer") releaseUpdate.Defer(request.QueryString["version"]);
+                    else if (route == "/update/ignore") releaseUpdate.Ignore(request.QueryString["version"]);
                     else releaseUpdate.BeginApply(request.QueryString["version"]);
                     Reply(response, new JavaScriptSerializer().Serialize(releaseUpdate.Describe()));
                     return;
@@ -1281,6 +1309,18 @@ internal sealed class ControlPanel : IDisposable
         };
     }
 
+    private static void LogRequestFailure(string message)
+    {
+#if PANEL_HTTP_CHECKS
+        if (RequestLogFixture != null)
+        {
+            RequestLogFixture(message);
+            return;
+        }
+#endif
+        NearbyDevices.LogReconnect(message);
+    }
+
     private static void ReplyDeviceAction(HttpListenerResponse response, Func<object> action)
     {
         try { Reply(response, new JavaScriptSerializer().Serialize(action())); }
@@ -1295,7 +1335,7 @@ internal sealed class ControlPanel : IDisposable
         catch (System.ComponentModel.Win32Exception error)
         {
             int code = error.NativeErrorCode;
-            NearbyDevices.LogReconnect("display/device action Win32 error " + code);
+            LogRequestFailure("display/device action Win32 error " + code);
             ReplyError(response, 500, "display_config_error_" + code,
                 "Windows 显示配置操作失败（Win32 错误码 " + code + "），请刷新后重试或在 Windows 显示设置中检查副屏状态。");
         }
@@ -1926,6 +1966,7 @@ internal sealed class ControlPanel : IDisposable
 
     private bool RunMttAdapterTask(bool enable)
     {
+        if (mttTasksUnbound) return false;
 #if PANEL_HTTP_CHECKS
         if (MttAdapterTaskFixture != null)
             return MttAdapterTaskFixture(enable);
@@ -1951,12 +1992,11 @@ internal sealed class ControlPanel : IDisposable
             for (int i = 0; i < attempts; i++)
             {
                 DisplayPaths.InvalidateAvailableCache();
-                int count = DisplayPaths.AvailableMttCount();
-                if (enable ? count > 0 : count == 0) return true;
+                if (IsBoundMttAvailable() == enable) return true;
                 Thread.Sleep(250);
             }
             DisplayPaths.InvalidateAvailableCache();
-            return enable ? DisplayPaths.AvailableMttCount() > 0 : DisplayPaths.AvailableMttCount() == 0;
+            return IsBoundMttAvailable() == enable;
         }
         catch (Exception ex)
         {
@@ -1969,8 +2009,15 @@ internal sealed class ControlPanel : IDisposable
     {
         if (!IsManagedDisplay()) return;
         DisplayPaths.InvalidateAvailableCache();
-        if (DisplayPaths.AvailableMttCount() > 0) return;
+        if (IsBoundMttAvailable()) return;
         RunMttAdapterTask(true);
+    }
+
+    private bool IsBoundMttAvailable()
+    {
+        string target = primaryTarget;
+        return target == null ? DisplayPaths.AvailableMttCount() > 0 :
+            DisplayPaths.AvailableTargets(new[] { target }).Contains(target);
     }
 
     private void DisableMttAdapterIfIdle()
@@ -1988,7 +2035,7 @@ internal sealed class ControlPanel : IDisposable
             var layout = DisplayPaths.ReadDesktopLayout();
             if (layout.Targets.Any(target => target.Mtt)) return;
             DisplayPaths.InvalidateAvailableCache();
-            if (DisplayPaths.AvailableMttCount() == 0) return;
+            if (!IsBoundMttAvailable()) return;
             RunMttAdapterTask(false);
         }
         catch (Exception ex) { Trace.TraceWarning(ex.Message); }
@@ -3464,13 +3511,18 @@ internal sealed class ControlPanel : IDisposable
                 throw new InvalidOperationException("专用捕获进程未通过端点核验。");
             string currentSecond = ReadSecondaryDisplay();
             string first = ReadPrimaryDisplay(currentSecond);
+            string newlyEnabled = null;
             if (slot == 1 && (first == null || !ScreenArrangement.MovableDisplays().Contains(first) ||
                 primaryTarget != null && DisplayPaths.HasClonedVirtualOutput(IsManagedDisplay(), primaryTarget, null)))
             {
                 bool managed = IsManagedDisplay();
+                var previousSources = DisplayPaths.ReadDesktopLayout(true).Sources;
                 if (managed) EnsureMttAdapterEnabled();
                 string excluded = ReadSlotTarget(2) ?? DisplayPaths.VirtualTarget(currentSecond, true);
                 string display = TabletDisplay.DisplayPaths.EnableVirtual(managed, FindPrimaryTarget(), excluded);
+                if (display != null && !previousSources.Any(source =>
+                    string.Equals(source.Name, display, StringComparison.OrdinalIgnoreCase)))
+                    newlyEnabled = display;
                 if (display == null && !managed)
                 {
                     var result = ExecuteDisplayScript("launch.ps1", "-PrepareDisplay");
@@ -3483,6 +3535,12 @@ internal sealed class ControlPanel : IDisposable
             }
             string targetDisplay = slot == 1 ? ReadPrimaryDisplay(ReadSecondaryDisplay()) : ReadSecondaryDisplay();
             Rectangle bounds = ScreenArrangement.Read(targetDisplay);
+            if (newlyEnabled != null && string.Equals(newlyEnabled, targetDisplay, StringComparison.OrdinalIgnoreCase) &&
+                bounds.Width == 800 && bounds.Height == 600)
+            {
+                ScreenArrangement.SetResolution(targetDisplay, 1920, 1080, null);
+                bounds = ScreenArrangement.Read(targetDisplay);
+            }
             Rectangle main = ScreenArrangement.Read(Screen.PrimaryScreen.DeviceName);
             string expectedTarget = ReadSlotTarget(slot);
             if (bounds.IsEmpty || main.IsEmpty || bounds.IntersectsWith(main) ||
@@ -3509,7 +3567,7 @@ internal sealed class ControlPanel : IDisposable
             string second = ReadSecondaryDisplay();
             string display = slot == 1 ? ReadPrimaryDisplay(second) : second;
             var device = owner.GetDeviceState(slot);
-            var layout = DisplayPaths.ReadDesktopLayout();
+            var layout = DisplayPaths.ReadDesktopLayout(true);
             var target = layout.FindTarget(ReadSlotTarget(slot));
             if (!device.Available || string.IsNullOrEmpty(device.Id) || device.Id != request.QueryString["id"] ||
                 (target != null && target.CloneGroup != null) || string.IsNullOrEmpty(display) || !string.Equals(display, request.QueryString["display"], StringComparison.OrdinalIgnoreCase) ||
@@ -3552,7 +3610,8 @@ internal sealed class ControlPanel : IDisposable
                 }
                 refreshRate = rate;
             }
-            int result = ScreenArrangement.SetResolution(display, width, height, refreshRate);
+            string diagnostic;
+            int result = ScreenArrangement.SetResolution(display, width, height, refreshRate, out diagnostic);
             var previousMode = layout.Sources.First(source =>
                 string.Equals(source.Name, display, StringComparison.OrdinalIgnoreCase));
             if (result == 0 && (previousMode.Width != width || previousMode.Height != height))
@@ -3562,8 +3621,21 @@ internal sealed class ControlPanel : IDisposable
                 ScreenArrangement.PreservePositions(layout, display);
             }
             if (result != 0)
+            {
+                NearbyDevices.LogReconnect("resolution rejected: width=" + width + ", height=" + height +
+                    ", rate=" + (refreshRate.HasValue ? refreshRate.Value.ToString() : "auto") +
+                    ", result=" + result + ", " + diagnostic);
                 ReplyError(response, 422, "resolution_rejected", "Windows 无法应用此显示模式。");
-            else Reply(response, new JavaScriptSerializer().Serialize(new { result }));
+            }
+            else
+            {
+                DisplayPaths.Invalidate();
+                int actualRate;
+                Rectangle actual = ScreenArrangement.Read(display, out actualRate);
+                Reply(response, new JavaScriptSerializer().Serialize(new {
+                    result, w = actual.Width, h = actual.Height, rate = actualRate
+                }));
+            }
         }
     }
 
@@ -3733,7 +3805,7 @@ internal sealed class ControlPanel : IDisposable
         try { return RunDisplayScript(scriptName, arguments, 150000); }
         catch (Exception error)
         {
-            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            LogRequestFailure("display preparation failed: " + error.GetType().Name);
             throw new DisplayPreparationException(error);
         }
     }
@@ -3743,7 +3815,7 @@ internal sealed class ControlPanel : IDisposable
         try { return RunDisplayScript(scriptName, arguments, timeoutMs); }
         catch (Exception error)
         {
-            NearbyDevices.LogReconnect("display preparation failed: " + error.GetType().Name);
+            LogRequestFailure("display preparation failed: " + error.GetType().Name);
             throw new DisplayPreparationException(error);
         }
     }

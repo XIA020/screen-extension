@@ -20,6 +20,7 @@ internal static class PanelHttpChecks
 
     private static void Main()
     {
+        CheckAudioComConcurrency();
         int port;
         var portProbe = new TcpListener(IPAddress.Loopback, 0);
         portProbe.Start();
@@ -30,6 +31,8 @@ internal static class PanelHttpChecks
         string url = "http://" + authority + "/";
         // Skip the tray, timers, and managed display setup. Exercise the real HTTP dispatcher.
         var panel = (ControlPanel)FormatterServices.GetUninitializedObject(typeof(ControlPanel));
+        var requestErrors = new List<string>();
+        ControlPanel.RequestLogFixture = requestErrors.Add;
         typeof(ControlPanel).GetField("panelAuthority", Members).SetValue(panel, authority);
         typeof(ControlPanel).GetField("token", Members).SetValue(panel, Key);
         var respond = (Action<HttpListenerContext, long>)Delegate.CreateDelegate(
@@ -54,6 +57,8 @@ internal static class PanelHttpChecks
                 throw new InvalidOperationException("Fixture executable unexpectedly ran.");
             };
             check(connect + id, "POST", 500, "internal_error", "无法启动显示准备程序");
+            Assert(requestErrors.Any(error => error == "display preparation failed: Win32Exception"),
+                "display preparation failure logs only to the HTTP fixture");
             ControlPanel.DisplayProcessFixture = null;
             panel.ConnectFixture = _ => { throw new Exception("private-fixture-detail"); };
             check(connect + id, "POST", 500, "internal_error", "处理请求时出错");
@@ -68,6 +73,14 @@ internal static class PanelHttpChecks
             orphanSessionsField.SetValue(orphanOwner, Array.CreateInstance(orphanSessionsField.FieldType.GetElementType(), 2));
             typeof(ControlPanel).GetField("owner", Members).SetValue(panel, orphanOwner);
             typeof(ControlPanel).GetField("nearby", Members).SetValue(panel, new NearbyDevices());
+            typeof(ControlPanel).GetField("audioFollowLock", Members).SetValue(panel, new object());
+            typeof(ControlPanel).GetField("audioFollow", Members).SetValue(panel, new AudioFollowDisplay(
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "fixture-audio.json"), null, null, () => null,
+                () => AudioDefaultEndpoints.RoutingCandidates(AudioDefaultEndpoints.ActiveEndpoints())
+                    .Select(endpoint => endpoint.Id).FirstOrDefault(AudioFollowDisplay.EndpointReady)));
+            for (int poll = 0; poll < 3; poll++)
+                CheckWithOrigin(listener, respond, url + "audio-mode?key=" + Key, "GET", null, 200, null, null, "liveAvailable");
+            Assert(!requestErrors.Any(error => error.Contains("InvalidCastException")), "audio polling records no COM cast failure");
             panel.RetainedTargetFixture = () => null;
             panel.RemoveOrphanedTargetsFixture = (retained, isProtected, recovery, expected) => { throw new Win32Exception(87); };
             CheckWithOrigin(listener, respond, url + "displays/orphans/cleanup?key=" + Key, "POST", "http://" + authority,
@@ -103,6 +116,20 @@ internal static class PanelHttpChecks
             }
         }
         CheckExitCleanup();
+    }
+
+    private static void CheckAudioComConcurrency()
+    {
+        var renderIds = AudioDefaultEndpoints.ActiveEndpoints().Where(endpoint =>
+            endpoint.Flow == 0 && AudioFollowDisplay.ValidEndpoint(endpoint.Id)).Select(endpoint => endpoint.Id).ToArray();
+        if (renderIds.Length == 0)
+            renderIds = new[] { "{0.0.0.00000000}." + Guid.NewGuid().ToString("B") };
+        Parallel.For(0, 500, index =>
+        {
+            AudioDefaultEndpoints.ActiveEndpoints();
+            AudioFollowDisplay.EndpointReady(renderIds[index % renderIds.Length]);
+        });
+        Assert(true, "concurrent MMDevice enumeration and readiness share one COM coclass");
     }
 
     private static ControlPanel CreateExitFixturePanel(out Array sessions)
@@ -155,6 +182,13 @@ internal static class PanelHttpChecks
         // 1. Startup < 8s + preparation protection + active session + retained target
         Array sessions;
         var panel = CreateExitFixturePanel(out sessions);
+        var runAdapterTask = typeof(ControlPanel).GetMethod("RunMttAdapterTask", Members);
+        int staleTaskCalls = 0;
+        panel.MttAdapterTaskFixture = enable => { staleTaskCalls++; return true; };
+        typeof(ControlPanel).GetField("mttTasksUnbound", Members).SetValue(panel, true);
+        Assert(!(bool)runAdapterTask.Invoke(panel, new object[] { false }) &&
+            !(bool)runAdapterTask.Invoke(panel, new object[] { true }) && staleTaskCalls == 0,
+            "ambiguous adapter binding suppresses stale scheduled tasks");
         var sessionType = sessions.GetType().GetElementType();
         var activeSession = Activator.CreateInstance(sessionType, true);
         sessionType.GetField("Remote").SetValue(activeSession, true);
@@ -272,7 +306,7 @@ internal static class PanelHttpChecks
     }
 
     private static void CheckWithOrigin(HttpListener listener, Action<HttpListenerContext, long> respond,
-        string url, string method, string origin, int status, string code, string message)
+        string url, string method, string origin, int status, string code, string message, string successKey = "pairings")
     {
         Task handler = Task.Factory.StartNew(() => respond(listener.GetContext(), 0));
         var request = (HttpWebRequest)WebRequest.Create(url);
@@ -294,11 +328,11 @@ internal static class PanelHttpChecks
             string body = reader.ReadToEnd();
             var json = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(body);
             if ((int)response.StatusCode != status || response.ContentType != "application/json; charset=utf-8" ||
-                body.Contains("private-fixture-detail") || (code == null ? !json.ContainsKey("pairings") :
+                body.Contains("private-fixture-detail") || (code == null ? !json.ContainsKey(successKey) :
                     (string)json["code"] != code || !((string)json["error"]).Contains(message)))
                 throw new Exception("Unexpected HTTP response for " + status + " " + code);
         }
         handler.GetAwaiter().GetResult();
-        Console.WriteLine("PASS HTTP " + status + " " + (message ?? "pairings"));
+        Console.WriteLine("PASS HTTP " + status + " " + (message ?? successKey));
     }
 }
