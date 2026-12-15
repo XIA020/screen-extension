@@ -224,3 +224,14 @@
   - 真机验证 Android 12.12 → 12.13 首次覆盖安装保留配对，以及后续真实联调 `dl.xcbkyd.top/files/screen-extension/latest.json` 弹窗检测、下载进度、未知来源授权跳转返回续装与覆盖升级；
   - 真机验证 Windows 控制台居中更新弹窗、系统托盘气泡提醒、忽略版本/稍后提醒与覆盖升级流程；
   - 待全部实机验收通过并获明确授权后，再合入 `main`、发布 GitHub `v0.4.3` Release，并同步上传 `/files/screen-extension/v0.4.3/` 与 `latest.json` 至 `dl.xcbkyd.top`。
+
+## 2026-12-15 屏幕扩展 v0.4.3 正式版发布
+
+- 宿主机（Windows 11 + NVIDIA 物理显卡）实测覆盖升级 `0.4.3`（载荷 `47d0a3d8cdb2`）副屏唤醒改分辨率与新版精简控制台均正常；平板端实测覆盖安装 `v12.13 (326)` 保留配对连接正常且首页右下角显示版本号与「检查更新」。
+- 获用户明确授权直接正式发布：`XIA020/fix-v043-ccd87` 已无冲突合入 `main`，打正式标签 `v0.4.3` 发布至 `https://github.com/XIA020/screen-extension/releases/tag/v0.4.3`，并同步上传至 Cloudflare R2 `xcbkyd-files`（`https://dl.xcbkyd.top/files/screen-extension/v0.4.3/` 与 `https://dl.xcbkyd.top/files/screen-extension/latest.json`）。
+- 正式归档目录：`D:\TabletDisplayTest\Release-0.4.3-Final\`，全部发布附件与 SHA-256（逐项校验一致）：
+  - `TabletDisplay-Setup.exe`（51,966,976 字节，载荷 `build-info.txt`=`47d0a3d8cdb2`）：`5185BCA7CF2E5F26D2DC5CAA4715B5A6F9DF561FA9E7E5D119345904CF20B4EE`
+  - `TabletDisplay-Android-12.13.apk`（6,832,013 字节，12.13 / 326 正式签名）：`E10E291F8E4A871DE1DE7E4848CAC2BD715F8195813A9283CD9CA84AFDF63B5C`
+  - `TabletDisplay-VirtualCamera-win-x64.zip`（3,302,038 字节，沿用 0.4.0 兼容包）：`CA9E931DCF34DA297EA770224382D91173590717D330A87574A483D34EDC4AF0`
+  - `Update-Prototype.ps1`（5,145 字节，旧原型非提权升级脚本）：`9BD2FED96E7570B0C128ECD0107C8021CBB883F90B1FBF9E0EEE7AF1AA2A77E0`
+  - `SHA256SUMS.txt`（覆盖以上 4 项正式附件）与 `latest.json`（`schemaVersion: 1`）。

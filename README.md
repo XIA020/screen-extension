@@ -5,7 +5,7 @@
 ## 安装和连接
 
 1. 在受支持的 x64 电脑上以管理员身份运行 `TabletDisplay-Setup.exe`。首次安装虚拟显示驱动（MttVDD）时，若 Windows 安全中心提示发布者为 SignPath Foundation，点击「安装」即可继续。
-2. 在安卓设备安装 `TabletDisplay-Android-12.12.apk`。
+2. 在安卓设备安装 `TabletDisplay-Android-12.13.apk`。
 3. 选择网络连接方式。无线连接时，在 Windows 开启移动热点，让手机或平板加入该热点，然后点「扫描网络上的设备」。有线连接时，用数据线连接电脑，在安卓系统开启「USB 共享网络」（无需开启 Windows 移动热点），稍候片刻待网络就绪，然后点「扫描 USB 设备」。若设备系统无此入口（如 MatePad），请改用无线热点。
 4. 让安卓应用停在首页。在 Windows「屏幕扩展控制台」的「设备」页选择设备并点「连接」。首次请在安卓端确认，再把它显示的配对码输入电脑控制台。
 5. 连接后可在设备卡调整桌面分辨率、桌面刷新率、串流帧率、声音和摄像头。摄像头组件默认未安装，可在设备卡点击「下载并安装摄像头组件」。安装完成后可直接开启摄像头。在「屏幕排列」页调整屏幕位置。
@@ -64,7 +64,7 @@ Windows 正式发行使用稳定的语义化版本标签，如 `v0.4.3`，附带
 克隆仓库后运行 `git submodule update --init --recursive`，获取安卓串流组件的固定版本。
 
 - Windows 安装包需要 Windows PowerShell 5.1和 .NET Framework 的 C# 编译器。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\installer\Build-Setup.ps1 -Destination .\TabletDisplay-Setup.exe -LiveHostRuntime <已验证的 Sunshine 运行时目录>`。脚本编译控制台，并下载及验证固定版本的主程序依赖。自定义 Sunshine 运行时的固定源码、补丁和构建参数见 [源码说明](installer/live-audio-host/source/SOURCE-NOTICE.md)。
-- Android 需要 JDK 17、Android SDK 和 `tablet-client/app/build.gradle` 指定的 NDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-AndroidRelease.ps1 -Destination .\TabletDisplay-Android-12.12.apk`。首次构建会为当前 Windows 用户生成本地签名密钥。覆盖更新需要沿用原有签名。
+- Android 需要 JDK 17、Android SDK 和 `tablet-client/app/build.gradle` 指定的 NDK。运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-AndroidRelease.ps1 -Destination .\TabletDisplay-Android-12.13.apk`。首次构建会为当前 Windows 用户生成本地签名密钥。覆盖更新需要沿用原有签名。
 
 ## 验证范围
 

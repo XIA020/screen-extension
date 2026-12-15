@@ -1,16 +1,25 @@
 # 屏幕扩展 · 进度（PROGRESS）
 
-最后更新：2026-12-15（`XIA020/fix-v043-ccd87` 完成 v0.4.3 虚拟副屏 CCD 唤醒后分辨率无法应用修复（`47d0a3d`）、分辨率回弹/排列错误 87 修复、安装器 `TD_MTT_PIPE_UNAVAILABLE` 修复、控制台界面极简重构，以及 Windows + Android v12.13 双端应用内自动更新与异构复核整改；11 套 Windows 离线回归含 7 项新增分辨率单测 + 75 项 Android 单测全绿）
+最后更新：2026-12-15（v0.4.3 真机实测通过并获授权正式发布：已合入 `main`、打标签 `v0.4.3` 发布 GitHub 正式版，并同步上线 `dl.xcbkyd.top/files/screen-extension/v0.4.3/` 与 `latest.json`）
 
 ## 本周唯一主线
 
-屏幕扩展 **v0.4.3 候选版**（分支 `XIA020/fix-v043-ccd87`）：物理显卡副屏启用/排列/分辨率回弹修复、安装器 MttVDD 管道超时修复、控制台极简重构，以及 **Windows + Android（12.13 / 326）双端应用内自动更新（`dl.xcbkyd.top` 主源 + GitHub 备源 + 主流弹窗提醒）** → 待实机验收后合入发布并同步上传 `dl.xcbkyd.top/files/screen-extension/latest.json`。
+屏幕扩展 **v0.4.3**：物理显卡副屏启用/排列/唤醒后分辨率应用修复、安装器 MTT 管道超时修复、控制台精简重构（含独立「插件」页）、Windows + Android（12.13 / 326）双端应用内自动更新 → 实机验收 → 合入 `main` → 打 Tag 发布 GitHub 与 `dl.xcbkyd.top` 主源（已完成）。
 
 ## 基线与备份
 
-- 正式版标签 `v0.4.2` 已发布至 `XIA020/screen-extension`，Windows 安装包载荷构建提交为 `d72adb8d1e61`，已无冲突合入 `main`。
+- 正式版标签 `v0.4.3` 已发布至 `XIA020/screen-extension`（Windows 安装包载荷构建提交 `47d0a3d8cdb2`，Android 正式签名 `12.13 / 326`），并同步部署至 `https://dl.xcbkyd.top/files/screen-extension/latest.json`。
+- 上一正式版标签 `v0.4.2`（载荷构建提交 `d72adb8d1e61`）保留于 GitHub Releases。
 - 历史备份保留：`backup-20261213` `5c82a4b`、旧 main 备份 `backup-main-20261213` `d4fb2da`。
 - 实测与修复完整记录见 `handoff/v0.4.2-vm-remediation.md` 与 `handoff/tablet-display.md`。
+
+## v0.4.3 实机与发版验收清单
+
+- [x] 物理显卡副屏启用、排列与唤醒后分辨率应用正常（无 Win32 87，不再停留 800×600，切换不回弹）
+- [x] 音频轮询无 `InvalidCastException` 报错，控制台界面精简与独立「插件」页正常
+- [x] 平板端覆盖安装 Android `12.13 (326)` 保留配对正常连接，首页右下角显示版本号与「检查更新」入口
+- [x] 离线全量回归通过（Windows 11 套回归 `11/11` + Android JVM 单测 `75/75` + 异构只读复核整改）
+- [x] 合入 `main`、发布 GitHub `v0.4.3` 正式版并同步部署 `dl.xcbkyd.top/files/screen-extension/v0.4.3/` 与 `latest.json`
 
 ## v0.4.2 实机验收清单
 
